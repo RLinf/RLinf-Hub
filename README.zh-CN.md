@@ -89,7 +89,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | GPU 并行仿真器、操作与人形基准、具身与智能体 RL 环境 |
+| [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | @cyanseek | `28dea4b` | 语言指令插花场景回放 |
 
 ### 真机机器人（[`robots/`](robots/)）
 
