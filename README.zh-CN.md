@@ -90,6 +90,7 @@ RLinf-Hub/
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
 | [SO101PickCube](envs/mujoco_playground/README.zh-CN.md) | [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | 用单个 RLinf worker 在 CPU 或 MuJoCo Warp 上运行状态观测 PPO |
+| [τ²-bench Retail](envs/tau2_bench/README.zh-CN.md) | [τ²-bench](https://github.com/sierra-research/tau2-bench) | [@jeremylyn0001-sudo](https://github.com/jeremylyn0001-sudo) | `28dea4b` | 面向中英文文字 Retail 任务的 White-Box 有状态 `ToolWorker`、`AgentLoop` rollout 与同步 GRPO 训练 |
 
 ### 真机机器人（[`robots/`](robots/)）
 

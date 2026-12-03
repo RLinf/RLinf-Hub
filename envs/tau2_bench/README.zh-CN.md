@@ -1,0 +1,152 @@
+# τ²-bench Retail
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+本目录将 [τ²-bench](https://github.com/sierra-research/tau2-bench) 的 Retail 环境以 White-Box Agent 方式接入 RLinf，支持中英文多轮 rollout 与同步轨迹级 GRPO 训练。
+
+仅支持 Retail 文字任务，每轮客服回复最多包含一次工具调用。语音模式与 τ²-bench 其他领域不在支持范围内。
+
+每个会话使用独立的订单数据库副本，会话结束后由 τ²-bench 打分。测试基于 RLinf 提交 `28dea4ba95a40111eb9e2c227d86fb63d329d083`。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    Loop["RetailAgentLoopWorker（前缀缓存 · 按用户轮次裁剪）"]
+    Parser["白盒解析器（retail-json）"]
+    Rollout["SGLangWorker（TP=1 / TP=2 · RadixCache）"]
+    Tool["RetailToolWorker（单会话锁 · 独立订单库）"]
+    Eval["τ²-bench 评分器（中英文任务打分）"]
+    Actor["MAFSDPActor（轨迹级 GRPO · 仅客服 token 掩码）"]
+
+    Loop -->|"prompt_ids"| Rollout
+    Rollout -->|"output_ids"| Parser
+    Parser -->|"ToolChannelRequest"| Tool
+    Tool -->|"工具与顾客消息"| Loop
+    Tool -->|"终局轨迹"| Eval
+    Eval -->|"轨迹奖励"| Loop
+    Loop -->|"DynamicRolloutResult"| Actor
+    Actor -.->|"同步 BF16 权重"| Rollout
+```
+
+AgentLoop 将每一步客服动作发往独立的 Retail 会话，工具结果与顾客回复作为下一轮上下文返回。只有客服自己生成的 token 参与 Actor 训练。
+
+## 安装
+
+先按 [RLinf 安装指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/installation.html) 准备好提交 `28dea4ba95a40111eb9e2c227d86fb63d329d083` 对应的 Python 3.12 agentic 环境。在 Hub 仓库根目录的 Bash 中安装固定版本的 τ²-bench，并设置模块与数据路径：
+
+```bash
+export GIT_LFS_SKIP_SMUDGE=1
+python -m pip install --src "$PWD/.retail-src" -r envs/tau2_bench/requirements.txt
+export TAU2_DATA_DIR="$PWD/.retail-src/tau2/data"
+export PYTHONPATH="$PWD/envs/tau2_bench${PYTHONPATH:+:$PYTHONPATH}"
+export RLINF_EXT_MODULE=tau2_retail
+export LITELLM_LOCAL_MODEL_COST_MAP=True
+```
+
+`tau2_retail.register()` 会注册 `SupportedModel("llama")` 和 `retail-json` 工具调用解析器（`@register_toolcall_parser("retail-json")`），在主进程和每个 Ray worker 中自动执行。
+
+`LITELLM_LOCAL_MODEL_COST_MAP=True` 让 LiteLLM 使用包内自带的价格表，避免启动时联网拉取。实际调用模拟顾客和评分器仍需访问对应模型服务的网络权限。
+
+### 1. 准备模型
+
+rollout 和训练都需要本地权重。先在 [`meta-llama/Llama-3.2-3B-Instruct`](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct/tree/0cb88a4f764b7a12671c53f0838cd831a0843b95) 页面申请权限，登录后下载固定版本的 3B BF16 权重：
+
+```bash
+export RETAIL_MODEL_PATH="$HOME/.cache/rlinf/retail/Llama-3.2-3B-Instruct"
+hf auth login
+hf download meta-llama/Llama-3.2-3B-Instruct \
+  --revision 0cb88a4f764b7a12671c53f0838cd831a0843b95 \
+  --local-dir "$RETAIL_MODEL_PATH"
+```
+
+如果本地已有兼容的非量化权重，直接把 `RETAIL_MODEL_PATH` 指向该目录即可，无需重复下载。
+
+### 2. 设置 API 密钥
+
+实时 rollout 和训练通过 LiteLLM 调用模拟顾客与评分器。下面以 OpenAI 为例，换用其他服务时替换为对应的模型标识与凭据：
+
+```bash
+export TAU2_USER_MODEL=openai/gpt-4o-mini
+read -rsp 'OpenAI API key: ' OPENAI_API_KEY
+printf '\n'
+export OPENAI_API_KEY
+```
+
+离线 CPU 测试不需要模型权重和 API 密钥。
+
+## 使用
+
+按语言列出可用的任务 ID：
+
+```bash
+python -m tau2_retail --language en
+python -m tau2_retail --language zh
+```
+
+`RetailToolWorker` 的配置位于 [`configs/retail_worker.yaml`](configs/retail_worker.yaml)，通过 `tool_worker_info()` 注册且 `has_session=True`。同一会话内的请求需携带相同的 `session_id`，且 `tool_name` 为 `tau2_retail`。
+
+| 请求 | 参数 | 返回 |
+|---|---|---|
+| `session_start` | `language`、`task_id`、`seed` | 客服规则、工具定义和首条顾客消息 |
+| `execute` | `assistant`：一条 τ²-bench 文本客服消息，可带 `tool_calls` | 工具或顾客的新消息、`done`，会话结束时返回 `reward` |
+| `session_end` | 无 | 关闭会话并释放模拟器状态 |
+
+## Rollout
+
+[`tau2_retail.rlinf_rollout`](tau2_retail/rlinf_rollout.py) 默认使用 SGLang 运行 AgentLoop，配置位于 [`configs/retail_rollout.yaml`](configs/retail_rollout.yaml)。
+
+先运行默认的单卡 `TP=1` 配置：
+
+```bash
+python -m tau2_retail.rlinf_rollout
+```
+
+确认输出的 JSON 包含 `rewards` 和 `termination_reason`。可在命令行覆盖 `task.language` 或 `task.task_id`（例如 `task.task_id=34`）。运行 `TP=2` 时在同一节点上暴露两张 GPU 并执行：
+
+```bash
+python -m tau2_retail.rlinf_rollout   rollout.tensor_parallel_size=2 rollout.enforce_eager=false
+```
+
+## 训练
+
+训练需要 `RETAIL_MODEL_PATH` 指向非量化的本地 Llama 3.2 Instruct 权重，采用同步 FSDP Actor、SGLang 采样和轨迹级 GRPO。配置位于 [`configs/retail_train.yaml`](configs/retail_train.yaml)，`tools.retail.max_inflight` 默认为 8。
+
+默认将 Actor 和 rollout 放在第一张可见 GPU 上：
+
+```bash
+python -m tau2_retail.train
+```
+
+在有两张可见 GPU 的节点上，以下命令将它们分配到 `0-1`。如果用 `CUDA_VISIBLE_DEVICES` 限制可见设备，列表中需包含两张 GPU：
+
+```bash
+python -m tau2_retail.train 'cluster.component_placement={actor\,rollout\,reward:"0-1"}'
+```
+
+默认配置最多执行两个训练步，日志写入 TensorBoard。只有客服自己生成的 token 会标为 `response_mask=True`，顾客消息和工具结果仅作上下文，不参与训练。
+
+## 验证与结果
+
+在 Hub 仓库根目录运行离线 CPU 测试（无需 GPU、模型权重或 API 密钥）：
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
+```
+
+配置好 `TAU2_DATA_DIR` 和 `RETAIL_MODEL_PATH` 后，在 Hub 仓库根目录运行单卡功能验收脚本（实测在 80 GB A800 通过，FSDP + SGLang 共卡建议至少 32 GB 显存，无需 API 密钥）：
+
+```bash
+bash envs/tau2_bench/reproduce/run_acceptance.sh
+```
+
+如果 RLinf 是源码 `--no-root` 安装，需确保 `Megatron-LM` 在 `PYTHONPATH` 中（`AgentRunner` 在 FSDP 模式下仍会导入 `megatron.core`）。脚本先运行离线测试，再在单卡上对任务 `en/34` 使用重放动作和固定顾客回复跑两步训练，通过时打印 `PASS` 并写出 `acceptance.json`（`"passed": true`）、`cpu.log` 和 `gpu.log`（可传入一个空目录指定输出路径）。
+
+| 检查项 | 覆盖范围 | 结果 |
+|---|---|---|
+| 离线 CPU 测试（`pytest`） | 中英文 Retail 评分、工具解析、历史裁剪、worker 并发、Actor 损失掩码 | 41/41 通过 |
+| 单卡训练（`en/34`，2 步） | 重放动作 + 固定顾客，原 Retail 评分器，单张 A800-SXM4-80GB | `retail_reward_groups = [[1.0, 0.0], [1.0, 0.0]]` |
+| FSDP Actor 参数更新 | 抽查 `model.layers.0.self_attn.q_proj.weight` 前 16 行（BF16） | 第 1 步：`grad_norm=53.43`，变更 `9,531` 个值；第 2 步：`grad_norm=136.08`，变更 `9,927` 个值 |
+| SGLang 权重同步读回 | 第 1 步更新后读回（`shape=[16, 3072]`） | `exact_bf16_match: true` |
+
+由于工具动作由脚本重放且顾客回复固定，该脚本验证的是功能链路、原评分器打分、优化器更新与权重同步，不代表模型策略效果。
