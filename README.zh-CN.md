@@ -89,7 +89,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | GPU 并行仿真器、操作与人形基准、具身与智能体 RL 环境 |
+| [τ²-bench Retail](envs/tau2_bench/README.zh-CN.md) | [τ²-bench](https://github.com/sierra-research/tau2-bench) | [@jeremylyn0001-sudo](https://github.com/jeremylyn0001-sudo) | `28dea4b` | 面向中英文文字 Retail 任务的 White-Box 有状态 `ToolWorker`、`AgentLoop` rollout 与同步 GRPO 训练 |
 
 ### 真机机器人（[`robots/`](robots/)）
 
