@@ -1,0 +1,36 @@
+defaults:
+  - worker_roundtrip
+  - _self_
+
+runner:
+  only_eval: false
+
+env:
+  eval: null
+  train:
+    env_type: newton
+    device: cuda
+    total_num_envs: 4
+    auto_reset: false
+    ignore_terminations: false
+    max_episode_steps: 32
+    max_steps_per_rollout_epoch: 24
+    rollout_epoch: 1
+    video_cfg:
+      save_video: false
+
+actor:
+  model:
+    model_type: sphere_actor_critic
+    num_action_chunks: 1
+    action_dim: 3
+
+rollout:
+  model: ${actor.model}
+
+ppo:
+  updates: 1
+  seed: 7
+  learning_rate: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95

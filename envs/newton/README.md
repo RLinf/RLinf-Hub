@@ -1,0 +1,121 @@
+# Newton Physics Backend
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+This [Newton](https://github.com/newton-physics/newton) integration (`NewtonEnv` and `NewtonEnvWorker`) batches independent sphere environments on CPU or CUDA and connects to RLinf (`v0.4.0`, commit `28dea4ba`) over `EnvWorker` and Ray channels. The current verification covers this procedural sphere scene and single-seed smoke runs; longer training and robot tasks are outside this scope.
+
+## Install
+
+From the RLinf-Hub root, install the pinned Newton 1.8.0, Warp 1.20.0, and Hydra 1.3.2 dependencies in a Python 3.12 environment. The headless scene uses procedural shapes, and CUDA runs require a compatible NVIDIA driver.
+
+```shell
+python -m pip install -r envs/newton/requirements.txt
+```
+
+To run the RLinf worker recipes (`worker_roundtrip` and `ppo_smoke`), use Python 3.12 on Linux or WSL2. If you already have an active RLinf `v0.4.0` (`28dea4ba`) environment (from an existing checkout or an official RLinf Docker image), install `envs/newton/requirements.txt` directly into that Python environment.
+
+For a fresh RLinf setup on NVIDIA hosts, install the CUDA build of PyTorch first for RLinf's NCCL transport (even when running the CPU evaluation recipe), then install RLinf and Newton from the RLinf-Hub root:
+
+```shell
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128
+git clone https://github.com/RLinf/RLinf.git ../RLinf
+git -C ../RLinf checkout 28dea4ba95a40111eb9e2c227d86fb63d329d083
+python -m pip install -e ../RLinf gymnasium imageio regex
+python -m pip install -r envs/newton/requirements.txt
+```
+
+## Run
+
+Each entry script reads a Hydra YAML recipe under `envs/newton/configs/`:
+
+| Entry script | Config | Public class | Default device and key settings |
+|---|---|---|---|
+| `python -m envs.newton.newton_env.smoke` | `envs/newton/configs/smoke.yaml` | `NewtonEnv` | `env.device=cpu`, `env.num_envs=4`, `env.max_episode_steps=96`, `env.auto_reset=true`, `chunk_steps=8` |
+| `python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`, `env.eval.total_num_envs=4`, `env.eval.max_episode_steps=6`, `env.eval.auto_reset=true` |
+| `python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`, `env.train.total_num_envs=4`, `env.train.auto_reset=false`, `ppo.updates=1` |
+
+### Standalone environment (`NewtonEnv`)
+
+From the RLinf-Hub root, run `envs/newton/configs/smoke.yaml` or override the simulation device and batch size with Hydra:
+
+```shell
+python -m envs.newton.newton_env.smoke
+python -m envs.newton.newton_env.smoke env.device=cuda env.num_envs=32
+```
+
+The script prints `Newton round trip passed` after it checks actuation, world isolation, time-limit truncation, and reset. Set `env.max_episode_steps` and `chunk_steps` to change the horizon and number of actions per call.
+
+Pass normalized XYZ force commands as a NumPy batch of shape `[N, K, 3]` to `chunk_step`, with `N` worlds and `K` steps. Each observation contains `states` of shape `[N, 6]` (XYZ position followed by linear velocity).
+
+Rewards are the negative absolute height error. Reward, termination, and truncation arrays have shape `[N, K]`. With auto-reset enabled, truncated worlds reset at the end of the chunk and the last info entry carries their pre-reset observations and a boolean mask.
+
+### Run with RLinf (`NewtonEnvWorker`)
+
+Set `PYTHONPATH="$PWD"` when running the RLinf recipes from the RLinf-Hub root so the driver and every spawned Ray worker can import `envs.newton.newton_env`.
+
+Launch the single-node evaluation (`envs/newton/configs/worker_roundtrip.yaml`) on CPU (default) or CUDA. The evaluation uses three fixed action chunks per world and a six-step episode to exercise truncation inside the second chunk:
+
+```shell
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip env.eval.device=cuda
+```
+
+Two Ray actors exchange fixed XYZ actions and observations over RLinf channels. Look for `Newton EnvWorker round trip passed` after the launcher checks the observations before and after reset and the reported episode lengths.
+
+In the same RLinf Python environment, launch the PPO smoke test (`envs/newton/configs/ppo_smoke.yaml`) from the RLinf-Hub root. The commands run one (default) or 12 updates on the CUDA scene:
+
+```shell
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke ppo.updates=12
+```
+
+The recipe uses four sphere worlds, 24 steps per world, and policy seed 7. RLinf's training `EnvWorker` returns Newton rewards over its channels.
+
+A small PyTorch actor-critic uses RLinf's GAE and clipped PPO loss for one CPU Adam step per rollout. Successive rollouts use the updated policy and retain Adam's state.
+
+The launcher prints `Newton PPO update passed` after it confirms finite loss and gradients and a parameter change in both the actor and critic heads.
+
+## Verification
+
+### CPU contract tests
+
+From the RLinf-Hub root, run the CPU contract tests for Hydra configuration (`smoke.yaml`, `worker_roundtrip.yaml`, `ppo_smoke.yaml`), ground contact, world isolation, selective reset, chunk boundaries, and input validation (plus `NewtonEnvWorker` checks when `rlinf` is installed):
+
+```shell
+python -m pip install pytest
+python -m pytest -q envs/newton/tests
+```
+
+On Windows with Python 3.12 (without `rlinf` and with CUDA parity disabled), pytest reports `7 passed, 2 skipped`. The standalone `smoke` command passed with 4 CPU worlds and 32 CUDA worlds on an NVIDIA GeForce RTX 5070 Ti.
+
+### CUDA parity and RLinf smoke
+
+Run the test suite with CUDA parity enabled. The replay test compares the adapter against native Newton on CPU and CUDA over 96 controlled steps, including ground contact, with an absolute tolerance of `1e-6` for position and linear velocity:
+
+```shell
+NEWTON_TEST_CUDA=1 python -m pytest -q envs/newton/tests
+```
+
+Under WSL2 (Ubuntu 24.04), both CPU and CUDA replay checks passed, and the full suite (`6 passed, 1 skipped` prior to adding the `worker_roundtrip`/`ppo_smoke` config and optional `rlinf` worker tests) passed all 7 cases with `NEWTON_TEST_CUDA=1`.
+
+Both `worker_roundtrip` commands passed on Ubuntu 24.04 under WSL2 with RLinf `v0.4.0` (`28dea4ba`), Ray 2.60.1, and PyTorch 2.11.0+cu128. Each run completed three action/observation exchanges with four worlds and verified four pre-reset terminal observations and resets. The CUDA run used the RTX 5070 Ti.
+
+The 12-update PPO check passed in the same WSL2 environment. Adam advanced from step 1 to 12 using 1,152 Newton transitions. Across the 12 updates, mean reward per environment step ranged from `-0.077997` to `-0.072447`, total loss from `0.323691` to `0.377660`, and gradient norm before clipping from `1.656645` to `2.276661`. Both output heads changed on every step.
+
+### CUDA adapter throughput
+
+To measure CUDA adapter throughput, run three trials per batch size in fresh processes. The results below use the RTX 5070 Ti under WSL2. Throughput includes observation readback and uses the median across trials. Peak pool size is the highest peak reported by Warp's CUDA allocation pool across the three trials.
+
+```shell
+for count in 32 128 512; do
+  for trial in 1 2 3; do
+    python -m envs.newton.newton_env.benchmark --num-envs "$count" --warmup 30 --steps 300
+  done
+done
+```
+
+| CUDA worlds | Median world-steps/s | Peak Warp pool (MiB) |
+| ---: | ---: | ---: |
+| 32 | 24,747 | 0.167 |
+| 128 | 97,778 | 0.392 |
+| 512 | 392,241 | 1.436 |

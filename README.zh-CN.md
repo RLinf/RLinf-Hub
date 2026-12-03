@@ -89,7 +89,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | GPU 并行仿真器、操作与人形基准、具身与智能体 RL 环境 |
+| [Newton 物理后端](envs/newton/README.zh-CN.md) | [Newton](https://github.com/newton-physics/newton) | [@AsakaTigar](https://github.com/AsakaTigar) | `v0.4.0` (`28dea4ba`) | 用 Newton 批量仿真球体，支持 RLinf 评估和 PPO 短测 |
 
 ### 真机机器人（[`robots/`](robots/)）
 

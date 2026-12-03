@@ -89,7 +89,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| *Open for contributions* | See [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | GPU-parallel simulators, manipulation/humanoid benchmarks, embodied & agentic RL envs |
+| [Newton Physics Backend](envs/newton/) | [Newton](https://github.com/newton-physics/newton) | [@AsakaTigar](https://github.com/AsakaTigar) | `v0.4.0` (`28dea4ba`) | Batched sphere simulation with RLinf evaluation and a PPO smoke test |
 
 ### Real-World Robots ([`robots/`](robots/))
 
