@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import os
-from contextlib import suppress
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
@@ -27,6 +26,7 @@ def register() -> None:
     import rlinf.agents.tool_call.parsers  # noqa: F401
     from rlinf.agents.tool_call.schema import ToolRequest
     from rlinf.algorithms.registry import register_toolcall_parser
+    from rlinf.config import SupportedModel
 
     from .chat import parse_retail_call
 
@@ -39,7 +39,4 @@ def register() -> None:
             calls = [ToolRequest(name=parsed[0], arguments=parsed[1])] if parsed else []
             return content, calls
 
-    with suppress(ModuleNotFoundError):
-        from rlinf.config import SupportedModel
-
-        SupportedModel.register("llama", force=True)
+    SupportedModel.register("llama", force=True)

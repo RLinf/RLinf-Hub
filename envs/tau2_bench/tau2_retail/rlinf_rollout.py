@@ -15,8 +15,8 @@
 """Launch a frozen-checkpoint Retail rollout on RLinf's rollout backends."""
 
 import json
+import logging
 import os
-from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import hydra
@@ -24,6 +24,8 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 
 if TYPE_CHECKING:
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+logger = logging.getLogger(__name__)
 
 
 def configure_placement(cfg: DictConfig) -> int:
@@ -90,10 +92,14 @@ def run(cfg: DictConfig) -> "DynamicRolloutResult":
         ).wait()
         return results.get()
     finally:
-        with suppress(Exception):
+        try:
             tool.stop_server().wait()
-        with suppress(Exception):
+        except Exception:
+            logger.warning("Failed to stop RetailTool server", exc_info=True)
+        try:
             rollout.stop().wait()
+        except Exception:
+            logger.warning("Failed to stop RetailRollout worker", exc_info=True)
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="retail_rollout")
