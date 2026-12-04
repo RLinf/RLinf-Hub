@@ -102,6 +102,7 @@ class RetailToolWorker(ToolWorker):
         return ToolChannelResponse(success=True, result=result)
 
     async def _serve(self) -> None:
+        # Serialize each session while bounding concurrent dispatches across sessions.
         semaphore = asyncio.Semaphore(self._max_inflight)
         inflight: set[asyncio.Task] = set()
         locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)

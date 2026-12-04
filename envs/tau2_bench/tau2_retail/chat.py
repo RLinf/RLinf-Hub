@@ -252,6 +252,7 @@ class LlamaRetailChat:
         starts = [
             i for i, msg in enumerate(messages[1:], 1) if msg.get("role") == "user"
         ]
+        # Try older boundaries first to retain the most recent complete turns.
         for start in starts:
             prompt_ids = self._render([messages[0], *messages[start:]], tools, tool_key)
             if len(prompt_ids) <= max_tokens:

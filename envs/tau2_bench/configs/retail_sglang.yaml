@@ -1,6 +1,8 @@
 rollout_backend: sglang
 tensor_parallel_size: 1
 pipeline_parallel_size: 1
+# Both rollout and actor initialize from this checkpoint.
+# Set RETAIL_MODEL_PATH before launching.
 model:
   model_path: ${oc.env:RETAIL_MODEL_PATH}
   precision: bf16

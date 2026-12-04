@@ -105,6 +105,7 @@ actor:
   sync_precision: ${rollout.model.precision}
   model:
     model_type: ${rollout.model.model_type}
+    # Reuse the rollout checkpoint; runtime weight synchronization is separate.
     model_path: ${rollout.model.model_path}
     precision: fp32
     seq_length: ${runner.seq_length}
