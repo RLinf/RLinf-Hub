@@ -72,6 +72,7 @@ class ReplayAgent(agent_loop.RetailAgentLoopWorker):
         key = request["language"], str(request["task_id"])
         index = self._replays[key]
         self._replays[key] += 1
+        # Replay success/failure actions; rewards still come from the Retail evaluator.
         if index % 2 == 0:
             _, task, *_ = _task_spec(*key, request["seed"])
             calls = [(a.name, a.arguments) for a in task.evaluation_criteria.actions]
@@ -149,6 +150,7 @@ class CheckedRollout(sglang_worker.SGLangWorker):
         ):
             return
         actor = _read("actor-slice.json")
+        # This checks one weight slice, not full-model train/inference parity.
         values = await self._backend.engine.tokenizer_manager.get_weights_by_name(
             GetWeightsByNameReqInput(name=WEIGHT_NAME, truncate_size=SAMPLE_ROWS), None
         )

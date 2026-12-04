@@ -150,6 +150,7 @@ class RetailAgentLoopWorker(MultiAgentLoopWorker):
                         version_end=generated.get("version_end"),
                     )
                 )
+            # Propagate the episode-level reward to each assistant turn for training.
             for turn in turns:
                 turn.reward_score = state["reward"]
             return MultiAgentLoopOutput(
