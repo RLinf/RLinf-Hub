@@ -167,7 +167,6 @@ rollout:
 
 The statistics JSON is a model normalization asset. LIBERO tasks and initial states come from the environment implementation and are used as inputs to inference evaluation.
 
-The current configuration uses GPUs 0 and 1, 50 concurrent environments, and 10 rollout epochs. The per-episode limit is 520 steps, and the per-epoch budget is 528 steps to accommodate 16-step action chunks. Coverage depends on the tasks, initial states, and trajectories that actually complete.
 
 ### Start evaluation
 
