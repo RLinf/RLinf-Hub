@@ -1,0 +1,7 @@
+# Tested with RLinf commit db0a529cefa2e2423d9f08adc0f52751750a02c2.
+# Use the ManiSkill release from RLinf's installer. RoboFactory's older
+# ManiSkill b12 pin lacks torch_clone_dict, which RLinf's wrapper imports.
+mani-skill==3.0.0b22
+sapien==3.0.1
+# SAPIEN 3.0.1 imports pkg_resources.
+setuptools<82
