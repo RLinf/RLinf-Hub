@@ -89,7 +89,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| *Open for contributions* | See [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | GPU-parallel simulators, manipulation/humanoid benchmarks, embodied & agentic RL envs |
+| [RoboFactory](envs/robofactory/) | [MARS-EAI/RoboFactory](https://github.com/MARS-EAI/RoboFactory) | [@luchuan1](https://github.com/luchuan1) | `db0a529` | CPU state-based evaluation for TwoRobotsStackCube |
 
 ### Real-World Robots ([`robots/`](robots/))
 

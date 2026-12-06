@@ -1,0 +1,23 @@
+seed: 0
+episodes: 3
+max_episode_steps: 500
+
+env:
+  env_type: maniskill
+  seed: ${seed}
+  auto_reset: false
+  use_rel_reward: false
+  ignore_terminations: false
+  group_size: 1
+  use_fixed_reset_state_ids: false
+  video_cfg:
+    save_video: false
+  wrap_obs_mode: simple
+  reward_mode: only_success
+  init_params:
+    id: TwoRobotsStackCube-rf
+    obs_mode: state
+    control_mode: pd_joint_pos
+    reward_mode: dense
+    sim_backend: cpu
+    max_episode_steps: ${max_episode_steps}
