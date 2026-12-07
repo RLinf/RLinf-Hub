@@ -23,7 +23,12 @@ from rlinf.agents.tool_call.schema import ToolChannelRequest
 from rlinf.workers.agent.tool_worker import ToolWorker
 from tau2.data_model.message import AssistantMessage
 from tau2.user import user_simulator
-from tau2_retail.tool_worker import RETAIL_TOOL, RetailToolWorker, tool_worker_info
+from tau2_retail.tool_worker import (
+    RETAIL_TOOL,
+    RetailToolRequest,
+    RetailToolWorker,
+    tool_worker_info,
+)
 
 
 class _AsyncChannel:
@@ -60,11 +65,16 @@ def test_worker_routes_session_requests(monkeypatch):
         worker.init_worker(inbox, outbox)
         worker.start_server()
 
-        async def request(key, kind, **args):
-            message = ToolChannelRequest(key, kind, RETAIL_TOOL, args)
+        async def request(key, kind, *, reply_key=None, **args):
+            if reply_key is None:
+                message = ToolChannelRequest(key, kind, RETAIL_TOOL, args)
+            else:
+                message = RetailToolRequest(
+                    key, kind, RETAIL_TOOL, args, reply_key=reply_key
+                )
             await inbox.put(message, async_op=True).async_wait()
             return await asyncio.wait_for(
-                outbox.get(key, async_op=True).async_wait(), 30
+                outbox.get(reply_key or key, async_op=True).async_wait(), 30
             )
 
         try:
@@ -79,6 +89,7 @@ def test_worker_routes_session_requests(monkeypatch):
             reply = await request(
                 "episode-b",
                 "execute",
+                reply_key="lookup-reply",
                 assistant={
                     "role": "assistant",
                     "tool_calls": [

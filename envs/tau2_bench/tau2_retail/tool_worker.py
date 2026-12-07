@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
@@ -26,6 +27,13 @@ from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from .session import RetailSession
 
 RETAIL_TOOL = "tau2_retail"
+
+
+@dataclass
+class RetailToolRequest(ToolChannelRequest):
+    """Keep reply correlation independent of the session's dispatch order."""
+
+    reply_key: str = field(kw_only=True)
 
 
 def tool_worker_info() -> ToolWorkerInfo:
@@ -115,8 +123,13 @@ class RetailToolWorker(ToolWorker):
                         response = await asyncio.to_thread(self._dispatch, request)
                 except Exception as exc:  # noqa: BLE001
                     response = ToolChannelResponse(success=False, result=str(exc))
+                reply_key = (
+                    request.reply_key
+                    if isinstance(request, RetailToolRequest)
+                    else request.session_id
+                )
                 await self.output_channel.put(
-                    response, key=request.session_id, async_op=True
+                    response, key=reply_key, async_op=True
                 ).async_wait()
             if request.request_type == "session_end" and not lock.locked():
                 locks.pop(request.session_id, None)

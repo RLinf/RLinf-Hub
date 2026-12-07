@@ -18,6 +18,7 @@ runner:
 
 agentloop:
   toolcall_parser: retail-json
+  tool_request_timeout_s: 300
   print_outputs: false
   is_dynamic_rollout_batch: true
 

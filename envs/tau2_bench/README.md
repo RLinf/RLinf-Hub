@@ -107,7 +107,9 @@ python -m tau2_retail --language zh
 `RetailToolWorker` is configured in
 [`configs/retail_worker.yaml`](configs/retail_worker.yaml) and registered through
 `tool_worker_info()` with `has_session=True`. Every request in one episode must
-carry the same `session_id` and `tool_name="tau2_retail"`.
+carry the same `session_id` and `tool_name="tau2_retail"`. The AgentLoop waits up to
+`agentloop.tool_request_timeout_s` seconds for a tool request (300 by default);
+session cleanup waits at most 30 seconds.
 
 | Request | Arguments | Result |
 |---|---|---|

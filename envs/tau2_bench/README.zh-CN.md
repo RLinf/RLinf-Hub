@@ -84,7 +84,7 @@ python -m tau2_retail --language en
 python -m tau2_retail --language zh
 ```
 
-`RetailToolWorker` 的配置位于 [`configs/retail_worker.yaml`](configs/retail_worker.yaml)，通过 `tool_worker_info()` 注册且 `has_session=True`。同一会话内的请求需携带相同的 `session_id`，且 `tool_name` 为 `tau2_retail`。
+`RetailToolWorker` 的配置位于 [`configs/retail_worker.yaml`](configs/retail_worker.yaml)，通过 `tool_worker_info()` 注册且 `has_session=True`。同一会话内的请求需携带相同的 `session_id`，且 `tool_name` 为 `tau2_retail`。 AgentLoop 等待工具请求的上限由 `agentloop.tool_request_timeout_s` 控制，默认 300 秒；关闭会话最多等待 30 秒。
 
 | 请求 | 参数 | 返回 |
 |---|---|---|

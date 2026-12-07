@@ -21,7 +21,6 @@ from typing import Literal
 from uuid import uuid4
 
 from omegaconf import OmegaConf
-from rlinf.agents.tool_call.schema import ToolChannelRequest
 from rlinf.algorithms.registry import get_toolcall_parser
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
@@ -31,7 +30,7 @@ from rlinf.workers.agent.agent_loop import (
 
 from . import register
 from .chat import LlamaRetailChat
-from .tool_worker import RETAIL_TOOL
+from .tool_worker import RETAIL_TOOL, RetailToolRequest
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +45,12 @@ class RetailAgentLoopWorker(MultiAgentLoopWorker):
             self.toolcall_parser = get_toolcall_parser("retail-json")
         self._chat, self._tool_in = LlamaRetailChat(self.tokenizer), None
         self.extra_keys_traj = ["termination_reason"]
+        timeout_s = cfg.agentloop.get("tool_request_timeout_s", 300)
+        if type(timeout_s) not in (int, float) or not 0 < timeout_s < float("inf"):
+            raise ValueError(
+                "Retail tool_request_timeout_s must be positive and finite"
+            )
+        self._tool_request_timeout_s = timeout_s
 
     def gen_extra_fields(
         self, task_results: list[MultiAgentLoopOutput], answer: str
@@ -86,23 +91,27 @@ class RetailAgentLoopWorker(MultiAgentLoopWorker):
                 self.tool_name_map[RETAIL_TOOL]
             ].input_channel
 
-        async def exchange() -> dict:
-            req = ToolChannelRequest(session_id, kind, RETAIL_TOOL, args)
-            await self._tool_in.put(req, async_op=True).async_wait()
-            reply = await self.tool_worker_output_channel.get(
-                session_id, async_op=True
-            ).async_wait()
-            if not reply.success:
-                raise RuntimeError(f"Retail {kind} failed: {reply.result}")
-            return reply.result
-
-        # Drain the outstanding response before session_end uses the same key.
-        task = asyncio.create_task(exchange())
+        # One session can have a cancelled request followed by a close. A late
+        # response to that request must not satisfy the close's receive.
+        req = RetailToolRequest(
+            session_id, kind, RETAIL_TOOL, args, reply_key=uuid4().hex
+        )
+        timeout_s = self._tool_request_timeout_s
+        if kind == "session_end":
+            timeout_s = min(timeout_s, 30)
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+            async with asyncio.timeout(timeout_s):
+                await self._tool_in.put(req, async_op=True).async_wait()
+                reply = await self.tool_worker_output_channel.get(
+                    req.reply_key, async_op=True
+                ).async_wait()
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Retail {kind} timed out after {timeout_s:g} s"
+            ) from exc
+        if not reply.success:
+            raise RuntimeError(f"Retail {kind} failed: {reply.result}")
+        return reply.result
 
     async def run_one_query(
         self, prompt_ids: list[int], answer: str
