@@ -203,9 +203,9 @@ def main():
                 "actor.optim.lr=0.0003",
                 "runner.max_steps=2",
                 "runner.max_epochs=2",
-                f"runner.logger.log_path={_out() / 'train-logs'}",
             ],
         )
+    cfg.runner.logger.log_path = str(_out() / "train-logs")
     try:
         run(cfg)
     finally:
