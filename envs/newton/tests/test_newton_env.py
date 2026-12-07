@@ -172,3 +172,18 @@ def test_worker_eval_guard_and_frozen_metrics() -> None:
     env.reset([0])
     _, metrics_after_reset = NewtonEnvWorker._step_newton(env, actions)
     assert metrics_after_reset["episode_length"].tolist() == [2]
+
+    staggered = NewtonEnv(num_envs=2, max_episode_steps=3, auto_reset=False)
+    staggered.reset()
+    staggered.step(np.zeros((2, 3), dtype=np.float32))
+    staggered.reset([1])
+    snap = staggered.truncated
+    assert not np.shares_memory(snap, staggered._elapsed_steps)
+    step_two = np.zeros((2, 2, 3), dtype=np.float32)
+    _, metrics_w0 = NewtonEnvWorker._step_newton(staggered, step_two)
+    assert snap.tolist() == [False, False]
+    assert metrics_w0["episode_length"].tolist() == [3]
+    _, metrics_w1 = NewtonEnvWorker._step_newton(staggered, step_two)
+    assert metrics_w1["episode_length"].tolist() == [3]
+    _, metrics_both_frozen = NewtonEnvWorker._step_newton(staggered, step_two)
+    assert metrics_both_frozen == {}

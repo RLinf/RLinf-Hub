@@ -2,11 +2,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-本目录基于 [Newton](https://github.com/newton-physics/newton) 实现 `NewtonEnv` 与 `NewtonEnvWorker`，可在 CPU 或 CUDA 上批量运行相互隔离的球体并行环境，并通过 RLinf（`v0.4.0`，commit `28dea4ba`）的 `EnvWorker` 与 Ray 通道完成评估和训练。当前验证仅覆盖这一由代码生成的球体场景和单随机种子短测，长程训练和机器人任务不在本目录范围内。
+本目录基于 [Newton](https://github.com/newton-physics/newton) 实现 `NewtonEnv` 与 `NewtonEnvWorker`，可在 CPU 或 CUDA 上批量运行相互隔离的球体并行环境，并通过 `EnvWorker` 和 Ray 通道接入 RLinf（`v0.4.0`，commit `28dea4ba`）。验证仅覆盖程序生成的球体场景和单随机种子短测，不包含长程训练和机器人任务。
 
 ## 安装
 
-在 RLinf-Hub 根目录下，使用 Python 3.12 环境安装固定版本的 Newton 1.8.0、Warp 1.20.0 与 Hydra 1.3.2。场景由代码生成，以无窗口模式运行；启用 CUDA 需要兼容的 NVIDIA 驱动。
+在 RLinf-Hub 根目录下，使用 Python 3.12 环境安装固定版本的 Newton 1.8.0、Warp 1.20.0 与 Hydra 1.3.2。场景由程序生成，以无窗口模式运行；启用 CUDA 需要兼容的 NVIDIA 驱动。
 
 ```shell
 python -m pip install -r envs/newton/requirements.txt
@@ -31,7 +31,7 @@ python -m pip install -r envs/newton/requirements.txt
 | 入口脚本 | 配置文件 | 公开类 | 默认设备与关键配置 |
 |---|---|---|---|
 | `python -m envs.newton.newton_env.smoke` | `envs/newton/configs/smoke.yaml` | `NewtonEnv` | `env.device=cpu`，`env.num_envs=4`，`env.max_episode_steps=96`，`env.auto_reset=true`，`chunk_steps=8` |
-| `python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`，`env.eval.total_num_envs=4`，`env.eval.max_episode_steps=6`，`env.eval.auto_reset=true` |
+| `python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`，`env.eval.total_num_envs=4`，`env.eval.max_episode_steps=6`，`env.eval.auto_reset=true`，`rollout.model.num_action_chunks=4` |
 | `python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`，`env.train.total_num_envs=4`，`env.train.auto_reset=false`，`ppo.updates=1` |
 
 ### 独立运行（`NewtonEnv`）
@@ -47,13 +47,13 @@ python -m envs.newton.newton_env.smoke env.device=cuda env.num_envs=32
 
 `chunk_step` 接收形状为 `[N, K, 3]` 的 NumPy 数组，表示 `N` 个并行环境在 `K` 步内的三轴归一化力指令。每步返回的观测包含形状为 `[N, 6]` 的 `states`，前 3 项为 XYZ 位置，后 3 项为线速度。
 
-奖励为高度误差绝对值的相反数。奖励、终止和截断数组的形状均为 `[N, K]`。开启自动重置后，达到上限的并行环境会在动作块末尾重置，最后一项 info 保留重置前的观测和布尔掩码。
+奖励为球体高度与目标生成高度（`0.75`）绝对误差的相反数。奖励、终止和截断数组的形状均为 `[N, K]`，`chunk_step` 同时返回长度为 `K` 的每步 info 字典列表。开启自动重置后，达到步数上限的并行环境会在动作块末尾重置，最后一步的 info 字典保留重置前的观测（`final_observation`）和布尔掩码（`_final_observation`）。
 
 ### 接入 RLinf（`NewtonEnvWorker`）
 
 在 RLinf-Hub 根目录启动接入 RLinf 的脚本时需设置 `PYTHONPATH="$PWD"`，让驱动进程和每个拉起的 Ray worker 都能导入 `envs.newton.newton_env`。
 
-使用 `envs/newton/configs/worker_roundtrip.yaml` 在 CPU（默认）或 CUDA 上启动单机评估。每个并行环境执行 3 个固定动作块，回合长度设为 6 步，以覆盖回合在第 2 个动作块中途截断的情况：
+使用 `envs/newton/configs/worker_roundtrip.yaml` 在 CPU（默认）或 CUDA 上启动单机评估。每个并行环境发送 3 个长度为 4 步的固定动作块，回合长度设为 6 步，使截断发生在第 2 个动作块中途：
 
 ```shell
 PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip
@@ -77,26 +77,26 @@ PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke ppo.updates=12
 
 ## 验证
 
-### CPU 契约测试
+### CPU 接口测试
 
-在 RLinf-Hub 根目录运行 CPU 测试，覆盖 Hydra 配置（`smoke.yaml`、`worker_roundtrip.yaml`、`ppo_smoke.yaml`）、球体与地面接触、并行环境隔离、指定环境重置、动作块边界和输入校验；若当前环境已安装 `rlinf`，同时覆盖 `NewtonEnvWorker` 校验与计数测试：
+在 RLinf-Hub 根目录运行 CPU 测试，覆盖 Hydra 配置（`smoke.yaml`、`worker_roundtrip.yaml`、`ppo_smoke.yaml`）、球体与地面接触、并行环境隔离、指定环境重置、动作块边界和输入校验；若环境已安装 `rlinf`，同时覆盖 `NewtonEnvWorker` 校验与计数测试：
 
 ```shell
 python -m pip install pytest
 python -m pytest -q envs/newton/tests
 ```
 
-在 Windows 与 Python 3.12 环境下，未安装 `rlinf` 且未启用 CUDA 对比时 pytest 输出 `7 passed, 2 skipped`。独立的 `smoke` 命令已在 4 个 CPU 并行环境和 32 个 CUDA 并行环境下通过验证，GPU 为 NVIDIA GeForce RTX 5070 Ti。
+在 Windows 与 Python 3.12 环境下，未安装 `rlinf` 且未启用 CUDA 轨迹对比时 pytest 输出 `7 passed, 2 skipped`。独立的 `smoke` 命令已在 4 个 CPU 并行环境和 32 个 CUDA 并行环境下通过验证，GPU 为 NVIDIA GeForce RTX 5070 Ti。
 
 ### CUDA 轨迹对比与 RLinf 短测
 
-启用 CUDA 轨迹对比后运行测试套件。轨迹测试在 CPU 和 CUDA 上分别用原生 Newton 对照适配层，比较 96 步中的位置与线速度，覆盖地面接触，绝对容差为 `1e-6`：
+在 Linux 或 WSL2 的 bash 环境中开启 CUDA 轨迹对比并运行完整测试套件。轨迹测试在 CPU 和 CUDA 上分别将适配层与原生 Newton 对照，比较含地面接触在内的 96 步位置与线速度，绝对容差为 `1e-6`：
 
 ```shell
 NEWTON_TEST_CUDA=1 python -m pytest -q envs/newton/tests
 ```
 
-在 WSL2（Ubuntu 24.04）上，CPU 和 CUDA 轨迹对比均已通过；在本次补充 `worker_roundtrip`/`ppo_smoke` 配置及可选 `rlinf` worker 单测前，开启 `NEWTON_TEST_CUDA=1` 时完整套件的 7 项测试全部通过。
+在安装 `rlinf` 的 WSL2（Ubuntu 24.04）环境中开启 `NEWTON_TEST_CUDA=1` 后，pytest 输出 `9 passed, 0 skipped`（包含 CPU 与 CUDA 原生轨迹对比以及 `NewtonEnvWorker` 校验）。在未安装 `rlinf` 的 Windows（RTX 5070 Ti）上开启 `NEWTON_TEST_CUDA=1` 时，pytest 输出 `8 passed, 1 skipped`。
 
 两条 `worker_roundtrip` 命令均在 WSL2 的 Ubuntu 24.04 上通过验证，使用 RLinf `v0.4.0`（`28dea4ba`）、Ray 2.60.1 与 PyTorch 2.11.0+cu128。每次运行包含 4 个并行环境，完成 3 轮动作与观测交换，并核对 4 个重置前的终止观测与重置结果；CUDA 仿真使用 RTX 5070 Ti。
 
@@ -104,7 +104,7 @@ NEWTON_TEST_CUDA=1 python -m pytest -q envs/newton/tests
 
 ### CUDA 适配层吞吐量
 
-每个批量大小用独立进程试跑 3 次，以测量 CUDA 适配层吞吐量。下表结果来自 WSL2 上的 RTX 5070 Ti。吞吐量包含观测读回，取 3 次中的中位数；显存峰值取 Warp CUDA 显存池在 3 次试跑中报告的最高值。
+测量 CUDA 适配层吞吐量时，在 Linux 或 WSL2 的 bash 环境中对每个批量大小用独立进程运行 3 次。下表结果来自 WSL2 上的 RTX 5070 Ti。吞吐量包含观测读回，取 3 次中的中位数；显存峰值取 Warp CUDA 显存池在 3 次运行中报告的最高值。
 
 ```shell
 for count in 32 128 512; do
