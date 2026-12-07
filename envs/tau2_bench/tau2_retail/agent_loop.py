@@ -16,6 +16,7 @@
 
 import asyncio
 import json
+import logging
 from typing import Literal
 from uuid import uuid4
 
@@ -31,6 +32,8 @@ from rlinf.workers.agent.agent_loop import (
 from . import register
 from .chat import LlamaRetailChat
 from .tool_worker import RETAIL_TOOL
+
+logger = logging.getLogger(__name__)
 
 
 class RetailAgentLoopWorker(MultiAgentLoopWorker):
@@ -112,6 +115,7 @@ class RetailAgentLoopWorker(MultiAgentLoopWorker):
             seq_len - 1,
             OmegaConf.select(self.cfg, "data.max_prompt_length", default=seq_len - 1),
         )
+        succeeded = False
         try:
             state = await self._request(session_id, "session_start", json.loads(answer))
             messages, tools = self._chat.start(state), state["tools"]
@@ -153,12 +157,22 @@ class RetailAgentLoopWorker(MultiAgentLoopWorker):
             # Propagate the episode-level reward to each assistant turn for training.
             for turn in turns:
                 turn.reward_score = state["reward"]
-            return MultiAgentLoopOutput(
+            result = MultiAgentLoopOutput(
                 single_turn_outputs=turns,
                 extra_fields={"termination_reason": state["termination_reason"]},
             )
+            succeeded = True
+            return result
         finally:
-            await self._request(session_id, "session_end")
+            try:
+                await self._request(session_id, "session_end")
+            except Exception:
+                if succeeded:
+                    raise
+                # Report cleanup without replacing the original error or cancellation.
+                logger.warning(
+                    "Failed to close Retail session %s", session_id, exc_info=True
+                )
 
 
 def launch_retail_workers(
