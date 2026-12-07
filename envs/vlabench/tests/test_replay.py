@@ -18,6 +18,7 @@ import json
 import os
 import random
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -25,6 +26,51 @@ from omegaconf import OmegaConf
 from vlabench_hub.env import FlowerEpisode
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_default_replay_inputs():
+    cfg = OmegaConf.load(ROOT / "configs/flower.yaml")
+    assert cfg.track == "track_3_common_sense" and cfg.episode == 0
+    controls = np.loadtxt(ROOT / "vlabench_hub/flower.csv", delimiter=",")
+    assert controls.shape == (181, 9)
+    assert np.isfinite(controls).all()
+    assert 0 < cfg.chunk_size < len(controls) <= cfg.max_steps
+
+
+def test_episode_lifecycle():
+    episode = FlowerEpisode(OmegaConf.load(ROOT / "configs/flower.yaml"))
+    action = np.zeros((1, 9))
+    with pytest.raises(RuntimeError, match="Reset"):
+        episode.step_chunk(action)
+    simulator = Mock()
+    episode.env = simulator
+    episode.done = True
+    with pytest.raises(RuntimeError, match="Reset"):
+        episode.step_chunk(action)
+    episode.close()
+    episode.close()
+    simulator.close.assert_called_once_with()
+    with pytest.raises(RuntimeError, match="Reset"):
+        episode.step_chunk(action)
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        np.zeros(9),
+        np.zeros((2, 8)),
+        np.empty((0, 9)),
+        np.full((1, 9), np.nan),
+        np.full((1, 9), np.inf),
+    ],
+)
+def test_invalid_chunk_never_steps_simulator(actions):
+    episode = FlowerEpisode(OmegaConf.load(ROOT / "configs/flower.yaml"))
+    episode.env = Mock()
+    episode.done = False
+    with pytest.raises(ValueError):
+        episode.step_chunk(actions)
+    episode.env.step.assert_not_called()
 
 
 def native_trace(cfg, actions):
@@ -70,6 +116,11 @@ def native_trace(cfg, actions):
         env.close()
 
 
+@pytest.mark.skipif(
+    os.getenv("VLABENCH_TEST_NATIVE") != "1"
+    and os.getenv("VLABENCH_TEST_WORKER") != "1",
+    reason="Set VLABENCH_TEST_NATIVE=1 or VLABENCH_TEST_WORKER=1 for live replay.",
+)
 @pytest.mark.parametrize(("index", "limit"), [(1, 2), (0, 400)])
 def test_native_replay(index, limit):
     cfg = OmegaConf.load(ROOT / "configs/flower.yaml")

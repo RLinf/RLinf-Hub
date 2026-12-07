@@ -62,11 +62,11 @@ class FlowerEpisode:
         actions = np.asarray(actions, dtype=np.float64)
         if actions.ndim != 2 or actions.shape[1] != 9 or len(actions) == 0:
             raise ValueError("Expected a nonempty [time, 9] array of Franka controls.")
+        if not np.isfinite(actions).all():
+            raise ValueError("Expected finite Franka controls.")
         spec = self.env.action_spec()
         for action in actions:
             spec.validate(action)
-        if not np.isfinite(actions).all():
-            raise ValueError("Expected finite Franka controls.")
 
         transitions = []
         env = self.env

@@ -89,7 +89,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | @cyanseek | `28dea4b` | 语言指令插花场景回放 |
+| [VLABench](envs/vlabench/README.zh-CN.md) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | @cyanseek | `28dea4b` | 语言指令插花场景回放 |
 
 ### 真机机器人（[`robots/`](robots/)）
 
