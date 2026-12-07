@@ -140,6 +140,8 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
 bash envs/tau2_bench/reproduce/run_acceptance.sh
 ```
 
+A800 的环境如果只安装了 FlashAttention 4，当前固定版本的 RLinf 可能为 FSDP actor 选中 CuTe 内核，导致前向计算失败。请使用兼容 Ampere 的 attention 构建，或在独立环境中不安装外部 FlashAttention，让 actor 选择 PyTorch SDPA。这不会改变 SGLang rollout 的 Triton 后端。
+
 如果 RLinf 是源码 `--no-root` 安装，需确保 `Megatron-LM` 在 `PYTHONPATH` 中（`AgentRunner` 在 FSDP 模式下仍会导入 `megatron.core`）。脚本先运行离线测试，再在单卡上对任务 `en/34` 使用重放动作和固定顾客回复跑两步训练，通过时打印 `PASS` 并写出 `acceptance.json`（`"passed": true`）、`cpu.log` 和 `gpu.log`（可传入一个空目录指定输出路径）。
 
 | 检查项 | 覆盖范围 | 结果 |

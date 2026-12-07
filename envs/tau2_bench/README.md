@@ -180,6 +180,12 @@ key required):
 bash envs/tau2_bench/reproduce/run_acceptance.sh
 ```
 
+On A800, an environment with only FlashAttention 4 can make the pinned RLinf
+actor select a CuTe kernel that fails during the FSDP forward pass. Use an
+Ampere-compatible attention build, or a separate environment without an external
+FlashAttention package so the actor selects PyTorch SDPA. This does not change
+SGLang's Triton rollout backend.
+
 If RLinf was installed from source with `--no-root`, keep `Megatron-LM` on
 `PYTHONPATH` because `AgentRunner` imports `megatron.core` even in FSDP mode.
 The script runs the offline CPU suite, then runs two single-GPU training steps
