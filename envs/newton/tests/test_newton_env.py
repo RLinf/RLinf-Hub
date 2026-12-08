@@ -47,11 +47,18 @@ def test_hydra_rlinf_configs() -> None:
     assert eval_cfg.env.eval.device == "cpu"
     assert eval_cfg.env.eval.auto_reset is True
     assert ppo_cfg.runner.only_eval is False
+    assert ppo_cfg.runner.max_epochs == 1
     assert ppo_cfg.env.eval is None
     assert ppo_cfg.env.train.env_type == "newton"
     assert ppo_cfg.env.train.device == "cuda"
     assert ppo_cfg.env.train.auto_reset is False
-    assert ppo_cfg.rollout.model == ppo_cfg.actor.model
+    assert ppo_cfg.actor.training_backend == "fsdp"
+    assert ppo_cfg.actor.model.model_type == "mlp_policy"
+    assert ppo_cfg.actor.model.obs_dim == 6
+    assert ppo_cfg.actor.model.action_dim == 3
+    assert ppo_cfg.actor.model.add_value_head is True
+    assert ppo_cfg.rollout.rollout_backend == "huggingface"
+    assert ppo_cfg.weight_syncer.type == "patch"
 
 
 def test_world_isolation_and_partial_reset() -> None:
@@ -187,3 +194,19 @@ def test_worker_eval_guard_and_frozen_metrics() -> None:
     assert metrics_w1["episode_length"].tolist() == [3]
     _, metrics_both_frozen = NewtonEnvWorker._step_newton(staggered, step_two)
     assert metrics_both_frozen == {}
+
+    # env_interact_step returns torch.Tensor observations, clips finite Gaussian actions,
+    # and rejects non-finite policy outputs.
+    import torch
+
+    worker.env_list = [NewtonEnv(num_envs=2, max_episode_steps=4, auto_reset=False)]
+    worker.env_list[0].reset()
+    clipped_out, _, _ = worker.env_interact_step(
+        torch.full((2, 1, 3), 2.5, dtype=torch.float32), stage_id=0
+    )
+    assert isinstance(clipped_out.obs["states"], torch.Tensor)
+    assert clipped_out.obs["states"].shape == (2, 6)
+    with pytest.raises(ValueError, match="finite"):
+        worker.env_interact_step(
+            torch.full((2, 1, 3), float("inf"), dtype=torch.float32), stage_id=0
+        )

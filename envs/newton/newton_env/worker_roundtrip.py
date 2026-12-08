@@ -26,7 +26,7 @@ from rlinf.utils.placement import HybridComponentPlacement
 
 from .worker import NewtonEnvWorker
 
-ObservationSample = tuple[np.ndarray, np.ndarray | None]
+ObservationSample = tuple[torch.Tensor, torch.Tensor | None]
 
 
 class FixedActionRollout(Worker):
@@ -127,7 +127,7 @@ def main(cfg: DictConfig) -> None:
             if (
                 states is None
                 or states.shape != (num_envs, 6)
-                or not np.isfinite(states).all()
+                or not torch.isfinite(states).all()
             ):
                 raise RuntimeError(
                     f"Expected finite Newton states with shape ({num_envs}, 6)"

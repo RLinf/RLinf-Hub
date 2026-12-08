@@ -25,6 +25,20 @@ from rlinf.workers.env.env_worker import EnvWorker
 from .env import NewtonEnv
 
 
+def _to_torch_obs(obs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    return {"states": torch.as_tensor(obs["states"], dtype=torch.float32)}
+
+
+class _TorchNewtonEnv(NewtonEnv):
+    """Wrap NewtonEnv reset observations as torch tensors for RLinf policies."""
+
+    def reset(
+        self, env_idx: np.ndarray | list[int] | None = None
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        obs, info = super().reset(env_idx)
+        return _to_torch_obs(obs), info
+
+
 class NewtonEnvWorker(EnvWorker):
     """Run Newton through the stock EnvWorker training and evaluation loops."""
 
@@ -51,7 +65,7 @@ class NewtonEnvWorker(EnvWorker):
         if not insert_delay and not cfg.auto_reset:
             raise ValueError("Newton evaluation requires auto_reset=true")
         return [
-            NewtonEnv(
+            _TorchNewtonEnv(
                 num_envs=num_envs_per_stage,
                 device=cfg.device,
                 max_episode_steps=cfg.max_episode_steps,
@@ -71,6 +85,9 @@ class NewtonEnvWorker(EnvWorker):
     ) -> tuple[EnvOutput, dict[str, torch.Tensor], dict[str, Any]]:
         """Advance the Newton training environment and publish its transition."""
         actions = chunk_actions.detach().to(device="cpu", dtype=torch.float32).numpy()
+        if not np.isfinite(actions).all():
+            raise ValueError("Policy actions must be finite")
+        actions = np.clip(actions, -1.0, 1.0)
         output, metrics = self._step_newton(self.env_list[stage_id], actions)
         return output, metrics, {}
 
@@ -85,9 +102,10 @@ class NewtonEnvWorker(EnvWorker):
         truncated = torch.from_numpy(truncations)
         terminated = torch.from_numpy(terminations)
         dones = terminated | truncated
+        final_obs = infos[-1].get("final_observation")
         output = EnvOutput(
-            obs=obs[-1],
-            final_obs=infos[-1].get("final_observation"),
+            obs=_to_torch_obs(obs[-1]),
+            final_obs=_to_torch_obs(final_obs) if final_obs is not None else None,
             env_infos=infos[-1],
             transition=EnvTransition(
                 rewards=torch.from_numpy(rewards),

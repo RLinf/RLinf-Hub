@@ -20,7 +20,7 @@ python -m pip install -r envs/newton/requirements.txt
 python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128
 git clone https://github.com/RLinf/RLinf.git ../RLinf
 git -C ../RLinf checkout 28dea4ba95a40111eb9e2c227d86fb63d329d083
-python -m pip install -e ../RLinf gymnasium imageio regex
+python -m pip install -e ../RLinf gymnasium imageio regex "transformers>=4.51,<=4.57.6"
 python -m pip install -r envs/newton/requirements.txt
 ```
 
@@ -31,8 +31,8 @@ python -m pip install -r envs/newton/requirements.txt
 | 入口脚本 | 配置文件 | 公开类 | 默认设备与关键配置 |
 |---|---|---|---|
 | `python -m envs.newton.newton_env.smoke` | `envs/newton/configs/smoke.yaml` | `NewtonEnv` | `env.device=cpu`，`env.num_envs=4`，`env.max_episode_steps=96`，`env.auto_reset=true`，`chunk_steps=8` |
-| `python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`，`env.eval.total_num_envs=4`，`env.eval.max_episode_steps=6`，`env.eval.auto_reset=true`，`rollout.model.num_action_chunks=4` |
-| `python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`，`env.train.total_num_envs=4`，`env.train.auto_reset=false`，`ppo.updates=1` |
+| `PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`，`env.eval.total_num_envs=4`，`env.eval.max_episode_steps=6`，`env.eval.auto_reset=true`，`rollout.model.num_action_chunks=4` |
+| `PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`，`env.train.total_num_envs=4`，`env.train.auto_reset=false`，`actor.model.model_type=mlp_policy`，`runner.max_epochs=1` |
 
 ### 独立运行（`NewtonEnv`）
 
@@ -53,7 +53,7 @@ python -m envs.newton.newton_env.smoke env.device=cuda env.num_envs=32
 
 在 RLinf-Hub 根目录启动接入 RLinf 的脚本时需设置 `PYTHONPATH="$PWD"`，让驱动进程和每个拉起的 Ray worker 都能导入 `envs.newton.newton_env`。
 
-使用 `envs/newton/configs/worker_roundtrip.yaml` 在 CPU（默认）或 CUDA 上启动单机评估。每个并行环境发送 3 个长度为 4 步的固定动作块，回合长度设为 6 步，使截断发生在第 2 个动作块中途：
+使用 `envs/newton/configs/worker_roundtrip.yaml` 在 CPU（默认）或 CUDA 上启动单机评估。评估向每个并行环境发送 3 个长度为 4 步的固定动作块，回合长度设为 6 步，使截断发生在第 2 个动作块中途：
 
 ```shell
 PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip
@@ -62,18 +62,16 @@ PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip env.eval.dev
 
 两个 Ray actor 通过 RLinf 通道收发固定的三轴动作与观测。脚本核对重置前后的观测和回合长度，通过后输出 `Newton EnvWorker round trip passed`。
 
-在同一个 RLinf Python 环境中，使用 `envs/newton/configs/ppo_smoke.yaml` 在 RLinf-Hub 根目录运行 PPO 短测。两条命令分别在默认 CUDA 场景中更新 1 轮（默认）和 12 轮：
+在同一个 RLinf Python 环境中，使用 `envs/newton/configs/ppo_smoke.yaml` 在 RLinf-Hub 根目录运行 PPO 短测。两条命令分别在默认 CUDA 场景中运行 1 轮（默认）和 12 轮：
 
 ```shell
 PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke
-PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke ppo.updates=12
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke runner.max_epochs=12
 ```
 
-默认配置运行 4 个并行环境，每个并行环境采样 24 步，策略随机种子为 7。RLinf 的训练 `EnvWorker` 通过通道返回 Newton 奖励。
+默认配置运行 4 个 CUDA 并行环境，每个并行环境采样 24 步，actor 随机种子为 7。入口脚本将 `NewtonEnvWorker` 与 RLinf 内置的 `MLPPolicy`、`MultiStepRolloutWorker`、`EmbodiedFSDPActor` 和 `EmbodiedRunner` 组合，每轮依次执行 rollout 采样、GAE 计算、FSDP PPO 更新以及 actor 到 rollout 的 patch 权重同步。
 
-小型 PyTorch actor-critic 使用 RLinf 的 GAE 与带裁剪 PPO 损失，每轮采样后在 CPU 上执行一次 Adam 更新，下一轮沿用更新后的策略与 Adam 状态。
-
-确认损失和梯度均为有限值，且 actor 和 critic 两个输出头的参数都有更新后，脚本输出 `Newton PPO update passed`。
+`EmbodiedRunner` 每轮都会打印指标表，全部轮次完成后脚本输出 `Newton PPO update passed`。
 
 ## 验证
 
@@ -100,7 +98,7 @@ NEWTON_TEST_CUDA=1 python -m pytest -q envs/newton/tests
 
 两条 `worker_roundtrip` 命令均在 WSL2 的 Ubuntu 24.04 上通过验证，使用 RLinf `v0.4.0`（`28dea4ba`）、Ray 2.60.1 与 PyTorch 2.11.0+cu128。每次运行包含 4 个并行环境，完成 3 轮动作与观测交换，并核对 4 个重置前的终止观测与重置结果；CUDA 仿真使用 RTX 5070 Ti。
 
-12 轮 PPO 短测在相同的 WSL2 环境中通过。Adam 从第 1 步连续更新到第 12 步，共使用 1,152 条 Newton 状态转移。这 12 轮中，按环境步计算的各轮平均奖励为 `-0.077997` 到 `-0.072447`，总损失为 `0.323691` 到 `0.377660`，裁剪前的梯度范数为 `1.656645` 到 `2.276661`，两个输出头每轮的权重都有变化。
+12 轮 PPO 短测（`runner.max_epochs=12`）在相同的 WSL2 环境中通过，直接复用 RLinf 的 `MLPPolicy`、`MultiStepRolloutWorker`、`EmbodiedFSDPActor` 与 `EmbodiedRunner`，每轮执行 patch 权重同步，共完成 12 轮更新与 1,152 条 Newton 状态转移。这 12 轮中，rollout 平均奖励为 `-0.079` 到 `-0.070`，`actor/total_loss` 为 `0.154` 到 `0.229`，`critic/value_loss` 为 `0.461` 到 `0.686`，`actor/grad_norm` 为 `5.172` 到 `7.214`。
 
 ### CUDA 适配层吞吐量
 

@@ -20,7 +20,7 @@ For a fresh RLinf setup on NVIDIA hosts, install the CUDA build of PyTorch first
 python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128
 git clone https://github.com/RLinf/RLinf.git ../RLinf
 git -C ../RLinf checkout 28dea4ba95a40111eb9e2c227d86fb63d329d083
-python -m pip install -e ../RLinf gymnasium imageio regex
+python -m pip install -e ../RLinf gymnasium imageio regex "transformers>=4.51,<=4.57.6"
 python -m pip install -r envs/newton/requirements.txt
 ```
 
@@ -31,8 +31,8 @@ Each entry script reads a Hydra YAML recipe under `envs/newton/configs/`:
 | Entry script | Config | Public class | Default device and key settings |
 |---|---|---|---|
 | `python -m envs.newton.newton_env.smoke` | `envs/newton/configs/smoke.yaml` | `NewtonEnv` | `env.device=cpu`, `env.num_envs=4`, `env.max_episode_steps=96`, `env.auto_reset=true`, `chunk_steps=8` |
-| `python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`, `env.eval.total_num_envs=4`, `env.eval.max_episode_steps=6`, `env.eval.auto_reset=true`, `rollout.model.num_action_chunks=4` |
-| `python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`, `env.train.total_num_envs=4`, `env.train.auto_reset=false`, `ppo.updates=1` |
+| `PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip` | `envs/newton/configs/worker_roundtrip.yaml` | `NewtonEnvWorker` | `env.eval.device=cpu`, `env.eval.total_num_envs=4`, `env.eval.max_episode_steps=6`, `env.eval.auto_reset=true`, `rollout.model.num_action_chunks=4` |
+| `PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke` | `envs/newton/configs/ppo_smoke.yaml` | `NewtonEnvWorker` | `env.train.device=cuda`, `env.train.total_num_envs=4`, `env.train.auto_reset=false`, `actor.model.model_type=mlp_policy`, `runner.max_epochs=1` |
 
 ### Standalone environment (`NewtonEnv`)
 
@@ -62,18 +62,16 @@ PYTHONPATH="$PWD" python -m envs.newton.newton_env.worker_roundtrip env.eval.dev
 
 Two Ray actors exchange fixed XYZ actions and observations over RLinf channels. Look for `Newton EnvWorker round trip passed` after the launcher checks the observations before and after reset and the reported episode lengths.
 
-In the same RLinf Python environment, launch the PPO smoke test (`envs/newton/configs/ppo_smoke.yaml`) from the RLinf-Hub root. The commands run one (default) or 12 updates on the CUDA scene:
+In the same RLinf Python environment, launch the PPO smoke test (`envs/newton/configs/ppo_smoke.yaml`) from the RLinf-Hub root. The commands run one (default) or 12 epochs on the CUDA scene:
 
 ```shell
 PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke
-PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke ppo.updates=12
+PYTHONPATH="$PWD" python -m envs.newton.newton_env.ppo_smoke runner.max_epochs=12
 ```
 
-The recipe uses four sphere worlds, 24 steps per world, and policy seed 7. RLinf's training `EnvWorker` returns Newton rewards over its channels.
+The recipe uses four CUDA sphere worlds, 24 steps per world, and actor seed 7. It launches RLinf's `MLPPolicy`, `MultiStepRolloutWorker`, `EmbodiedFSDPActor`, and `EmbodiedRunner` alongside `NewtonEnvWorker`, running rollout generation, GAE advantage estimation, FSDP PPO updates, and actor-to-rollout patch weight sync each epoch.
 
-A small PyTorch actor-critic uses RLinf's GAE and clipped PPO loss for one CPU Adam step per rollout. Successive rollouts use the updated policy and retain Adam's state.
-
-The launcher prints `Newton PPO update passed` after it confirms finite loss and gradients and a parameter change in both the actor and critic heads.
+`EmbodiedRunner` logs the step metrics table on every epoch, and the launcher prints `Newton PPO update passed` once all configured epochs complete.
 
 ## Verification
 
@@ -100,7 +98,7 @@ Under WSL2 (Ubuntu 24.04) with `rlinf` installed and `NEWTON_TEST_CUDA=1`, pytes
 
 Both `worker_roundtrip` commands passed on Ubuntu 24.04 under WSL2 with RLinf `v0.4.0` (`28dea4ba`), Ray 2.60.1, and PyTorch 2.11.0+cu128. Each run completed three action/observation exchanges with four worlds and verified four pre-reset terminal observations and resets. The CUDA run used the RTX 5070 Ti.
 
-The 12-update PPO check passed in the same WSL2 environment. Adam advanced from step 1 to 12 using 1,152 Newton transitions. Across the 12 updates, mean reward per world step ranged from `-0.077997` to `-0.072447`, total loss from `0.323691` to `0.377660`, and gradient norm before clipping from `1.656645` to `2.276661`. Both output heads changed on every step.
+The 12-epoch PPO check (`runner.max_epochs=12`) passed in the same WSL2 environment using RLinf's `MLPPolicy`, `MultiStepRolloutWorker`, `EmbodiedFSDPActor`, and `EmbodiedRunner`, completing 12 epochs over 1,152 Newton transitions with patch weight sync on each epoch. Across the 12 epochs, mean rollout reward ranged from `-0.079` to `-0.070`, `actor/total_loss` from `0.154` to `0.229`, `critic/value_loss` from `0.461` to `0.686`, and `actor/grad_norm` from `5.172` to `7.214`.
 
 ### CUDA adapter throughput
 
