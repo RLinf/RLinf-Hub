@@ -209,19 +209,19 @@ On Hub commit `8638654`, the repository checks reported no findings and the CPU 
 | Actor updates | Both steps produced nonzero gradients and changed BF16 values in the sampled `q_proj` weights. |
 | SGLang weight readback | `exact_bf16_match: true` for the sampled `[16, 3072]` tensor after step 1. |
 
-### Live Qwen 14B GRPO verification
+### Live Qwen 14B GRPO and TP=2 readback
 
-This two-step run checked the path from model-generated Retail tool calls to GRPO actor updates at Hub commit `8638654`. The trainable BF16 actor was Qwen2.5-14B-Instruct and generated the assistant actions. FSDP2 and SGLang TP=2 shared two A800 80 GB GPUs. A separate frozen Qwen2.5-14B-Instruct instance on a third A800 80 GB simulated the customer. The run used the original Retail evaluator and sampled four trajectories per task per step on `en/50` (transfer to a human agent) and `en/73` (return an order).
+This two-step run used Qwen2.5-14B-Instruct both to generate assistant actions and as the trainable BF16 actor. FSDP2 and SGLang TP=2 shared two A800 80 GB GPUs; a separate frozen Qwen2.5-14B-Instruct instance on a third A800 simulated the customer. Using the original Retail evaluator, it sampled four trajectories per task per step on `en/50` (transfer to a human agent) and `en/73` (return an order). The run used seed `42`, up to 18 simulator steps, 192 new tokens per action, sampling temperature `0.95`, and an SGLang rollout memory fraction of `0.43`.
 
-The training run finished two steps with exit code 0. Across 16 trajectories, the assistant executed 56 Retail tool calls, of which 49 returned without a tool error. Four trajectories received positive reward.
+The run completed two training steps with exit code 0. Sixteen trajectories made 43 Retail tool calls; 33 returned without a tool error. The two trajectory batches and training measurements were:
 
-| Step | `en/50` rewards | `en/73` rewards | Actor gradient norm | Changed BF16 values in sampled `q_proj` slices |
+| Step | `en/50` rewards | `en/73` rewards | Actor gradient norm | Changed BF16 values in sampled `q_proj` slice (rank 0 / rank 1) |
 |---|---|---|---:|---:|
-| 1 | `[0, 1, 1, 0]` | `[0, 0, 0, 1]` | 2.4491 | 4,593 |
-| 2 | `[0, 0, 0, 0]` | `[0, 0, 0, 1]` | 1.5403 | 3,708 |
+| 1 | `[0, 1, 1, 1]` | `[1, 0, 1, 0]` | 2.7492 | 1,933 / 2,764 |
+| 2 | `[1, 1, 1, 1]` | `[0, 0, 0, 1]` | 0 | 962 / 1,483 |
 
-Retail scored the model-generated trajectories, and synchronous GRPO used those rewards to update the actor. The table sums the changed BF16 values across the two FSDP2 ranks.
+For the step-1 sync, a read-only check captured the initial and updated Q projection from SGLang's fused `qkv_proj` on both TP ranks. After actor step 1 and before rollout step 2, each SGLang BF16 slice exactly matched the updated actor slice: `[16, 5120]` per rank, 163,840 values total. The pre-update baseline matched as well. Relative to that baseline, 1,933 values changed on rank 0 and 2,764 on rank 1. This check covers only sampled Q-projection slices from the first layer, not the full model.
 
-A follow-up run used the same training configuration and a read-only hook to sample the first-layer `q_proj` from the fused `qkv_proj` in SGLang. After actor step 1 and before rollout step 2, both TP ranks matched the updated actor bit for bit in BF16. Each rank contributed a `[16, 5120]` slice, for 163,840 values total. Relative to the initial readback, 1,933 values changed on rank 0 and 2,764 on rank 1. The check covers these slices from one layer.
+This run verifies model-generated Retail tool calls, task rewards, a nonzero actor gradient on step 1, and the matching sampled Qwen weights on both rollout TP ranks. Step 2 logged a zero gradient norm despite changes in the sampled BF16 parameter values; it should not be cited as evidence of a nonzero step-2 gradient. The readback establishes parameter parity, not policy quality or training improvement.
 
-The run offloaded AdamW states to CPU during backward, computed the FP32 gradient norm one tensor at a time, and disabled AdamW `foreach`. The SGLang rollout memory fraction was `0.43`.
+To fit the model, the run offloaded AdamW states to CPU during backward, computed the FP32 gradient norm one tensor at a time, and disabled AdamW `foreach`. Earlier attempts without these settings ran out of GPU memory during backward or gradient clipping. This memory tuning is environment-specific; the checked-in single-GPU acceptance remains the portable functional test.
