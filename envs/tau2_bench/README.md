@@ -220,6 +220,8 @@ The training run finished two steps with exit code 0. Across 16 trajectories, th
 | 1 | `[0, 1, 1, 0]` | `[0, 0, 0, 1]` | 2.4491 | 4,593 |
 | 2 | `[0, 0, 0, 0]` | `[0, 0, 0, 1]` | 1.5403 | 3,708 |
 
-Retail scored the model-generated trajectories, and synchronous GRPO used those rewards to update the actor. The table sums the changed BF16 values across the two FSDP2 ranks. The run logged weight transfers before rollout. Independent Qwen weight readback and policy-quality evaluation remain open.
+Retail scored the model-generated trajectories, and synchronous GRPO used those rewards to update the actor. The table sums the changed BF16 values across the two FSDP2 ranks.
+
+A follow-up run used the same training configuration and a read-only hook to sample the first-layer `q_proj` from the fused `qkv_proj` in SGLang. After actor step 1 and before rollout step 2, both TP ranks matched the updated actor bit for bit in BF16. Each rank contributed a `[16, 5120]` slice, for 163,840 values total. Relative to the initial readback, 1,933 values changed on rank 0 and 2,764 on rank 1. The check covers these slices from one layer.
 
 The run offloaded AdamW states to CPU during backward, computed the FP32 gradient norm one tensor at a time, and disabled AdamW `foreach`. The SGLang rollout memory fraction was `0.43`.
