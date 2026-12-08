@@ -40,10 +40,21 @@ tokens the assistant generates are used to train the actor.
 
 ## Installation
 
-Start from a Python 3.12 RLinf agentic environment built from the
-[RLinf installation guide](https://rlinf.readthedocs.io/en/latest/rst_source/start/installation.html)
-at commit `28dea4ba95a40111eb9e2c227d86fb63d329d083`. Then, from the Hub root in
-Bash, install the pinned τ²-bench package and set the module and data paths:
+Start from the Hub root on a Linux NVIDIA host with Git and `uv`. The command clones RLinf beside the Hub checkout and installs the pinned agentic stack with the A800 SDPA setup. The contributor run used a pre-existing environment. A clean rerun with this command is pending.
+
+```bash
+export HUB_ROOT="$PWD"
+export RLINF_SRC="$(dirname -- "$HUB_ROOT")/RLinf"
+git clone https://github.com/RLinf/RLinf.git "$RLINF_SRC"
+git -C "$RLINF_SRC" checkout --detach 28dea4ba95a40111eb9e2c227d86fb63d329d083
+cd "$RLINF_SRC"
+bash requirements/install.sh agentic --engine sglang --sglang 0.5.12.post1 --python 3.12.3 --no-flash-attn
+source .venv/bin/activate
+uv pip install pip 'pytest==9.2.0' huggingface_hub
+cd "$HUB_ROOT"
+```
+
+Then return to the Hub root and install the pinned τ²-bench package.
 
 ```bash
 export GIT_LFS_SKIP_SMUDGE=1
@@ -143,7 +154,7 @@ You need an unquantized local Llama 3.2 Instruct checkpoint in
 `RETAIL_MODEL_PATH`. Training runs a synchronous FSDP actor with SGLang rollout
 and trajectory-level GRPO. The recipe is in
 [`configs/retail_train.yaml`](configs/retail_train.yaml), with
-`tools.retail.max_inflight=8` by default.
+`tools.retail.max_inflight=4` by default.
 
 The default placement puts the actor and rollout on the first visible GPU:
 
@@ -164,42 +175,36 @@ messages stay in the context and are not trained on.
 
 ## Verification and results
 
-Run the offline CPU contract tests from the Hub repository root (no GPU, model
-weights, or API key required):
+Run the offline CPU suite from the Hub root. It needs no model weights or provider credentials.
 
 ```bash
 CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
 ```
 
-After setting `TAU2_DATA_DIR` and `RETAIL_MODEL_PATH`, run the single-GPU
-functional acceptance script from the Hub repository root (tested on an 80 GB
-A800; at least 32 GB VRAM recommended for collocated FP32 FSDP + SGLang; no API
-key required):
+For the single-GPU acceptance test, set `TAU2_DATA_DIR` and `RETAIL_MODEL_PATH` as above. Use a compatible unquantized Llama 3.2 3B Instruct checkpoint and one GPU. The reported run used one A800 with 80 GB of GPU memory. The minimum VRAM has yet to be measured.
+
+For a source setup with `--no-root`, make sure `import megatron.core` succeeds before the acceptance test. RLinf imports it in FSDP mode. Use PyTorch SDPA or an Ampere-compatible FlashAttention build on A800. An environment with only FlashAttention 4 can select a CuTe kernel that fails during actor forward. SGLang uses its Triton backend in this recipe.
+
+Check the imports first. The A800 SDPA setup should print `sdpa`.
 
 ```bash
-bash envs/tau2_bench/reproduce/run_acceptance.sh
+python -c "import megatron.core; from rlinf.utils.attention import resolve_attn_implementation; print(resolve_attn_implementation())"
 ```
 
-On A800, an environment with only FlashAttention 4 can make the pinned RLinf
-actor select a CuTe kernel that fails during the FSDP forward pass. Use an
-Ampere-compatible attention build, or a separate environment without an external
-FlashAttention package so the actor selects PyTorch SDPA. This does not change
-SGLang's Triton rollout backend.
+Run the acceptance test from the Hub root.
 
-If RLinf was installed from source with `--no-root`, keep `Megatron-LM` on
-`PYTHONPATH` because `AgentRunner` imports `megatron.core` even in FSDP mode.
-The script runs the offline CPU suite, then runs two single-GPU training steps
-on task `en/34` with scripted actions and fixed customer replies, writing
-`acceptance.json` (`"passed": true`), `cpu.log`, and `gpu.log` (pass an empty
-directory argument to keep outputs in a chosen path).
+```bash
+out="$(mktemp -d)"
+CUDA_VISIBLE_DEVICES=0 bash envs/tau2_bench/reproduce/run_acceptance.sh "$out"
+cat "$out/acceptance.json"
+```
 
-| Check | Scope | Result |
-|---|---|---|
-| Offline CPU tests (`pytest`) | EN/ZH Retail rewards, tool parsing, trimming, worker concurrency, actor loss mask | 41/41 passed |
-| Single-GPU training (`en/34`, 2 steps) | Scripted actions + fixed customer, original Retail evaluator, 1× A800-SXM4-80GB | `retail_reward_groups = [[1.0, 0.0], [1.0, 0.0]]` |
-| FSDP Actor updates | Sampled first 16 rows of `model.layers.0.self_attn.q_proj.weight` (BF16) | Step 1: `grad_norm=53.43`, `9,531` changed; Step 2: `grad_norm=136.08`, `9,927` changed |
-| SGLang weight sync readback | Read back after step 1 (`shape=[16, 3072]`) | `exact_bf16_match: true` |
+The acceptance test uses scripted assistant actions and fixed customer replies, with the original Retail evaluator. It needs no API key. The script runs the CPU suite and two training steps on `en/34`. On success, it prints `PASS` and writes `acceptance.json`, `cpu.log`, and `gpu.log` to the output directory.
 
-Because tool actions are replayed and the customer is fixed, the acceptance
-script verifies functional wiring, evaluator rewards, optimizer updates, and
-Actor-to-SGLang weight sync rather than policy quality.
+On Hub commit `8638654`, the repository checks reported no findings and the CPU suite passed 46 tests. The single-GPU run used a local dequantized BF16 export. The original checkpoint in the installation example is a separate download option.
+
+| Check | Result |
+|---|---|
+| Trajectory reward groups | `[[1.0, 0.0], [1.0, 0.0]]` |
+| Actor updates | Both steps produced nonzero gradients and changed BF16 values in the sampled `q_proj` weights. |
+| SGLang weight readback | `exact_bf16_match: true` for the sampled `[16, 3072]` tensor after step 1. |

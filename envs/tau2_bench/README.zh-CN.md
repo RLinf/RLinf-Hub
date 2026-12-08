@@ -33,7 +33,21 @@ AgentLoop 将每一步客服动作发往独立的 Retail 会话，工具结果�
 
 ## 安装
 
-先按 [RLinf 安装指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/installation.html) 准备好提交 `28dea4ba95a40111eb9e2c227d86fb63d329d083` 对应的 Python 3.12 agentic 环境。在 Hub 仓库根目录的 Bash 中安装固定版本的 τ²-bench，并设置模块与数据路径：
+在 Linux NVIDIA 环境中准备 Git 和 `uv`，从 Hub 仓库根目录开始。命令会把 RLinf 克隆到 Hub 的同级目录，并按 A800 的 SDPA 配置安装固定版本的 agentic 环境。本次验收使用已有环境，下面的安装命令仍需从干净环境复跑。
+
+```bash
+export HUB_ROOT="$PWD"
+export RLINF_SRC="$(dirname -- "$HUB_ROOT")/RLinf"
+git clone https://github.com/RLinf/RLinf.git "$RLINF_SRC"
+git -C "$RLINF_SRC" checkout --detach 28dea4ba95a40111eb9e2c227d86fb63d329d083
+cd "$RLINF_SRC"
+bash requirements/install.sh agentic --engine sglang --sglang 0.5.12.post1 --python 3.12.3 --no-flash-attn
+source .venv/bin/activate
+uv pip install pip 'pytest==9.2.0' huggingface_hub
+cd "$HUB_ROOT"
+```
+
+回到 Hub 仓库根目录，安装固定版本的 τ²-bench。
 
 ```bash
 export GIT_LFS_SKIP_SMUDGE=1
@@ -110,7 +124,7 @@ python -m tau2_retail.rlinf_rollout   rollout.tensor_parallel_size=2 rollout.enf
 
 ## 训练
 
-训练需要 `RETAIL_MODEL_PATH` 指向非量化的本地 Llama 3.2 Instruct 权重，采用同步 FSDP Actor、SGLang 采样和轨迹级 GRPO。配置位于 [`configs/retail_train.yaml`](configs/retail_train.yaml)，`tools.retail.max_inflight` 默认为 8。
+训练需要 `RETAIL_MODEL_PATH` 指向非量化的本地 Llama 3.2 Instruct 权重，采用同步 FSDP Actor、SGLang 采样和轨迹级 GRPO。配置位于 [`configs/retail_train.yaml`](configs/retail_train.yaml)，`tools.retail.max_inflight` 默认为 4。
 
 默认将 Actor 和 rollout 放在第一张可见 GPU 上：
 
@@ -128,27 +142,36 @@ python -m tau2_retail.train 'cluster.component_placement={actor\,rollout\,reward
 
 ## 验证与结果
 
-在 Hub 仓库根目录运行离线 CPU 测试（无需 GPU、模型权重或 API 密钥）：
+从 Hub 仓库根目录运行离线 CPU 测试。测试无需模型权重和服务密钥。
 
 ```bash
 CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
 ```
 
-配置好 `TAU2_DATA_DIR` 和 `RETAIL_MODEL_PATH` 后，在 Hub 仓库根目录运行单卡功能验收脚本（实测在 80 GB A800 通过，FSDP + SGLang 共卡建议至少 32 GB 显存，无需 API 密钥）：
+按前文设置 `TAU2_DATA_DIR` 和 `RETAIL_MODEL_PATH`，使用兼容的非量化 Llama 3.2 3B Instruct 权重和一张 GPU。这次验收使用 1 张 80 GB 的 A800。最低显存需求尚未测定。
+
+如果用 `--no-root` 从源码安装，请先确认 `import megatron.core` 可以执行。RLinf 在 FSDP 模式也会导入它。A800 可用 PyTorch SDPA 或兼容 Ampere 的 FlashAttention 构建。仅安装 FlashAttention 4 时，actor 前向可能选到不兼容的 CuTe 内核。这套配置仍使用 SGLang 的 Triton 后端。
+
+先做导入检查。A800 的 SDPA 环境应输出 `sdpa`。
 
 ```bash
-bash envs/tau2_bench/reproduce/run_acceptance.sh
+python -c "import megatron.core; from rlinf.utils.attention import resolve_attn_implementation; print(resolve_attn_implementation())"
 ```
 
-A800 的环境如果只安装了 FlashAttention 4，当前固定版本的 RLinf 可能为 FSDP actor 选中 CuTe 内核，导致前向计算失败。请使用兼容 Ampere 的 attention 构建，或在独立环境中不安装外部 FlashAttention，让 actor 选择 PyTorch SDPA。这不会改变 SGLang rollout 的 Triton 后端。
+再在 Hub 仓库根目录运行验收脚本。
 
-如果 RLinf 是源码 `--no-root` 安装，需确保 `Megatron-LM` 在 `PYTHONPATH` 中（`AgentRunner` 在 FSDP 模式下仍会导入 `megatron.core`）。脚本先运行离线测试，再在单卡上对任务 `en/34` 使用重放动作和固定顾客回复跑两步训练，通过时打印 `PASS` 并写出 `acceptance.json`（`"passed": true`）、`cpu.log` 和 `gpu.log`（可传入一个空目录指定输出路径）。
+```bash
+out="$(mktemp -d)"
+CUDA_VISIBLE_DEVICES=0 bash envs/tau2_bench/reproduce/run_acceptance.sh "$out"
+cat "$out/acceptance.json"
+```
 
-| 检查项 | 覆盖范围 | 结果 |
-|---|---|---|
-| 离线 CPU 测试（`pytest`） | 中英文 Retail 评分、工具解析、历史裁剪、worker 并发、Actor 损失掩码 | 41/41 通过 |
-| 单卡训练（`en/34`，2 步） | 重放动作 + 固定顾客，原 Retail 评分器，单张 A800-SXM4-80GB | `retail_reward_groups = [[1.0, 0.0], [1.0, 0.0]]` |
-| FSDP Actor 参数更新 | 抽查 `model.layers.0.self_attn.q_proj.weight` 前 16 行（BF16） | 第 1 步：`grad_norm=53.43`，变更 `9,531` 个值；第 2 步：`grad_norm=136.08`，变更 `9,927` 个值 |
-| SGLang 权重同步读回 | 第 1 步更新后读回（`shape=[16, 3072]`） | `exact_bf16_match: true` |
+验收脚本使用预设的客服动作、固定顾客回复和 Retail 原有评分器。运行无需 API 密钥。脚本先跑 CPU 测试，再在 `en/34` 上执行两步训练。通过时打印 `PASS`，输出目录包含 `acceptance.json`、`cpu.log` 和 `gpu.log`。
 
-由于工具动作由脚本重放且顾客回复固定，该脚本验证的是功能链路、原评分器打分、优化器更新与权重同步，不代表模型策略效果。
+Hub 提交 `8638654` 的仓库检查无发现，46 项 CPU 测试全通过。单卡验收使用机器上的反量化 BF16 导出权重。安装章节给出了下载原版权重的命令。
+
+| 检查项 | 结果 |
+|---|---|
+| 轨迹奖励分组 | `[[1.0, 0.0], [1.0, 0.0]]` |
+| Actor 参数更新 | 两步均有非零梯度，抽查的 `q_proj` 权重均有 BF16 值变化。 |
+| SGLang 权重读回 | 第一步后抽查的 `[16, 3072]` 张量逐值一致，`exact_bf16_match: true`。 |
