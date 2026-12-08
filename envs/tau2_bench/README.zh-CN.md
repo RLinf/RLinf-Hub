@@ -98,7 +98,7 @@ python -m tau2_retail --language en
 python -m tau2_retail --language zh
 ```
 
-`RetailToolWorker` 的配置位于 [`configs/retail_worker.yaml`](configs/retail_worker.yaml)，通过 `tool_worker_info()` 注册且 `has_session=True`。同一会话内的请求需携带相同的 `session_id`，且 `tool_name` 为 `tau2_retail`。 AgentLoop 等待工具请求的上限由 `agentloop.tool_request_timeout_s` 控制，默认 300 秒；关闭会话最多等待 30 秒。
+`RetailToolWorker` 的配置位于 [`configs/retail_worker.yaml`](configs/retail_worker.yaml)，通过 `tool_worker_info()` 注册且 `has_session=True`。同一会话内的请求需携带相同的 `session_id`，且 `tool_name` 为 `tau2_retail`。AgentLoop 等待工具请求的上限由 `agentloop.tool_request_timeout_s` 控制，默认 300 秒；关闭会话最多等待 30 秒。
 
 | 请求 | 参数 | 返回 |
 |---|---|---|
@@ -124,7 +124,7 @@ python -m tau2_retail.rlinf_rollout   rollout.tensor_parallel_size=2 rollout.enf
 
 ## 训练
 
-训练需要 `RETAIL_MODEL_PATH` 指向非量化的本地 Llama 3.2 Instruct 权重，采用同步 FSDP Actor、SGLang 采样和轨迹级 GRPO。配置位于 [`configs/retail_train.yaml`](configs/retail_train.yaml)，`tools.retail.max_inflight` 默认为 4。
+训练需要 `RETAIL_MODEL_PATH` 指向非量化的本地 Llama 3.2 Instruct 权重，采用同步 FSDP Actor、SGLang 采样和轨迹级 GRPO。配置位于 [`configs/retail_train.yaml`](configs/retail_train.yaml)，其中 `tools.retail.max_inflight` 为 8；基础配置 `retail_worker.yaml` 的默认值为 4。
 
 默认将 Actor 和 rollout 放在第一张可见 GPU 上：
 
@@ -148,9 +148,9 @@ python -m tau2_retail.train 'cluster.component_placement={actor\,rollout\,reward
 CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
 ```
 
-按前文设置 `TAU2_DATA_DIR` 和 `RETAIL_MODEL_PATH`，使用兼容的非量化 Llama 3.2 3B Instruct 权重和一张 GPU。这次验收使用 1 张 80 GB 的 A800。最低显存需求尚未测定。
+运行单卡验收测试前，按前文设置 `TAU2_DATA_DIR` 和 `RETAIL_MODEL_PATH`，使用兼容的非量化 Llama 3.2 3B Instruct 权重和一张 GPU。这次验收使用 1 张 80 GB 的 A800。最低显存需求尚未测定。
 
-如果用 `--no-root` 从源码安装，请先确认 `import megatron.core` 可以执行。RLinf 在 FSDP 模式也会导入它。A800 可用 PyTorch SDPA 或兼容 Ampere 的 FlashAttention 构建。仅安装 FlashAttention 4 时，actor 前向可能选到不兼容的 CuTe 内核。这套配置仍使用 SGLang 的 Triton 后端。
+运行验收测试前，请先确认 `import megatron.core` 可以执行。RLinf 在 FSDP 模式也会导入它。A800 可用 PyTorch SDPA 或兼容 Ampere 的 FlashAttention 版本。仅安装 FlashAttention 4 时，actor 前向可能选到不兼容的 CuTe 内核。这套配置仍使用 SGLang 的 Triton 后端。
 
 先做导入检查。A800 的 SDPA 环境应输出 `sdpa`。
 
@@ -168,7 +168,7 @@ cat "$out/acceptance.json"
 
 验收脚本使用预设的客服动作、固定顾客回复和 Retail 原有评分器。运行无需 API 密钥。脚本先跑 CPU 测试，再在 `en/34` 上执行两步训练。通过时打印 `PASS`，输出目录包含 `acceptance.json`、`cpu.log` 和 `gpu.log`。
 
-Hub 提交 `8638654` 的仓库检查无发现，46 项 CPU 测试全通过。单卡验收使用机器上的反量化 BF16 导出权重。安装章节给出了下载原版权重的命令。
+Hub 提交 `8638654` 的仓库检查未发现问题，46 项 CPU 测试全通过。单卡验收使用机器上的反量化 BF16 导出权重。安装章节给出了下载官方权重的命令。
 
 | 检查项 | 结果 |
 |---|---|
@@ -182,13 +182,13 @@ Hub 提交 `8638654` 的仓库检查无发现，46 项 CPU 测试全通过。单
 
 训练完成两步，退出码为 0。16 条轨迹共发出 43 次 Retail 工具调用，其中 33 次没有工具报错。两批轨迹及训练记录如下：
 
-| 步骤 | `en/50` 奖励 | `en/73` 奖励 | Actor 梯度范数 | 抽查的 `q_proj` BF16 变化值（rank 0 / rank 1） |
+| 步骤 | `en/50` 奖励 | `en/73` 奖励 | Actor 梯度范数 | 抽查的 `q_proj` BF16 数值变化数量（rank 0 / rank 1） |
 |---|---|---|---:|---:|
 | 1 | `[0, 1, 1, 1]` | `[1, 0, 1, 0]` | 2.7492 | 1,933 / 2,764 |
 | 2 | `[1, 1, 1, 1]` | `[0, 0, 0, 1]` | 0 | 962 / 1,483 |
 
-在第一步权重同步时，用只读检查从 SGLang 每个 TP rank 的融合 `qkv_proj` 中读取初始和更新后的 Q 投影。Actor 第一步更新后、第二轮 rollout 开始前，两边的 BF16 切片逐位一致：每个 rank 为 `[16, 5120]`，共比对 163,840 个值。更新前的基线也逐位一致。与该基线相比，rank 0 有 1,933 个值变化，rank 1 有 2,764 个值变化。检查范围仅覆盖第一层抽样的 Q 投影切片，不代表全模型逐值一致。
+在第一步权重同步时，用只读检查从 SGLang 每个 TP rank 的融合 `qkv_proj` 中读取初始和更新后的 Q 投影。Actor 第一步更新后、第二轮 rollout 开始前，两边的 BF16 切片逐值一致：每个 rank 为 `[16, 5120]`，共比对 163,840 个值。更新前的基线也逐值一致。与该基线相比，rank 0 有 1,933 个值变化，rank 1 有 2,764 个值变化。检查范围仅覆盖第一层抽样的 Q 投影切片，不代表全模型逐值一致。
 
-这轮实跑验证了模型生成 Retail 工具调用、任务评分、第一步产生非零 actor 梯度，以及两个 rollout TP rank 读到的 Qwen 权重切片与 actor 一致。第二步记录的梯度范数为 0，虽然抽查参数值发生了变化，但不能据此声称第二步产生了非零梯度。权重回读只能证明抽样参数一致，不能证明策略质量或训练效果提升。
+这轮实跑验证了模型生成 Retail 工具调用、任务评分、第一步产生非零 actor 梯度，以及两个 rollout TP rank 读到的 Qwen 权重切片与 actor 一致。第二步记录的梯度范数为 0，虽然抽查参数值发生了变化，但不能据此声称第二步产生了非零梯度。权重读回只能证明抽样参数一致，不能证明策略质量或训练效果提升。
 
-为适应显存，反向传播期间把 AdamW 状态卸载到 CPU，逐张量计算 FP32 梯度范数，并关闭 AdamW `foreach`。不采用这些设置的早期尝试在反向传播或梯度裁剪时显存不足。这些调优依赖运行环境；仓库内的单卡验收脚本仍是通用功能测试。
+为降低显存占用，反向传播期间把 AdamW 状态卸载到 CPU，逐张量计算 FP32 梯度范数，并关闭 AdamW `foreach`。不采用这些设置的早期尝试在反向传播或梯度裁剪时显存不足。这些调优依赖运行环境；仓库内的单卡验收脚本仍是通用功能测试。

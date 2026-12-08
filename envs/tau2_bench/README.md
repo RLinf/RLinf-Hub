@@ -154,7 +154,7 @@ You need an unquantized local Llama 3.2 Instruct checkpoint in
 `RETAIL_MODEL_PATH`. Training runs a synchronous FSDP actor with SGLang rollout
 and trajectory-level GRPO. The recipe is in
 [`configs/retail_train.yaml`](configs/retail_train.yaml), with
-`tools.retail.max_inflight=4` by default.
+`tools.retail.max_inflight=8`. The base `retail_worker.yaml` defaults to `4`.
 
 The default placement puts the actor and rollout on the first visible GPU:
 
@@ -183,7 +183,7 @@ CUDA_VISIBLE_DEVICES='' python -m pytest -q envs/tau2_bench/tests
 
 For the single-GPU acceptance test, set `TAU2_DATA_DIR` and `RETAIL_MODEL_PATH` as above. Use a compatible unquantized Llama 3.2 3B Instruct checkpoint and one GPU. The reported run used one A800 with 80 GB of GPU memory. The minimum VRAM has yet to be measured.
 
-For a source setup with `--no-root`, make sure `import megatron.core` succeeds before the acceptance test. RLinf imports it in FSDP mode. Use PyTorch SDPA or an Ampere-compatible FlashAttention build on A800. An environment with only FlashAttention 4 can select a CuTe kernel that fails during actor forward. SGLang uses its Triton backend in this recipe.
+Before the acceptance test, make sure `import megatron.core` succeeds. RLinf imports it in FSDP mode. Use PyTorch SDPA or an Ampere-compatible FlashAttention build on A800. An environment with only FlashAttention 4 can select a CuTe kernel that fails during actor forward. SGLang uses its Triton backend in this recipe.
 
 Check the imports first. The A800 SDPA setup should print `sdpa`.
 
