@@ -208,3 +208,18 @@ On Hub commit `8638654`, the repository checks reported no findings and the CPU 
 | Trajectory reward groups | `[[1.0, 0.0], [1.0, 0.0]]` |
 | Actor updates | Both steps produced nonzero gradients and changed BF16 values in the sampled `q_proj` weights. |
 | SGLang weight readback | `exact_bf16_match: true` for the sampled `[16, 3072]` tensor after step 1. |
+
+### Live Qwen 14B GRPO verification
+
+This two-step run checked the path from model-generated Retail tool calls to GRPO actor updates at Hub commit `8638654`. The trainable BF16 actor was Qwen2.5-14B-Instruct and generated the assistant actions. FSDP2 and SGLang TP=2 shared two A800 80 GB GPUs. A separate frozen Qwen2.5-14B-Instruct instance on a third A800 80 GB simulated the customer. The run used the original Retail evaluator and sampled four trajectories per task per step on `en/50` (transfer to a human agent) and `en/73` (return an order).
+
+The training run finished two steps with exit code 0. Across 16 trajectories, the assistant executed 56 Retail tool calls, of which 49 returned without a tool error. Four trajectories received positive reward.
+
+| Step | `en/50` rewards | `en/73` rewards | Actor gradient norm | Changed BF16 values in sampled `q_proj` slices |
+|---|---|---|---:|---:|
+| 1 | `[0, 1, 1, 0]` | `[0, 0, 0, 1]` | 2.4491 | 4,593 |
+| 2 | `[0, 0, 0, 0]` | `[0, 0, 0, 1]` | 1.5403 | 3,708 |
+
+Retail scored the model-generated trajectories, and synchronous GRPO used those rewards to update the actor. The table sums the changed BF16 values across the two FSDP2 ranks. The run logged weight transfers before rollout. Independent Qwen weight readback and policy-quality evaluation remain open.
+
+The run offloaded AdamW states to CPU during backward, computed the FP32 gradient norm one tensor at a time, and disabled AdamW `foreach`. The SGLang rollout memory fraction was `0.43`.
