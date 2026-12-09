@@ -339,6 +339,35 @@ def test_model_fragment_and_eval_overrides(monkeypatch):
     assert cfg.rollout.model.config_file == "cosmos_policy/config/config.py"
 
 
+def test_single_task_profile_resolves_local_assets(monkeypatch, tmp_path):
+    from hydra import compose, initialize_config_dir
+
+    hub_model = Path(__file__).resolve().parents[1]
+    core_config = Path(rlinf.__file__).resolve().parents[1] / "examples/embodiment"
+    monkeypatch.setenv("EMBODIED_PATH", str(core_config))
+    monkeypatch.setenv("COSMOS_LIBERO_CKPT", str(tmp_path))
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(hub_model / "configs")
+    ):
+        cfg = compose(
+            config_name="libero_10_cosmos_policy_eval",
+            overrides=["+parity=libero_spatial_task0"],
+        )
+    assert cfg.env.eval.task_suite_name == "libero_spatial"
+    assert cfg.env.eval.task_id_filter == [0] and cfg.env.eval.specific_reset_id == 0
+    assert cfg.env.eval.num_steps_wait == 10 and cfg.env.eval.total_num_envs == 1
+    assert cfg.env.eval.use_fixed_reset_state_ids
+    assert cfg.env.eval.use_ordered_reset_state_ids and cfg.env.eval.reset_gripper_open
+    assert not cfg.env.eval.auto_reset and cfg.env.eval.early_stop_on_done
+    assert cfg.rollout.model.model_path == str(tmp_path)
+    assert cfg.rollout.model.dataset_stats_path == str(
+        tmp_path / "libero_dataset_statistics.json"
+    )
+    assert cfg.rollout.model.t5_text_embeddings_path == str(
+        tmp_path / "libero_t5_embeddings.pkl"
+    )
+
+
 @pytest.mark.parametrize("rotation", [[0, 0, 0], [0.3, -0.4, 0.5]])
 def test_proprio_conversion_matches_rotation_reference(adapter_sampler, rotation):
     from scipy.spatial.transform import Rotation

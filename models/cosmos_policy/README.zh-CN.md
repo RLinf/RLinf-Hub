@@ -229,6 +229,42 @@ CUDA_VISIBLE_DEVICES=0,1 python models/cosmos_policy/tests/ray_smoke.py
 
 脚本在两个独立 Ray 进程中通过扩展加载器注册模型，读取评测 YAML 中的本地资源，并执行暖机与计时推理。输出包含各 worker 的动作 shape、dtype、参数量、延迟和峰值显存，成功结束时打印 `RAY_SMOKE_OK`。
 
+### LIBERO 单任务对照验证
 
+在完成上文安装的同一个 Bash shell 中保留虚拟环境和环境变量。使用一张分配给你的 NVIDIA GPU，并用数字编号设置 `CUDA_VISIBLE_DEVICES`。例如，分到 GPU 0 就执行 `export CUDA_VISIBLE_DEVICES=0`。如果调度器给的是 GPU UUID 或多张卡，可以用 `nvidia-smi --query-gpu=index,uuid --format=csv` 查找其中一张已分配 GPU 的数字编号。此配置在这张卡上各启动一个 rollout worker 和 environment worker。
 
+这一配置选定 LIBERO Spatial 的任务 0 和初始状态 0，正式执行前先运行 10 个 settling steps。第一条 Python 命令分别将原生和 RLinf 环境重置到同一个固定初始状态，对照完成 settling steps 后的观测和首个 action chunk，检查 RLinf 是否将该 chunk 的 7 维动作原样传给 LIBERO，最后运行一个原生 episode。第二条 Python 命令使用 RLinf 的标准评测入口运行一次闭环。
 
+```bash
+(
+  set -e
+  if [[ ! "${CUDA_VISIBLE_DEVICES:-}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'Set CUDA_VISIBLE_DEVICES to one assigned GPU index.' >&2
+    exit 1
+  fi
+  export CUDA_VISIBLE_DEVICES
+  cd "$RLINF_HUB_PATH"
+  export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
+  export RLINF_EXT_MODULE=cosmos_policy DETERMINISTIC=True
+  export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
+  export RAY_ADDRESS=local RAY_TMPDIR=/tmp
+  export COSMOS_LIBERO_CKPT="$PWD/outputs/Cosmos-Policy-LIBERO-Predict2-2B"
+  export COSMOS_PARITY_OUTPUT="$PWD/outputs/cosmos-libero-parity"
+
+  hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B \
+    --revision cb689ec0e3347c13667d70a78a3447388f5c3bb8 \
+    --local-dir "$COSMOS_LIBERO_CKPT"
+
+  python "$COSMOS_POLICY_HUB_DIR/tests/libero_parity.py" \
+    "$COSMOS_LIBERO_CKPT" "$COSMOS_PARITY_OUTPUT"
+  python "$RLINF_PATH/evaluations/eval_embodied_agent.py" \
+    --config-path "$COSMOS_POLICY_HUB_DIR/configs" \
+    --config-name libero_10_cosmos_policy_eval +parity=libero_spatial_task0
+)
+```
+
+对照结果保存在输出目录的 `native-parity.json`。用官方 checkpoint 在单张 B200 上实测，完成 settling steps 后，两条路径送入 Cosmos Policy 的两路相机图像均逐像素一致，首个 `[1, 16, 7]` action chunk 也逐值一致。Proprioception 的最大绝对误差为 `8.48e-8`。
+
+原生闭环在第 75 个动作首次成功。RLinf 执行完最后一个 16-action chunk，记录的 `success_once=1.0`、`episode_len=80`。RLinf 的 episode reward 按首次成功前的步数对 return 取平均。用日志中的 return 除以该 reward（`5.0 / 0.06666667`），可推算首次成功发生在第 75 步。
+
+本次对照覆盖一个任务和一个初始状态。本地 B200 复验使用 Python 3.10.21、PyTorch 2.7.0+cu128、LIBERO 0.1.1、MuJoCo 3.3.2 和 RoboSuite 1.4.0。RLinf 与 Cosmos Policy 均使用上文固定的源码版本。

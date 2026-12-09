@@ -228,3 +228,43 @@ CUDA_VISIBLE_DEVICES=0,1 python models/cosmos_policy/tests/ray_smoke.py
 ```
 
 The script registers the model through the extension loader in two independent Ray processes, reads the local assets configured in the evaluation YAML, and runs warmup and timed inference. Its output includes each worker's action shape, dtype, parameter count, latency, and peak GPU memory; successful completion prints `RAY_SMOKE_OK`.
+
+### Single-task LIBERO parity
+
+Keep the installation environment and the exports above active in the same Bash shell. Assign one NVIDIA GPU and set `CUDA_VISIBLE_DEVICES` to its numeric index, for example `export CUDA_VISIBLE_DEVICES=0` if GPU 0 is assigned to you. If the scheduler supplies UUIDs or multiple GPUs, use `nvidia-smi --query-gpu=index,uuid --format=csv` to find the numeric index of one GPU in your allocation. This recipe launches one rollout and one environment worker on that GPU.
+
+This profile selects LIBERO Spatial task 0, reset state 0, and 10 settling steps. The first Python command resets the native and RLinf environments independently to the same fixed initial state. It compares their observations and first action chunks after settling, checks that RLinf passes that chunk of 7-D actions to LIBERO unchanged, and runs an upstream native episode. The second Python command runs one episode through RLinf’s standard evaluation entry point.
+
+```bash
+(
+  set -e
+  if [[ ! "${CUDA_VISIBLE_DEVICES:-}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'Set CUDA_VISIBLE_DEVICES to one assigned GPU index.' >&2
+    exit 1
+  fi
+  export CUDA_VISIBLE_DEVICES
+  cd "$RLINF_HUB_PATH"
+  export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
+  export RLINF_EXT_MODULE=cosmos_policy DETERMINISTIC=True
+  export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
+  export RAY_ADDRESS=local RAY_TMPDIR=/tmp
+  export COSMOS_LIBERO_CKPT="$PWD/outputs/Cosmos-Policy-LIBERO-Predict2-2B"
+  export COSMOS_PARITY_OUTPUT="$PWD/outputs/cosmos-libero-parity"
+
+  hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B \
+    --revision cb689ec0e3347c13667d70a78a3447388f5c3bb8 \
+    --local-dir "$COSMOS_LIBERO_CKPT"
+
+  python "$COSMOS_POLICY_HUB_DIR/tests/libero_parity.py" \
+    "$COSMOS_LIBERO_CKPT" "$COSMOS_PARITY_OUTPUT"
+  python "$RLINF_PATH/evaluations/eval_embodied_agent.py" \
+    --config-path "$COSMOS_POLICY_HUB_DIR/configs" \
+    --config-name libero_10_cosmos_policy_eval +parity=libero_spatial_task0
+)
+```
+
+The parity report is written to `native-parity.json` in the output directory. With the official snapshot on one B200, both camera inputs to Cosmos Policy and the first `[1, 16, 7]` action chunk matched exactly after settling. The maximum absolute difference in proprioception was `8.48e-8`.
+
+The native episode first succeeded at action 75. The RLinf run recorded `success_once=1.0` and `episode_len=80` after finishing the last 16-action chunk. RLinf reports episode reward as return per step up to first success. Dividing the logged return by that reward (`5.0 / 0.06666667`) therefore implies first success at step 75.
+
+The check covers one task and reset. The local B200 validation used Python 3.10.21, PyTorch 2.7.0+cu128, LIBERO 0.1.1, MuJoCo 3.3.2 and RoboSuite 1.4.0 with the pinned RLinf and Cosmos Policy source.
