@@ -74,20 +74,28 @@ class NewtonEnvWorker(EnvWorker):
             for _ in range(self.stage_num)
         ]
 
+    @staticmethod
+    def _prepare_policy_actions(raw_actions: torch.Tensor | np.ndarray) -> np.ndarray:
+        if isinstance(raw_actions, torch.Tensor):
+            actions = raw_actions.detach().to(device="cpu", dtype=torch.float32).numpy()
+        else:
+            actions = np.asarray(raw_actions, dtype=np.float32)
+        if not np.isfinite(actions).all():
+            raise ValueError("Policy actions must be finite")
+        return np.clip(actions, -1.0, 1.0)
+
     def env_evaluate_step(
-        self, raw_chunk_actions: np.ndarray, stage_id: int
+        self, raw_chunk_actions: torch.Tensor | np.ndarray, stage_id: int
     ) -> tuple[EnvOutput, dict[str, torch.Tensor]]:
         """Step Newton's XYZ actions and translate its output to RLinf."""
-        return self._step_newton(self.eval_env_list[stage_id], raw_chunk_actions)
+        actions = self._prepare_policy_actions(raw_chunk_actions)
+        return self._step_newton(self.eval_env_list[stage_id], actions)
 
     def env_interact_step(
         self, chunk_actions: torch.Tensor, stage_id: int
     ) -> tuple[EnvOutput, dict[str, torch.Tensor], dict[str, Any]]:
         """Advance the Newton training environment and publish its transition."""
-        actions = chunk_actions.detach().to(device="cpu", dtype=torch.float32).numpy()
-        if not np.isfinite(actions).all():
-            raise ValueError("Policy actions must be finite")
-        actions = np.clip(actions, -1.0, 1.0)
+        actions = self._prepare_policy_actions(chunk_actions)
         output, metrics = self._step_newton(self.env_list[stage_id], actions)
         return output, metrics, {}
 

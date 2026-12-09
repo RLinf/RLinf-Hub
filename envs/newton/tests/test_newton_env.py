@@ -210,3 +210,16 @@ def test_worker_eval_guard_and_frozen_metrics() -> None:
         worker.env_interact_step(
             torch.full((2, 1, 3), float("inf"), dtype=torch.float32), stage_id=0
         )
+
+    # env_evaluate_step applies the same finiteness check and [-1, 1] action clip.
+    worker.eval_env_list = [NewtonEnv(num_envs=2, max_episode_steps=4, auto_reset=True)]
+    worker.eval_env_list[0].reset()
+    eval_out, _ = worker.env_evaluate_step(
+        np.full((2, 1, 3), -2.5, dtype=np.float32), stage_id=0
+    )
+    assert isinstance(eval_out.obs["states"], torch.Tensor)
+    assert eval_out.obs["states"].shape == (2, 6)
+    with pytest.raises(ValueError, match="finite"):
+        worker.env_evaluate_step(
+            np.full((2, 1, 3), np.nan, dtype=np.float32), stage_id=0
+        )
