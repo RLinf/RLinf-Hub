@@ -77,7 +77,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| *Open for contributions* | See [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | Flow/diffusion RL, offline-to-online VLA RL, humanoid RL, agentic RL |
+| [FPO](algorithms/fpo/) | [Flow Matching Policy Gradients](https://flowreinforce.github.io/) | [@BroSharon](https://github.com/BroSharon) | [`28dea4ba`](https://github.com/RLinf/RLinf/commit/28dea4ba95a40111eb9e2c227d86fb63d329d083) | Train a continuous-action flow policy on MuJoCo-Warp HalfCheetah. |
 
 ### Models ([`models/`](models/))
 
