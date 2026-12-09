@@ -77,7 +77,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | Flow/diffusion RL、离线到在线 VLA RL、人形控制 RL、agentic RL |
+| [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，按词元计算数学推理策略梯度 |
 
 ### 模型（[`models/`](models/)）
 
