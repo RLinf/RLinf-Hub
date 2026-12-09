@@ -77,7 +77,7 @@ RLinf-Hub/
 
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | Flow/diffusion RL、离线到在线 VLA RL、人形控制 RL、agentic RL |
+| [FPO](algorithms/fpo/README.zh-CN.md) | [Flow Matching Policy Gradients](https://flowreinforce.github.io/) | [@BroSharon](https://github.com/BroSharon) | [`28dea4ba`](https://github.com/RLinf/RLinf/commit/28dea4ba95a40111eb9e2c227d86fb63d329d083) | 在 MuJoCo-Warp HalfCheetah 上训练连续动作流策略。 |
 
 ### 模型（[`models/`](models/)）
 
