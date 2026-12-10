@@ -79,6 +79,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [Dr. GRPO](algorithms/dr_grpo/) | [understand-r1-zero](https://github.com/sail-sg/understand-r1-zero) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math colocated FSDP training via `RLINF_EXT_MODULE` (10-step smoke recipe) |
 | [RLOO](algorithms/rloo/) | [Ahmadian et al., ACL 2024](https://aclanthology.org/2024.acl-long.662/) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math RLOO sequence objective and on-policy FSDP recipe |
+| [VLA-MOPD](algorithms/vla_mopd/) | [VLA-MOPD](https://arxiv.org/abs/2611.12286) ([GitHub](https://github.com/yxuan1234/VLA-MOPD)) | [@yxuan1234](https://github.com/yxuan1234) | `main (e33a868eb)` + [RLinf#2079](https://github.com/RLinf/RLinf/pull/2079) | Multi-teacher on-policy flow-ODE distillation for Pi0.5 on LIBERO via `RLINF_EXT_MODULE` |
 
 ### Models ([`models/`](models/))
 
