@@ -91,6 +91,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [SO101PickCube](envs/mujoco_playground/) | [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | State-based PPO with one RLinf worker on CPU or MuJoCo Warp |
 | [τ²-bench Retail](envs/tau2_bench/) | [τ²-bench](https://github.com/sierra-research/tau2-bench) | [@jeremylyn0001-sudo](https://github.com/jeremylyn0001-sudo) | `28dea4b` | White-Box stateful `ToolWorker`, `AgentLoop` rollout, and synchronous GRPO training for English and Chinese text Retail tasks |
+| [Newton Physics Backend](envs/newton/) | [Newton](https://github.com/newton-physics/newton) | [@AsakaTigar](https://github.com/AsakaTigar) | `v0.4.0` (`28dea4ba`) | Batched sphere simulation with RLinf evaluation and a PPO smoke test |
 
 ### Real-World Robots ([`robots/`](robots/))
 
