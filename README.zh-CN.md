@@ -85,6 +85,7 @@ RLinf-Hub/
 | 作品 | 论文 / 上游仓库 | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/README.zh-CN.md) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base)（[LeRobot](https://github.com/huggingface/lerobot)） | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | 基于 `RLINF_EXT_MODULE` 接入的上游 LeRobot SmolVLA (450M) 推理适配器 |
+| [Cosmos Policy Predict2-2B](models/cosmos_policy/README.zh-CN.md) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Cosmos Policy Predict2-2B 推理与 LIBERO 对照评测 |
 
 ### 仿真器与基准（[`envs/`](envs/)）
 
