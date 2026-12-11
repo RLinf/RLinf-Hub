@@ -77,7 +77,8 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| *Open for contributions* | See [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | Flow/diffusion RL, offline-to-online VLA RL, humanoid RL, agentic RL |
+| [Dr. GRPO](algorithms/dr_grpo/) | [understand-r1-zero](https://github.com/sail-sg/understand-r1-zero) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math colocated FSDP training via `RLINF_EXT_MODULE` (10-step smoke recipe) |
+| [RLOO](algorithms/rloo/) | [Ahmadian et al., ACL 2024](https://aclanthology.org/2024.acl-long.662/) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math RLOO sequence objective and on-policy FSDP recipe |
 
 ### Models ([`models/`](models/))
 
@@ -89,7 +90,11 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | @cyanseek | `28dea4b` | Language-conditioned flower insertion replay |
+| [SO101PickCube](envs/mujoco_playground/) | [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | State-based PPO with one RLinf worker on CPU or MuJoCo Warp |
+| [τ²-bench Retail](envs/tau2_bench/) | [τ²-bench](https://github.com/sierra-research/tau2-bench) | [@jeremylyn0001-sudo](https://github.com/jeremylyn0001-sudo) | `28dea4b` | White-Box stateful `ToolWorker`, `AgentLoop` rollout, and synchronous GRPO training for English and Chinese text Retail tasks |
+| [Newton Physics Backend](envs/newton/) | [Newton](https://github.com/newton-physics/newton) | [@AsakaTigar](https://github.com/AsakaTigar) | `v0.4.0` (`28dea4ba`) | Batched sphere simulation with RLinf evaluation and a PPO smoke test |
+| [LocoMuJoCo UnitreeH1](envs/loco_mujoco/) | [LocoMuJoCo](https://github.com/robfiras/loco-mujoco) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | Single-worker PPO for UnitreeH1 walking imitation on CPU or MuJoCo Warp |
+| [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | Language-conditioned flower insertion replay |
 
 ### Real-World Robots ([`robots/`](robots/))
 

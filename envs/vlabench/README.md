@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Replay Franka joint controls for the `insert_flower` task on a single RLinf worker. The robot must select a flower from a language instruction and place it in a vase. Each action chunk returns one camera image, seven joint positions, and the instruction. Each executed control returns the scalar reward, task progress, and episode flags. The bundled trajectory demonstrates success in episode 0. Online policy inference, multi-worker rollouts, and RL training are outside the scope of this example. [VLABench](https://github.com/OpenMOSS/VLABench)
+Replay Franka joint controls for the [VLABench](https://github.com/OpenMOSS/VLABench) `insert_flower` task on a single RLinf worker. The robot must select a flower from a language instruction and place it in a vase. Each action chunk returns one camera image, seven joint positions, and the instruction. Each transition records the scalar reward, task progress, and whether the episode terminated or was truncated. The bundled trajectory demonstrates success in episode 0. Online policy inference, multi-worker rollouts, and RL training are outside the scope of this example.
 
 ## Installation
 
@@ -21,9 +21,11 @@ export MUJOCO_GL="${MUJOCO_GL:-egl}"
 python "$deps_dir/VLABench/scripts/download_assets.py"
 ```
 
-The upstream downloader installs object and scene assets in the VLABench checkout. Start Ray with the same Python environment, paths, and renderer settings as the driver.
+The upstream downloader installs object and scene assets in the VLABench checkout. RLinf starts Ray locally if it finds no running cluster. If you connect to an existing Ray cluster, its workers need the same Python environment, paths, and renderer settings as the driver.
 
 ## Usage
+
+Run the replay and the live verification commands below in a shell with the `PYTHONPATH` and `MUJOCO_GL` values exported during installation.
 
 ```bash
 python -m vlabench_hub.replay
@@ -32,7 +34,9 @@ python -m vlabench_hub.replay episode=1 max_steps=2
 
 The defaults are in [flower.yaml](configs/flower.yaml). Select the public track and episode with `track` and `episode`. Set `seed` for the reset, `camera` and `size` for the square RGB frame, `chunk_size` for the number of controls sent at once, and `max_steps` for the episode horizon. To supply a different trace, set `actions=<path/to/controls.csv>`. Each row holds seven joint targets in radians and two finger positions in meters.
 
-With MuJoCo 3.2.2, the default trace replays the native expert's approach and grasp with an adjusted release. The progress reaches 0.5 after grasping the rose and 1.0 when it is inside the vase. The native scalar reward stays at zero. The final printed record is `{"step": 181, "reward": 0.0, "progress": 1.0, "terminated": true, "truncated": false}`. The second command truncates episode 1 after two controls inside a 16-control chunk and returns its final observation.
+With MuJoCo 3.2.2, the default trace replays the native expert's approach and grasp with an adjusted release. The progress reaches 0.5 after grasping the rose and 1.0 when it is inside the vase. The native scalar reward stays at zero. The final printed record is `{"step": 181, "reward": 0.0, "progress": 1.0, "terminated": true, "truncated": false}`.
+
+The second command prints the task instruction, then the JSON record `{"step": 2, "reward": 0.0, "progress": 0.0, "terminated": false, "truncated": true}`. The first chunk of 16 controls ends after two steps. `step_chunk` returns the observation at step 2 together with both transitions.
 
 ## Verification
 

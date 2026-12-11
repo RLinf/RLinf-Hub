@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-通过单个 RLinf worker 回放 Franka 的关节控制指令，完成 `insert_flower` 任务。机器人根据语言指令选花并插入花瓶。每个动作块返回一帧相机图像、七个关节位置和任务指令，每个已执行动作都有标量奖励、任务进度和终止标志。随附轨迹在第 0 个 episode 成功完成插花。本示例的范围限于轨迹回放，尚未支持在线策略推理、多 worker rollout 或强化学习训练。[VLABench](https://github.com/OpenMOSS/VLABench)
+通过单个 RLinf worker 回放 Franka 的关节控制指令，完成 [VLABench](https://github.com/OpenMOSS/VLABench) 的 `insert_flower` 任务。机器人根据语言指令选花并插入花瓶。每个动作块返回一帧相机图像、七个关节位置和任务指令，每个已执行动作都有标量奖励、任务进度、终止和截断标志。随附轨迹在第 0 个 episode 成功完成插花。本示例的范围限于轨迹回放，尚未支持在线策略推理、多 worker rollout 或强化学习训练。
 
 ## 安装
 
@@ -21,18 +21,22 @@ export MUJOCO_GL="${MUJOCO_GL:-egl}"
 python "$deps_dir/VLABench/scripts/download_assets.py"
 ```
 
-上游下载脚本会将物体和场景资产解压到 VLABench 源码目录。启动 Ray 时使用与驱动进程相同的 Python 环境、源码路径和渲染设置。
+上游下载脚本会将物体和场景资产解压到 VLABench 源码目录。如果没有运行中的 Ray 集群，RLinf 会在本机自动启动 Ray。连接已有集群时，确保 worker 和主进程使用相同的 Python 环境、源码路径和渲染设置。
 
 ## 使用
+
+以下回放命令和后面的原生仿真、Ray worker 验证都使用安装时导出的 `PYTHONPATH` 和 `MUJOCO_GL`。
 
 ```bash
 python -m vlabench_hub.replay
 python -m vlabench_hub.replay episode=1 max_steps=2
 ```
 
-默认配置见 [flower.yaml](configs/flower.yaml)。用 `track` 和 `episode` 选择评测轨道和样本，`seed` 设置重置时的随机种子，`camera` 和 `size` 设置相机编号和方形 RGB 图像的边长。`chunk_size` 决定每次发送多少步动作，`max_steps` 限制整个 episode 的步数。可用 `actions=<path/to/controls.csv>` 替换默认轨迹。每行前七列为关节目标角度（弧度），后两列为夹爪两指的位置（米）。
+默认配置见 [flower.yaml](configs/flower.yaml)。用 `track` 和 `episode` 选择评测赛道和样本，`seed` 设置重置时的随机种子，`camera` 和 `size` 设置相机编号和方形 RGB 图像的边长。`chunk_size` 决定每次发送多少步动作，`max_steps` 限制整个 episode 的步数。可用 `actions=<path/to/controls.csv>` 替换默认轨迹。每行前七列为关节目标角度（弧度），后两列为夹爪两指的位置（米）。
 
-在 MuJoCo 3.2.2 上，默认轨迹沿用原生专家的接近与抓取动作，调整了松爪时机。抓住玫瑰后进度升至 0.5，花落入花瓶内时达到 1.0，原生标量奖励全程为零。最后一条输出是 `{"step": 181, "reward": 0.0, "progress": 1.0, "terminated": true, "truncated": false}`。第二条命令让第 1 个 episode 在 16 步动作块的第 2 步截断，返回截断时的最终观测。
+在 MuJoCo 3.2.2 上，默认轨迹沿用原生专家的接近与抓取动作，调整了松爪时机。抓住玫瑰后进度升至 0.5，花落入花瓶内时达到 1.0，原生标量奖励全程为零。最后一条输出是 `{"step": 181, "reward": 0.0, "progress": 1.0, "terminated": true, "truncated": false}`。
+
+第二条命令先打印任务指令，再打印 JSON 记录 `{"step": 2, "reward": 0.0, "progress": 0.0, "terminated": false, "truncated": true}`。首个动作块共 16 步，执行到第 2 步便截断。`step_chunk` 返回第 2 步的最终观测和这两步的状态转移记录。
 
 ## 验证
 
