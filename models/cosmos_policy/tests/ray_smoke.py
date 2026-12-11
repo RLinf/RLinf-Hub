@@ -19,17 +19,13 @@ import os
 from pathlib import Path
 
 import ray
+from omegaconf import DictConfig, OmegaConf
 
 MODULE_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = Path(
-    os.environ.get(
-        "COSMOS_POLICY_CONFIG",
-        str(MODULE_ROOT / "configs" / "cosmos_policy.yaml"),
-    )
-)
+DEFAULT_MODEL_CONFIG = MODULE_ROOT / "configs" / "cosmos_policy.yaml"
+DEFAULT_SMOKE_TASK = "put both the alphabet soup and the tomato sauce in the basket"
 
 WORKERS = int(os.environ.get("COSMOS_POLICY_RAY_WORKERS", "2"))
-SMOKE_TASK = os.environ.get("COSMOS_POLICY_SMOKE_TASK", "libero")
 WORKER_ENV = {
     "PYTHONPATH": str(MODULE_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""),
     "RLINF_EXT_MODULE": "cosmos_policy",
@@ -40,16 +36,23 @@ for key in ("HF_HOME", "HF_ENDPOINT", "LD_LIBRARY_PATH"):
         WORKER_ENV[key] = os.environ[key]
 
 
-
+def load_model_config(path: Path) -> DictConfig:
+    """Load the model fragment used by the smoke test."""
+    cfg = OmegaConf.load(path)
+    if not isinstance(cfg, DictConfig) or cfg.get("model_type") != "cosmos_policy":
+        raise ValueError(
+            f"COSMOS_POLICY_CONFIG={path} must point to a model YAML with "
+            "'model_type: cosmos_policy'. Use configs/cosmos_policy.yaml "
+            "or a local copy of it."
+        )
+    return cfg
 
 
 @ray.remote(num_gpus=1, num_cpus=1, runtime_env={"env_vars": WORKER_ENV})
-def run_worker(rank: int, task: str | None) -> dict:
-    import pickle
+def run_worker(rank: int, task: str, cfg: DictConfig) -> dict:
     import time
 
     import torch
-    from omegaconf import OmegaConf
     from rlinf.config import SupportedModel
     from rlinf.models import get_model
     from rlinf.scheduler.cluster import load_user_extension_module
@@ -57,7 +60,6 @@ def run_worker(rank: int, task: str | None) -> dict:
     # Use RLinf's extension loader; do not register the builder manually.
     load_user_extension_module()
     registered = SupportedModel.get("cosmos_policy")
-    cfg = OmegaConf.load(str(CONFIG_PATH))
     cfg.load_to_device = False
 
     torch.cuda.reset_peak_memory_stats()
@@ -121,13 +123,15 @@ def run_worker(rank: int, task: str | None) -> dict:
 def main() -> None:
     """Run a private Ray head and release only the actors created by this test."""
     import torch
-    from omegaconf import OmegaConf
 
+    config_path = Path(os.environ.get("COSMOS_POLICY_CONFIG", DEFAULT_MODEL_CONFIG))
+    cfg = load_model_config(config_path.expanduser())
+    task = os.environ.get("COSMOS_POLICY_SMOKE_TASK", DEFAULT_SMOKE_TASK)
     if WORKERS < 1:
         raise ValueError("COSMOS_POLICY_RAY_WORKERS must be at least 1")
     if torch.cuda.device_count() < WORKERS:
         raise RuntimeError(f"{WORKERS} workers require {WORKERS} visible CUDA GPUs")
-    
+
     ray.init(
         address="local",
         num_cpus=WORKERS,
@@ -137,13 +141,7 @@ def main() -> None:
     )
     try:
         results = ray.get(
-            [
-                run_worker.remote(
-                    rank,
-                    SMOKE_TASK,
-                )
-                for rank in range(WORKERS)
-            ],
+            [run_worker.remote(rank, task, cfg) for rank in range(WORKERS)],
             timeout=600,
         )
         if len({item["pid"] for item in results}) != WORKERS:

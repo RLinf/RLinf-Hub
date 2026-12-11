@@ -2,17 +2,17 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-This is a self-contained RLinf-Hub adapter for NVIDIA [Cosmos Policy](https://github.com/NVlabs/cosmos-policy) checkpoints. It supports inference only. The adapter calls NVIDIA's Cosmos Policy implementation directly, without copying model code or modifying RLinf. Training, actor replay, and PPO/GRPO log-probability calculation are not implemented; those paths raise `NotImplementedError`.
+This directory provides an RLinf inference adapter for [NVIDIA Cosmos Policy Predict2-2B](https://github.com/NVlabs/cosmos-policy). Use RLinf's Hugging Face rollout worker to evaluate the model on LIBERO.
 
 ## Supported scope
 
-- Supports standard LIBERO observations with `suite: libero`; the default evaluation task is LIBERO 10.
+- Supports standard LIBERO observations with `suite: libero`; the default evaluation suite is LIBERO 10.
 - Uses the `nvidia/Cosmos-Policy-LIBERO-Predict2-2B` checkpoint and its matching statistics and T5 text cache.
 - Accepts two camera views, an 8-dimensional robot state, and task instructions, then returns a CPU FP32 `[B, 16, 7]` action chunk.
-- Registers the model with `RLINF_EXT_MODULE=cosmos_policy` and uses RLinf's Hugging Face rollout worker and existing evaluation entry point.
+- Registers the model with `RLINF_EXT_MODULE=cosmos_policy` and uses RLinf's Hugging Face rollout worker and standard evaluation entry point.
 - Training, actor replay, log-probability calculation, and value prediction are not implemented; those calls raise `NotImplementedError`.
 
-The current dependency configuration targets the following version set.
+The following dependency versions are used with NVIDIA CUDA.
 
 | Component | Version or commit |
 |---|---|
@@ -44,8 +44,6 @@ models/cosmos_policy/
     ├── test_cosmos_policy.py
     └── ray_smoke.py
 ```
-
-`adapter.py` implements RLinf's `BasePolicy` interface and owns the upstream model as `self.policy`. `observation.py` converts state representations, image orientation, and field names. `__init__.py` provides the registration function and Hydra callback, and extends the package search path so the Hub adapter can import submodules from the official `cosmos_policy` package.
 
 ## Installation
 
@@ -83,7 +81,7 @@ Compilation requires the CUDA 12.8 toolkit, `nvcc`, and a C++ compiler. LIBERO s
 
 ## Prepare model assets
 
-Three files from the same model release are used together for inference. See the [official checkpoint](https://huggingface.co/nvidia/Cosmos-Policy-LIBERO-Predict2-2B).
+Evaluation uses the assets below from the [Hugging Face model repository](https://huggingface.co/nvidia/Cosmos-Policy-LIBERO-Predict2-2B) by default. For local inference, keep all three files from the same revision in one directory.
 
 | File | Purpose |
 |---|---|
@@ -91,13 +89,16 @@ Three files from the same model release are used together for inference. See the
 | `libero_dataset_statistics.json` | Proprio normalization and action denormalization statistics |
 | `libero_t5_embeddings.pkl` | Precomputed T5 embeddings for LIBERO task instructions |
 
-Download the assets into a local directory from an activated environment.
+Download the verified revision from the active environment.
 
 ```bash
-hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B
+COSMOS_POLICY_ASSETS_DIR="$PWD/Cosmos-Policy-LIBERO-Predict2-2B"
+hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B \
+  --revision cb689ec0e3347c13667d70a78a3447388f5c3bb8 \
+  --local-dir "$COSMOS_POLICY_ASSETS_DIR"
 ```
 
-After downloading, set the local paths under `rollout.model` in the evaluation YAML. The official model configuration also loads components such as the video tokenizer through the upstream loader's Hugging Face cache.
+If you already have the files, set `COSMOS_POLICY_ASSETS_DIR` to their absolute directory path. The upstream loader also uses the Hugging Face cache for components such as the video tokenizer.
 
 ## Register with RLinf
 
@@ -116,13 +117,25 @@ hydra:
       _target_: cosmos_policy.RegisterCosmosPolicy
 ```
 
-`register()` is idempotent. Running the registration command on its own only checks registration in that Python process; the evaluation main process performs registration through this callback.
+`register()` is idempotent. A standalone registration check applies to the Python process that runs it. The Hydra callback registers the model in the evaluation process.
+
+Run the following command to check model registration in the current environment.
+
+```bash
+python -c 'import cosmos_policy; cosmos_policy.register(); from rlinf.config import SupportedModel; print(SupportedModel.get("cosmos_policy").value)'
+```
+
+Expected output:
+
+```text
+cosmos_policy
+```
 
 ## Configuration and execution
 
 ### Model configuration
 
-`cosmos_policy.yaml` defines the model defaults, camera inputs, normalization options, and sampling arguments. The adapter parses the configuration into a `DictConfig` named `policy_config` and passes it to the official functions. See the [model configuration](configs/cosmos_policy.yaml).
+The [model configuration](configs/cosmos_policy.yaml) defines the checkpoint paths, camera inputs, normalization options, and sampling parameters.
 
 | Option | Meaning |
 |---|---|
@@ -141,36 +154,15 @@ hydra:
 
 `seed`, `randomize_seed`, and `num_denoising_steps_action` are passed to the official sampler only when they are present in the configuration; omitted values use the function defaults. Camera and normalization options are provided explicitly in the model YAML and must match the checkpoint's input layout.
 
+The official LIBERO experiment uses BF16 inference. The adapter validates `precision: bf16` and follows the upstream precision and autocast settings. It returns CPU FP32 action chunks to RLinf.
+
 ### LIBERO 10 evaluation configuration
 
-The complete evaluation configuration composes RLinf's LIBERO environment with the Hub model fragment. See the [evaluation configuration](configs/libero_10_cosmos_policy_eval.yaml).
-
-```yaml
-defaults:
-  - env/libero_10@env.eval
-  - cosmos_policy@rollout.model
-  - override hydra/job_logging: stdout
-```
-
-`env/libero_10` is loaded from RLinf's configuration search path. `cosmos_policy` is loaded from the Hub configuration directory and placed under `rollout.model`. Model fields in the evaluation file override the fragment defaults.
-
-Set the actual asset paths in the evaluation YAML.
-
-```yaml
-rollout:
-  model:
-    suite: libero
-    model_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/Cosmos-Policy-LIBERO-Predict2-2B.pt
-    dataset_stats_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/libero_dataset_statistics.json
-    t5_text_embeddings_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/libero_t5_embeddings.pkl
-```
-
-The statistics JSON is a model normalization asset. LIBERO tasks and initial states come from the environment implementation and are used as inputs to inference evaluation.
-
+The [LIBERO 10 evaluation configuration](configs/libero_10_cosmos_policy_eval.yaml) loads the LIBERO environment from RLinf and places the Hub model configuration under `rollout.model`. It uses the Hugging Face paths from the model configuration by default.
 
 ### Start evaluation
 
-After activating the environment and setting the repository paths, run the original bash evaluation script from the RLinf root.
+After activating the environment and setting the repository paths, run the standard Bash evaluation script from the RLinf root.
 
 ```bash
 source "$RLINF_PATH/.venv/bin/activate"
@@ -217,17 +209,60 @@ export PYTHONPATH="$RLINF_PATH:$PWD/models/cosmos_policy${PYTHONPATH:+:$PYTHONPA
 python -m pytest -q models/cosmos_policy/tests/test_cosmos_policy.py
 ```
 
-The tests cover registration and configuration composition, upstream argument forwarding, observation conversion, action validation, batch ordering, and model parameter management. Upstream weight loading and sampling are mocked, so the tests run on CPU.
+The tests cover registration and configuration composition, upstream argument forwarding, observation conversion, action validation, batch ordering, and model parameter management. The tests mock upstream weight loading and sampling and run on CPU. All 51 tests passed. The standalone registration check returned `cosmos_policy`.
 
-### Ray real-weight inference test
+### Ray smoke test with official weights
 
-Use the same environment and paths to run real model inference on two visible GPUs.
+From the Hub root, run the script in the same environment. It starts two Ray workers by default, each using one visible GPU.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python models/cosmos_policy/tests/ray_smoke.py
+python models/cosmos_policy/tests/ray_smoke.py
 ```
 
-The script registers the model through the extension loader in two independent Ray processes, reads the local assets configured in the evaluation YAML, and runs warmup and timed inference. Its output includes each worker's action shape, dtype, parameter count, latency, and peak GPU memory; successful completion prints `RAY_SMOKE_OK`.
+The script reads `configs/cosmos_policy.yaml` by default. To use local assets, copy this model YAML, set local paths for `model_path`, `dataset_stats_path`, and `t5_text_embeddings_path`, and point `COSMOS_POLICY_CONFIG` to the copy. Use `COSMOS_POLICY_RAY_WORKERS` to set the worker count.
+
+The default task instruction is `put both the alphabet soup and the tomato sauce in the basket`. Use `COSMOS_POLICY_SMOKE_TASK` to select another instruction in the T5 cache. The script prints `RAY_SMOKE_OK` when the test passes.
+
+Both workers passed with the pinned official weights on two NVIDIA A100-SXM4 80 GB GPUs and returned CPU FP32 action chunks of shape `[1, 16, 7]`. The table reports single-inference latency after warmup and peak GPU memory allocated by PyTorch.
+
+| Ray worker | Single-chunk inference latency | Peak allocated GPU memory |
+|---|---:|---:|
+| 0 | 404.63 ms | 7727.27 MiB |
+| 1 | 403.90 ms | 7727.27 MiB |
+
+### LIBERO 10 closed-loop evaluation
+
+After installation and model download, run the following command in the same Bash shell. Set `COSMOS_POLICY_ASSETS_DIR` to the directory containing the checkpoint, normalization statistics, and T5 cache. Use `CUDA_VISIBLE_DEVICES` to select the GPUs assigned to you. The command passes the three local paths under `rollout.model` to RLinf's standard evaluator.
+
+```bash
+(
+  set -e
+  : "${COSMOS_POLICY_ASSETS_DIR:?Set COSMOS_POLICY_ASSETS_DIR to the absolute model directory}"
+  source "$RLINF_PATH/.venv/bin/activate"
+  export COSMOS_POLICY_HUB_DIR="$RLINF_HUB_PATH/models/cosmos_policy"
+  export PYTHONPATH="$RLINF_PATH:$COSMOS_POLICY_HUB_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  export RLINF_EXT_MODULE=cosmos_policy
+  export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
+  export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl LIBERO_TYPE=standard
+  export RAY_ADDRESS=local
+
+  cd "$RLINF_PATH"
+  python evaluations/eval_embodied_agent.py \
+    --config-path "$COSMOS_POLICY_HUB_DIR/configs" \
+    --config-name libero_10_cosmos_policy_eval \
+    "rollout.model.model_path=$COSMOS_POLICY_ASSETS_DIR/Cosmos-Policy-LIBERO-Predict2-2B.pt" \
+    "rollout.model.dataset_stats_path=$COSMOS_POLICY_ASSETS_DIR/libero_dataset_statistics.json" \
+    "rollout.model.t5_text_embeddings_path=$COSMOS_POLICY_ASSETS_DIR/libero_t5_embeddings.pkl"
+)
+```
+
+The evaluation used the pinned official weights on eight NVIDIA A100-SXM4 80 GB GPUs, with 48 parallel environments and 10 rollout epochs. Each trajectory recorded 528 steps. RLinf reported the following metrics in the terminal and TensorBoard.
+
+| Metric | Result |
+|---|---:|
+| Trajectories (`num_trajectories`) | 480 |
+| Succeeded at least once during the trajectory (`success_once`) | 97.29% (467 / 480) |
+| Succeeded on the final step (`success_at_end`) | 82.92% (398 / 480) |
 
 ### Single-task LIBERO parity
 

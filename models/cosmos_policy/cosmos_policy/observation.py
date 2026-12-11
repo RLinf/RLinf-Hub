@@ -29,16 +29,20 @@ def _image(value: Any, name: str) -> np.ndarray:
             f"{name} must have shape [H,W,3] or [3,H,W], got {tuple(tensor.shape)}"
         )
     array = tensor.detach().cpu().numpy()
-    if array.shape[0] == 3:
+    # Prefer HWC when both the first and last dimensions are three.
+    if array.shape[0] == 3 and array.shape[-1] != 3:
         array = np.transpose(array, (1, 2, 0))
     if array.shape[-1] != 3:
         raise ValueError(f"{name} must have three channels, got {array.shape}")
+
+    if array.dtype == np.uint8:
+        return np.ascontiguousarray(array)
     if np.issubdtype(array.dtype, np.integer):
-        array = array.astype(np.uint8, copy=False)
-    else:
-        array = array.astype(np.float32, copy=False)
-        if array.max(initial=0) <= 1.0:
-            array = array * 255.0
+        return np.ascontiguousarray(np.clip(array, 0, 255).astype(np.uint8))
+
+    array = array.astype(np.float32, copy=False)
+    if array.max(initial=0) <= 1.0:
+        array = array * 255.0
     return np.ascontiguousarray(np.rint(array).clip(0, 255).astype(np.uint8))
 
 

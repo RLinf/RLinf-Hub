@@ -84,6 +84,79 @@ def test_observation_hwc_and_float_range():
     np.testing.assert_allclose(obs["proprio"], [4, 5, 1, 2, 3, 0, 0, 1, 0], atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "pixels", "expected"),
+    [
+        (np.int16, [-1, 127, 256], [0, 127, 255]),
+        (np.uint16, [0, 255, 512], [0, 255, 255]),
+    ],
+)
+def test_observation_clips_integer_images_before_cast(dtype, pixels, expected):
+    image = np.array(pixels, dtype=dtype).reshape(1, 1, 3)
+    obs = to_cosmos_observation(
+        {
+            "proprio": np.zeros(9, dtype=np.float32),
+            "primary_image": image,
+            "wrist_image": image,
+            "task_description": "open the drawer",
+        }
+    )
+    for key in ("primary_image", "wrist_image"):
+        assert obs[key].dtype == np.uint8
+        assert obs[key].flags.c_contiguous
+        np.testing.assert_array_equal(obs[key][0, 0], expected)
+
+
+def test_observation_preserves_three_row_hwc_and_converts_chw():
+    primary = np.arange(3 * 8 * 3, dtype=np.uint8).reshape(3, 8, 3)[:, ::2]
+    wrist = np.arange(2 * 4 * 3, dtype=np.uint8).reshape(2, 4, 3)
+    obs = to_cosmos_observation(
+        {
+            "proprio": np.zeros(9, dtype=np.float32),
+            "primary_image": primary,
+            "wrist_image": wrist.transpose(2, 0, 1),
+            "task_description": "open the drawer",
+        }
+    )
+    for key, expected in (("primary_image", primary), ("wrist_image", wrist)):
+        assert obs[key].dtype == np.uint8
+        assert obs[key].flags.c_contiguous
+        np.testing.assert_array_equal(obs[key], expected)
+
+
+@pytest.mark.parametrize(
+    ("precision", "torch_dtype"),
+    [("bf16", torch.bfloat16), ("bf16", None), (None, None)],
+)
+def test_supported_inference_precision(upstream, precision, torch_dtype):
+    vendor, policy, cfg = upstream
+    cfg.precision = precision
+    model = CosmosPolicyAdapter(cfg, torch_dtype)
+    assert model.policy is policy
+    vendor.get_model.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("precision", "torch_dtype"),
+    [
+        ("bf16", torch.float16),
+        ("bf16", torch.float32),
+        ("fp16", None),
+        ("fp32", None),
+    ],
+)
+def test_unsupported_inference_precision_fails_before_loading(
+    upstream, precision, torch_dtype
+):
+    vendor, _, cfg = upstream
+    cfg.precision = precision
+    with pytest.raises(ValueError, match="precision: bf16"):
+        CosmosPolicyAdapter(cfg, torch_dtype)
+    vendor.load_dataset_stats.assert_not_called()
+    vendor.get_model.assert_not_called()
+    vendor.init_t5_text_embeddings_cache.assert_not_called()
+
+
 def test_action_chunk_shape_and_finite(adapter_sampler):
     model, vendor, observation = adapter_sampler
     expected = np.arange(16 * 7, dtype=np.float64).reshape(16, 7)

@@ -2,17 +2,17 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-这是面向NVIDIA [Cosmos Policy](https://github.com/NVlabs/cosmos-policy) checkpoint 的自包含 RLinf-Hub 适配器，仅用于推理。适配器直接调用NVIDIA cosmos-policy实现，不复制模型代码，也不修改 RLinf。训练、actor replay 和 PPO/GRPO logprob 尚未实现，相关路径会抛出 `NotImplementedError`。
+本目录提供 [NVIDIA Cosmos Policy Predict2-2B](https://github.com/NVlabs/cosmos-policy) 的 RLinf 推理适配。安装后可使用 RLinf 的 Hugging Face rollout worker 运行 LIBERO 评测。
 
 ## 支持范围
 
-- 支持标准 LIBERO 观测与 `suite: libero`，默认评测任务为 LIBERO 10。
+- 支持标准 LIBERO 观测与 `suite: libero`，默认评测套件为 LIBERO 10。
 - 使用 `nvidia/Cosmos-Policy-LIBERO-Predict2-2B` checkpoint、配套统计文件和 T5 文本缓存。
 - 输入两路相机图像、8 维机器人状态和任务指令，输出 CPU FP32 `[B, 16, 7]` 动作块。
-- 通过 `RLINF_EXT_MODULE=cosmos_policy` 注册模型，使用 RLinf 的 Hugging Face rollout worker 和原版评测入口。
-- 训练、actor replay、logprob 和 value 计算尚未实现，相关调用会抛出 `NotImplementedError`。
+- 通过 `RLINF_EXT_MODULE=cosmos_policy` 注册模型，使用 RLinf 的 Hugging Face rollout worker 和标准评测入口。
+- 尚未实现训练、actor replay、logprob 计算和 value 预测，相关调用会抛出 `NotImplementedError`。
 
-当前依赖配置以以下版本组合为目标。
+下表列出 NVIDIA CUDA 环境使用的依赖版本。
 
 | 组件 | 版本或提交 |
 |---|---|
@@ -23,7 +23,6 @@
 | CUDA | 12.8 |
 | FlashAttention | 2.8.3 |
 | Transformer Engine | 2.17.0 |
-
 
 ## 目录结构
 
@@ -45,8 +44,6 @@ models/cosmos_policy/
     ├── test_cosmos_policy.py
     └── ray_smoke.py
 ```
-
-`adapter.py` 实现 RLinf 的 `BasePolicy` 接口，并通过 `self.policy` 管理上游模型。`observation.py` 转换状态表示、图像方向和字段名称。`__init__.py` 提供注册函数及 Hydra 回调，并扩展同名包搜索路径，让 Hub 适配器能导入官方 `cosmos_policy` 子模块。
 
 ## 安装
 
@@ -84,7 +81,7 @@ uv --config-file models/cosmos_policy/uv.toml pip install \
 
 ## 准备模型资源
 
-同一个模型发布版本中的三个资源共同用于推理。[官方 checkpoint](https://huggingface.co/nvidia/Cosmos-Policy-LIBERO-Predict2-2B)
+评测默认从 [Hugging Face 模型仓库](https://huggingface.co/nvidia/Cosmos-Policy-LIBERO-Predict2-2B) 获取下列文件。使用本地文件时，请将同一版本的三个文件放在一起。
 
 | 文件 | 用途 |
 |---|---|
@@ -92,13 +89,16 @@ uv --config-file models/cosmos_policy/uv.toml pip install \
 | `libero_dataset_statistics.json` | proprio 归一化和动作反归一化统计量 |
 | `libero_t5_embeddings.pkl` | LIBERO 任务指令的预计算 T5 embedding |
 
-在已激活的环境中下载资源到本地目录。
+在已激活的环境中运行以下命令，将已验证版本下载到本地。
 
 ```bash
-hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B
+COSMOS_POLICY_ASSETS_DIR="$PWD/Cosmos-Policy-LIBERO-Predict2-2B"
+hf download nvidia/Cosmos-Policy-LIBERO-Predict2-2B \
+  --revision cb689ec0e3347c13667d70a78a3447388f5c3bb8 \
+  --local-dir "$COSMOS_POLICY_ASSETS_DIR"
 ```
 
-下载后，将本地路径填入评测 YAML 的 `rollout.model`。官方模型配置还会加载视频 tokenizer 等组件，这些组件使用上游加载器的 Hugging Face 缓存。
+如果已有本地文件，将 `COSMOS_POLICY_ASSETS_DIR` 设为资源目录的绝对路径。上游加载器还会通过 Hugging Face 缓存读取视频 tokenizer 等资源。
 
 ## 向 RLinf 注册
 
@@ -119,15 +119,27 @@ hydra:
 
 `register()` 可重复调用。独立执行注册命令只能检查该 Python 进程中的注册，后续评测主进程的注册由该回调完成。
 
+运行以下命令检查当前环境中的模型注册。
+
+```bash
+python -c 'import cosmos_policy; cosmos_policy.register(); from rlinf.config import SupportedModel; print(SupportedModel.get("cosmos_policy").value)'
+```
+
+预期输出：
+
+```text
+cosmos_policy
+```
+
 ## 配置与运行
 
 ### 模型配置
 
-`cosmos_policy.yaml` 定义模型默认参数、相机输入、归一化选项和采样参数。适配器将配置解析为 `DictConfig` 类型的 `policy_config`，再传给官方函数。[模型配置](configs/cosmos_policy.yaml)
+[模型配置](configs/cosmos_policy.yaml) 包含权重路径、相机输入、归一化参数和采样参数。
 
 | 配置项 | 含义 |
 |---|---|
-| `model_path` | 本地权重路径或 HF repo ID，映射为官方 `ckpt_path` |
+| `model_path` | 本地 checkpoint 路径或 HF repo ID，映射为官方 `ckpt_path` |
 | `config_name` | 官方实验注册名，映射为官方 `config` |
 | `config_file` | 官方加载器使用的配置模块路径 |
 | `suite` | 观测与采样布局，当前支持 `libero` |
@@ -142,35 +154,15 @@ hydra:
 
 `seed`、`randomize_seed` 和 `num_denoising_steps_action` 仅在配置中提供时传给官方采样器，省略后使用其函数默认值。相机和归一化字段由模型 YAML 显式提供，需与 checkpoint 的输入布局匹配。
 
+官方 LIBERO 实验配置使用 BF16 推理。适配器校验 `precision: bf16`，沿用上游的推理精度和 autocast 设置。返回给 RLinf 的动作块是 CPU FP32。
+
 ### LIBERO 10 评测配置
 
-完整评测配置组合 RLinf 的 LIBERO 环境和 Hub 的模型片段。[评测配置](configs/libero_10_cosmos_policy_eval.yaml)
-
-```yaml
-defaults:
-  - env/libero_10@env.eval
-  - cosmos_policy@rollout.model
-  - override hydra/job_logging: stdout
-```
-
-`env/libero_10` 从 RLinf 的配置搜索目录加载。`cosmos_policy` 从 Hub 的配置目录加载，并放入 `rollout.model`。评测文件中的模型字段覆盖片段默认值。
-
-在评测 YAML 中填写实际资源路径。
-
-```yaml
-rollout:
-  model:
-    suite: libero
-    model_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/Cosmos-Policy-LIBERO-Predict2-2B.pt
-    dataset_stats_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/libero_dataset_statistics.json
-    t5_text_embeddings_path: /path/to/Cosmos-Policy-LIBERO-Predict2-2B/libero_t5_embeddings.pkl
-```
-
-统计 JSON 是模型归一化资源。LIBERO 任务和初始状态来自环境实现，推理评测使用这些环境输入。
+[LIBERO-10 评测配置](configs/libero_10_cosmos_policy_eval.yaml) 从 RLinf 加载 LIBERO 环境，并将 Hub 的模型配置放在 `rollout.model` 下。默认使用模型配置中的 Hugging Face 路径。
 
 ### 启动评测
 
-激活环境并设置仓库路径后，从 RLinf 根目录运行原版 bash 评测脚本。
+激活环境并设置仓库路径后，从 RLinf 根目录运行标准 Bash 评测脚本。
 
 ```bash
 source "$RLINF_PATH/.venv/bin/activate"
@@ -199,7 +191,7 @@ RLinf 的状态顺序为位置 3、轴角 3、夹爪关节位置 2。适配器�
 
 标准 RLinf LIBERO 已将相机图像旋转 180°。适配器根据 `flip_images` 修正为官方模型需要的方向，并转换为连续的 HWC `uint8` NumPy 数组。浮点图像在最大值不超过 1 时按 `[0,1]` 缩放，其他浮点图像按 `[0,255]` 处理。
 
-官方采样器完成 JPEG 压缩、缩放、训练增强对应的中心裁剪、proprio 归一化和动作反归一化。模型输出直接转换为连续的 CPU FP32 `[B,16,7]` 动作，并检查形状与有限值。
+官方采样器完成 JPEG 压缩、缩放、训练增强对应的中心裁剪、proprio 归一化和动作反归一化。模型输出直接转换为连续的 CPU FP32 `[B,16,7]` 动作，并检查形状及是否包含 NaN 或 Inf。
 
 每个 rollout worker 按观测顺序逐环境调用官方采样器。RLinf 负责执行动作块和收集下一批观测。
 
@@ -217,17 +209,58 @@ export PYTHONPATH="$RLINF_PATH:$PWD/models/cosmos_policy${PYTHONPATH:+:$PYTHONPA
 python -m pytest -q models/cosmos_policy/tests/test_cosmos_policy.py
 ```
 
-测试覆盖注册与配置组合、上游参数传递、观测转换、动作校验、batch 顺序及模型参数管理。上游权重加载和采样由 mock 替代，测试可在 CPU 环境运行。
+测试覆盖注册与配置组合、上游参数传递、观测转换、动作校验、batch 顺序及模型参数管理。上游权重加载和采样由 mock 替代，测试可在 CPU 环境运行。51 项全部通过。独立注册检查返回 `cosmos_policy`。
 
-### Ray 真实权重推理测试
+### Ray smoke 测试（官方权重）
 
-沿用上述环境和路径，在两张可见 GPU 上运行真实模型推理。
+沿用上述环境，在 Hub 根目录运行脚本。默认启动 2 个 Ray worker，每个 worker 使用一张可见 GPU。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python models/cosmos_policy/tests/ray_smoke.py
+python models/cosmos_policy/tests/ray_smoke.py
 ```
 
-脚本在两个独立 Ray 进程中通过扩展加载器注册模型，读取评测 YAML 中的本地资源，并执行暖机与计时推理。输出包含各 worker 的动作 shape、dtype、参数量、延迟和峰值显存，成功结束时打印 `RAY_SMOKE_OK`。
+脚本默认读取 `configs/cosmos_policy.yaml`。默认任务指令为 `put both the alphabet soup and the tomato sauce in the basket`。可用 `COSMOS_POLICY_SMOKE_TASK` 指定 T5 缓存中的其他任务指令。测试通过后打印 `RAY_SMOKE_OK`。
+
+在两张 NVIDIA A100-SXM4 80 GB 上实测。两个 worker 均通过测试，输出形状为 `[1, 16, 7]` 的 CPU FP32 动作块。下表列出预热后的单次推理延迟和 PyTorch 峰值显存分配量。
+
+| Ray worker | 单次动作块推理延迟 | 峰值已分配显存 |
+|---|---:|---:|
+| 0 | 404.63 ms | 7727.27 MiB |
+| 1 | 403.90 ms | 7727.27 MiB |
+
+### LIBERO 10 闭环评测
+
+完成安装并下载模型资源后，在同一个 Bash shell 中运行以下命令。把 `COSMOS_POLICY_ASSETS_DIR` 设为包含权重、归一化统计文件和 T5 缓存的目录，并通过 `CUDA_VISIBLE_DEVICES` 指定 GPU。命令使用 RLinf 标准评测入口，将三个本地路径传给 `rollout.model`。
+
+```bash
+(
+  set -e
+  : "${COSMOS_POLICY_ASSETS_DIR:?Set COSMOS_POLICY_ASSETS_DIR to the absolute model directory}"
+  source "$RLINF_PATH/.venv/bin/activate"
+  export COSMOS_POLICY_HUB_DIR="$RLINF_HUB_PATH/models/cosmos_policy"
+  export PYTHONPATH="$RLINF_PATH:$COSMOS_POLICY_HUB_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  export RLINF_EXT_MODULE=cosmos_policy
+  export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
+  export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl LIBERO_TYPE=standard
+  export RAY_ADDRESS=local
+
+  cd "$RLINF_PATH"
+  python evaluations/eval_embodied_agent.py \
+    --config-path "$COSMOS_POLICY_HUB_DIR/configs" \
+    --config-name libero_10_cosmos_policy_eval \
+    "rollout.model.model_path=$COSMOS_POLICY_ASSETS_DIR/Cosmos-Policy-LIBERO-Predict2-2B.pt" \
+    "rollout.model.dataset_stats_path=$COSMOS_POLICY_ASSETS_DIR/libero_dataset_statistics.json" \
+    "rollout.model.t5_text_embeddings_path=$COSMOS_POLICY_ASSETS_DIR/libero_t5_embeddings.pkl"
+)
+```
+
+使用上文固定版本的官方权重在 8 张 NVIDIA A100-SXM4 80 GB 上实测，48 个并行环境运行 10 轮 rollout。每条轨迹记录 528 步。RLinf 在终端和 TensorBoard 中输出以下结果。
+
+| 指标 | 结果 |
+|---|---:|
+| `num_trajectories` | 480 |
+| `success_once` | 97.29%（467 / 480） |
+| `success_at_end` | 82.92%（398 / 480） |
 
 ### LIBERO 单任务对照验证
 

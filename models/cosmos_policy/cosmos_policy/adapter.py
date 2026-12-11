@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
+from rlinf.config import torch_dtype_from_precision
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 
 from .observation import to_cosmos_observation
@@ -30,6 +31,14 @@ class CosmosPolicyAdapter(BasePolicy, torch.nn.Module):
 
     def __init__(self, cfg: DictConfig, torch_dtype: torch.dtype | None = None) -> None:
         super().__init__()
+        if torch_dtype is None:
+            torch_dtype = torch_dtype_from_precision(cfg.get("precision"))
+        if torch_dtype not in (None, torch.bfloat16):
+            raise ValueError(
+                f"Cosmos Policy LIBERO inference requires BF16, got {torch_dtype}. "
+                "Set precision: bf16."
+            )
+
         import sys
 
         # The upstream module registers these arithmetic resolvers on import.
