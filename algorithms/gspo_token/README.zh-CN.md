@@ -71,7 +71,11 @@ hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl --repo-type datase
   --revision 1799c00be3f1216ab55a5cae3562d654dbfd7d82 --local-dir "$GSPO_WORK/data"
 ```
 
-训练和断点恢复共用以下启动命令，序列长度、批大小和学习率都按八卡实测配置设置。`actor,rollout,reward: all` 会让三个组件共用所有可见的 GPU，请在独占节点上运行。
+[基础 YAML](configs/gspo-token-math-fsdp.yaml) 沿用早期启动检查的设置，默认采样 2 轮（rollout），每条序列最多 4,096 个 token。单张 A800 实测中，首轮 16 条回答全部触及 3,072 个 token 的生成上限，得到相同奖励。各组的 GRPO 优势均为零，因此首轮两次更新的梯度范数都为零。
+
+为减少截断，八卡 200 轮训练和断点恢复实验都将序列上限调至 18,432 个 token，每条回答最多可生成 17,408 个 token。
+
+按下面的命令定义 `GSPO_RUN`，通过 Hydra 将序列长度、组大小、批大小和学习率设为八卡实测值。`actor,rollout,reward: all` 会让三个组件共用所有可见的 GPU，请在独占节点上运行。
 
 ```bash
 GSPO_RUN=(

@@ -71,7 +71,11 @@ hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl --repo-type datase
   --revision 1799c00be3f1216ab55a5cae3562d654dbfd7d82 --local-dir "$GSPO_WORK/data"
 ```
 
-Define the shared launcher for training and checkpoint recovery. These overrides set the sequence length, batch sizes and learning rate for the eight-GPU run. Use a dedicated node because `actor,rollout,reward: all` shares all visible GPUs across the three components.
+The [base YAML](configs/gspo-token-math-fsdp.yaml) defaults to 2 rollouts and 4,096 tokens per sequence. In an early single-A800 launch check, all 16 responses in the first rollout hit the 3,072-token generation limit and received the same reward. The GRPO advantages were zero, so both updates had zero gradient norm.
+
+To reduce truncation, we raised the sequence limit to 18,432 tokens for both the 200-rollout run and the recovery test. This allowed up to 17,408 generated tokens per response.
+
+Define `GSPO_RUN` to apply the same Hydra overrides for sequence length, group size, batch size and learning rate. Use a dedicated node because `actor,rollout,reward: all` shares all visible GPUs across the three components.
 
 ```bash
 GSPO_RUN=(
