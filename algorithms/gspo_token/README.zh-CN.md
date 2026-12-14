@@ -73,9 +73,42 @@ hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl --repo-type datase
 
 [基础 YAML](configs/gspo-token-math-fsdp.yaml) 沿用早期启动检查的设置，默认采样 2 轮（rollout），每条序列最多 4,096 个 token。单张 A800 实测中，首轮 16 条回答全部触及 3,072 个 token 的生成上限，得到相同奖励。各组的 GRPO 优势均为零，因此首轮两次更新的梯度范数都为零。
 
-为减少截断，八卡 200 轮训练和断点恢复实验都将序列上限调至 18,432 个 token，每条回答最多可生成 17,408 个 token。
+为减少截断，两次八卡实验都将序列上限调至 18,432 个 token，每条回答最多可生成 17,408 个 token。训练采样参数保持 `temperature=1.0`、`top_p=1.0` 和 `top_k=1000000`。
 
-按下面的命令定义 `GSPO_RUN`，通过 Hydra 将序列长度、组大小、批大小和学习率设为八卡实测值。`actor,rollout,reward: all` 会让三个组件共用所有可见的 GPU，请在独占节点上运行。
+<details>
+<summary>对照 YAML 默认值与 200 轮训练参数</summary>
+
+下方列出 `GSPO_RUN` 和 `GSPO_200` 通过 Hydra 修改的训练参数。注释标出合并上游配置后的原值，`added` 表示新增字段。按本文命令运行时，无需手动修改 YAML。
+
+```yaml
+runner:
+  max_steps: 200                # was 2
+  save_interval: 50             # was 1
+  seq_length: 18432             # was 4096
+algorithm:
+  group_size: 8                 # was 4
+data:
+  rollout_batch_size: 16        # was 4
+actor:
+  fsdp_config:
+    gradient_checkpointing: true  # was false
+  optim:
+    lr: 1.0e-6                  # was 2.0e-5
+    weight_decay: 0.0           # was 0.05
+    lr_scheduler: constant      # added
+    lr_warmup_steps: 0          # added
+    min_lr: 1.0e-6              # added
+  lr_sched:
+    max_lr: 1.0e-6              # was 2.0e-5
+    min_lr: 1.0e-6              # was 0.0
+    lr_warmup_fraction: 0.0     # was 0.01
+```
+
+提示长度上限 `data.max_prompt_length` 保持 1,024。RLinf 从 `runner.seq_length` 中减去这个值，得到 `algorithm.sampling_params.max_new_tokens`（3,072 → 17,408）。`actor.model.seq_length` 和 `actor.model.encoder_seq_length` 随序列上限同步变化。离线评测单独使用 LLMEvalKit 的 `--max_tokens_per_call 32768`。
+
+</details>
+
+先定义两次实验共用的 `GSPO_RUN`，再分别在训练和断点恢复命令里设置轮数与检查点保存间隔。`actor,rollout,reward: all` 会让三个组件共用所有可见的 GPU，请在独占节点上运行。
 
 ```bash
 GSPO_RUN=(

@@ -73,9 +73,42 @@ hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl --repo-type datase
 
 The [base YAML](configs/gspo-token-math-fsdp.yaml) defaults to 2 rollouts and 4,096 tokens per sequence. In an early single-A800 launch check, all 16 responses in the first rollout hit the 3,072-token generation limit and received the same reward. The GRPO advantages were zero, so both updates had zero gradient norm.
 
-To reduce truncation, we raised the sequence limit to 18,432 tokens for both the 200-rollout run and the recovery test. This allowed up to 17,408 generated tokens per response.
+To reduce truncation, we raised the sequence limit to 18,432 tokens for both eight-GPU runs, allowing up to 17,408 generated tokens per response. Training kept `temperature=1.0`, `top_p=1.0` and `top_k=1000000`.
 
-Define `GSPO_RUN` to apply the same Hydra overrides for sequence length, group size, batch size and learning rate. Use a dedicated node because `actor,rollout,reward: all` shares all visible GPUs across the three components.
+<details>
+<summary>YAML changes for the 200-rollout run</summary>
+
+`GSPO_RUN` and `GSPO_200` apply these overrides automatically. Comments show the defaults after Hydra loads the upstream config. `added` marks keys absent from the base config.
+
+```yaml
+runner:
+  max_steps: 200                # was 2
+  save_interval: 50             # was 1
+  seq_length: 18432             # was 4096
+algorithm:
+  group_size: 8                 # was 4
+data:
+  rollout_batch_size: 16        # was 4
+actor:
+  fsdp_config:
+    gradient_checkpointing: true  # was false
+  optim:
+    lr: 1.0e-6                  # was 2.0e-5
+    weight_decay: 0.0           # was 0.05
+    lr_scheduler: constant      # added
+    lr_warmup_steps: 0          # added
+    min_lr: 1.0e-6              # added
+  lr_sched:
+    max_lr: 1.0e-6              # was 2.0e-5
+    min_lr: 1.0e-6              # was 0.0
+    lr_warmup_fraction: 0.0     # was 0.01
+```
+
+RLinf subtracts the unchanged `data.max_prompt_length` of 1,024 from `runner.seq_length`, so `algorithm.sampling_params.max_new_tokens` increases from 3,072 to 17,408. Both `actor.model.seq_length` and `actor.model.encoder_seq_length` follow the sequence limit. Only offline evaluation uses LLMEvalKit's `--max_tokens_per_call 32768`.
+
+</details>
+
+Define `GSPO_RUN` for both experiments. The training and recovery commands set the rollout count and checkpoint interval separately. Use a dedicated node because `actor,rollout,reward: all` shares all visible GPUs across the three components.
 
 ```bash
 GSPO_RUN=(
