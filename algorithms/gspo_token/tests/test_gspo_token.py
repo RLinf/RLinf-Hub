@@ -16,7 +16,6 @@ import math
 
 import pytest
 import torch
-
 from gspo_token.loss import compute_gspo_token_loss
 
 
