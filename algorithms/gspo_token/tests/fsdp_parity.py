@@ -118,6 +118,7 @@ def _config(micro_batch_size):
                 "actor.model.model_path=synthetic-policy",
                 "data.train_data_paths=[]",
                 "data.rollout_batch_size=16",
+                "algorithm.group_size=4",
                 f"algorithm.training_batch_size_per_gpu={micro_batch_size}",
             ],
         )

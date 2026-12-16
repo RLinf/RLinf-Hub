@@ -50,22 +50,30 @@ def compute_gspo_token_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute the GSPO-token loss for a batch of padded responses (Eqs. 13–14)."""
     if any(t.dtype != torch.float32 for t in (logprobs, old_logprobs, advantages)):
-        raise TypeError("Expected FP32 logprobs, old_logprobs and advantages")
+        raise TypeError(
+            "Expected FP32 inputs, got "
+            f"logprobs={logprobs.dtype}, old_logprobs={old_logprobs.dtype}, "
+            f"advantages={advantages.dtype}"
+        )
     if logprobs.ndim != 2 or not (
         logprobs.shape == old_logprobs.shape == advantages.shape
     ):
-        raise ValueError("Expected matching [batch, tokens] tensors")
+        raise ValueError(
+            "Expected matching [batch, tokens] shapes, got "
+            f"logprobs={tuple(logprobs.shape)}, old_logprobs={tuple(old_logprobs.shape)}, "
+            f"advantages={tuple(advantages.shape)}"
+        )
     if clip_ratio_c is not None:
         raise NotImplementedError(
-            "GSPO-token requires clip_ratio_c: null (dual clipping is unsupported)"
+            f"GSPO-token requires clip_ratio_c: null, got {clip_ratio_c!r}"
         )
     if importance_sampling_fix:
         raise NotImplementedError(
             "GSPO-token does not implement importance_sampling_fix"
         )
-    if clip_ratio_low is None or not 0 <= clip_ratio_low < 1:
+    if type(clip_ratio_low) not in (int, float) or not 0 <= clip_ratio_low < 1:
         raise ValueError(f"Expected 0 <= clip_ratio_low < 1, got {clip_ratio_low!r}")
-    if clip_ratio_high is None or not 0 <= clip_ratio_high < math.inf:
+    if type(clip_ratio_high) not in (int, float) or not 0 <= clip_ratio_high < math.inf:
         raise ValueError(
             f"Expected finite clip_ratio_high >= 0, got {clip_ratio_high!r}"
         )
@@ -73,20 +81,28 @@ def compute_gspo_token_loss(
         ("clip_log_ratio_min", clip_log_ratio_min),
         ("clip_log_ratio_max", clip_log_ratio_max),
     ):
-        if bound is not None and not math.isfinite(bound):
+        if bound is not None and (
+            type(bound) not in (int, float) or not math.isfinite(bound)
+        ):
             raise ValueError(f"Expected finite {name} or null, got {bound!r}")
     if (
         clip_log_ratio_min is not None
         and clip_log_ratio_max is not None
         and clip_log_ratio_min > clip_log_ratio_max
     ):
-        raise ValueError("Expected clip_log_ratio_min <= clip_log_ratio_max")
+        raise ValueError(
+            "Expected clip_log_ratio_min <= clip_log_ratio_max, "
+            f"got {clip_log_ratio_min!r} > {clip_log_ratio_max!r}"
+        )
 
     if loss_mask is None:
         mask = torch.ones_like(logprobs, dtype=torch.bool)
     else:
         if loss_mask.shape != logprobs.shape:
-            raise ValueError("Expected loss_mask to match logprobs.shape")
+            raise ValueError(
+                f"Expected loss_mask to match logprobs.shape={tuple(logprobs.shape)}, "
+                f"got {tuple(loss_mask.shape)}"
+            )
         mask = loss_mask.bool()
 
     current = logprobs.masked_fill(~mask, 0.0)

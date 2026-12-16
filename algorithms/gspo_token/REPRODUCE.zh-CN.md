@@ -2,7 +2,7 @@
 
 [English](REPRODUCE.md) | [简体中文](REPRODUCE.zh-CN.md)
 
-200 轮训练和断点恢复实验共用同一份训练集，都采用 GRPO 优势。先按[项目说明](README.zh-CN.md)安装环境、下载模型和数据，执行到定义 `GSPO_RUN` 为止。接下来在同一个 Bash 终端、Hub 根目录运行。
+首次运行时，按[项目说明](README.zh-CN.md)安装环境并下载模型和 Boba。每次新开 Bash 终端，都从 Hub 根目录依次[注册扩展](README.zh-CN.md#注册扩展与-cpu-测试)、[设置 GPU 测试与训练路径](README.zh-CN.md#gpu-测试与训练路径)、[定义 `GSPO_RUN`](README.zh-CN.md#训练与断点恢复)。已有筛选后的 `train.jsonl` 可直接[训练 200 轮](#训练-200-轮)或单独[验证断点恢复](#训练与恢复)。
 
 ## 准备训练集
 
@@ -17,10 +17,9 @@ hf download Maxwell-Jia/AIME_2024 aime_2024_problems.parquet --repo-type dataset
 
 筛选脚本保留 Boba 原始提示和行序，只在匹配时规范化题面。除了完全匹配的题目，脚本还会排除高度相似的题目。它将题面切成长度为 9 的字符片段，去重后计算 Dice 相似度，阈值为 0.80。训练题至少要有 30 个不同片段才做近似匹配。
 
-运行下列命令重新生成 `train.jsonl` 并核对 SHA-256。脚本会覆盖运行目录中的同名文件。
+运行下列命令重新生成 `train.jsonl` 并核对 SHA-256。脚本会覆盖 `$GSPO_TRAIN_JSONL`。
 
 ```bash
-export GSPO_TRAIN_JSONL="$GSPO_WORK/data/train.jsonl"
 python - <<'PY'
 import hashlib
 import json
@@ -92,16 +91,145 @@ PY
 
 原始数据有 106,109 行。筛选排除了与评测题完全匹配的 8 行、高度相似的 19 行、重复的 15,537 行、答案为空的 688 行和提示超过 1,024 个 token 的 60 行。预期保留 **89,797** 行。
 
-复现 200 轮训练请返回[训练与断点恢复](README.zh-CN.md#训练与断点恢复)一节。要单独验证断点恢复，请继续执行以下步骤。
+## 训练 200 轮
+
+请独占一个配备 8 张 A800 80 GB 的节点。`actor,rollout,reward: all` 让三个组件共用全部可见 GPU。为 4 份检查点预留约 120 GiB。先检查配置，记下输出的 `run200` 路径。
+
+```bash
+run200=$(mktemp -d "$GSPO_WORK/long-XXXXXX")
+echo "run200=$run200" >&2
+GSPO_200=("${GSPO_RUN[@]}" "runner.output_dir=$run200"
+  runner.max_steps=200 runner.save_interval=50 runner.resume_dir=null)
+"${GSPO_200[@]}" --cfg job --resolve
+```
+
+确认 `max_steps: 200`、`save_interval: 50` 和 `resume_dir: null` 后，在同一个终端启动训练。
+
+```bash
+(
+  set -eu
+  for path in "$GSPO_MODEL_PATH/config.json" "$GSPO_TRAIN_JSONL"; do
+    test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
+  done
+  "${GSPO_200[@]}"
+)
+```
+
+第 200 轮结束后，检查 `$run200/gspo-token-math-fsdp/checkpoints/global_step_200` 下的 `data/data.pt` 和 `actor/model_state_dict/full_weights.pt`。
+
+## 导出第 200 轮的 BF16 权重
+
+在 RLinf 环境中用 CPU 转换 FSDP 保存的完整权重，并复制原模型的配置和分词器。若已换终端，先将 `run200` 设为训练时记录的目录。
+
+```bash
+python - "${run200:?}" "${GSPO_MODEL_PATH:?}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+
+run, model = map(Path, sys.argv[1:])
+ckpt = run / "gspo-token-math-fsdp/checkpoints/global_step_200"
+state = torch.load(ckpt / "actor/model_state_dict/full_weights.pt",
+                   map_location="cpu", weights_only=True, mmap=True)
+weights = {k: v.bfloat16().contiguous() for k, v in state.items()}
+assert len(weights) == 339 and all(torch.isfinite(t).all() for t in weights.values())
+out = run / "step200-bf16"
+out.mkdir()
+for name in ("config.json", "generation_config.json", "tokenizer_config.json", "tokenizer.json"):
+    shutil.copyfile(model / name, out / name)
+save_file(weights, str(out / "model.safetensors"), metadata={"format": "pt"})
+print(out, len(weights))
+PY
+```
+
+脚本应在 `$run200/step200-bf16` 下写入包含 339 个张量的 `model.safetensors`。
+
+## 离线评测
+
+在独立环境中安装 [LLMEvalKit 的评测依赖](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation)。AIME 2024 使用套件自带的题目，`math` 使用 MATH-500。若缺少 `$GSPO_WORK/data/test.jsonl`，先执行[准备训练集](#准备训练集)中的 MATH-500 下载命令。
+
+```bash
+kit="$GSPO_WORK/LLMEvalKit"
+git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
+git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
+uv venv --python 3.10 "$GSPO_WORK/eval-venv"
+uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
+  vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
+  word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
+  openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
+mkdir -p "$GSPO_WORK/eval-data/"{aime24,math}
+cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
+cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+```
+
+每个进程独占一张卡，按题号分片。将 `CUDA_VISIBLE_DEVICES` 设为分配给你的 GPU 列表，用逗号分隔。AIME 2024 每个模型用 8 张 A800，MATH-500 每个模型用 4 张 A100。换节点时，在新节点准备好评测环境和数据，设置 `GSPO_WORK`、`GSPO_MODEL_PATH` 和 `run200`，再定义以下函数。`$run200/step200-bf16` 应指向导出目录。
+
+```bash
+evaluate_checkpoint() (
+  set -eu
+  for path in "$2/config.json" "$GSPO_WORK/eval-data/$1/test.jsonl"; do
+    test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
+  done
+  IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:?}"
+  case "$1" in
+    aime24) k=32; bounds=(0 4 8 12 16 20 24 27 30) ;;
+    math)   k=8;  bounds=(0 125 250 375 500) ;;
+    *) exit 2 ;;
+  esac
+  count=$((${#bounds[@]} - 1))
+  test "${#gpus[@]}" -ge "$count" || { echo "Need $count visible GPUs" >&2; exit 1; }
+  out=$(mktemp -d "$GSPO_WORK/$1-XXXXXX")
+  echo "$2 -> $out"
+  py="$GSPO_WORK/eval-venv/bin/python"
+  export VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+  pids=()
+  for ((i=0; i<count; i++)); do
+    mkdir "$out/$i"
+    CUDA_VISIBLE_DEVICES="${gpus[i]}" "$py" "$GSPO_WORK/LLMEvalKit/evaluation/math_eval.py" \
+      --model_name_or_path "$2" --data_names "$1" --data_dir "$GSPO_WORK/eval-data" \
+      --output_dir "$out/$i" --split test --prompt_type r1-distilled-qwen \
+      --num_test_sample -1 --seed 0 --temperature 0.6 --top_p 0.95 --n_sampling "$k" \
+      --start "${bounds[i]}" --end "${bounds[i+1]}" --max_tokens_per_call 32768 \
+      --use_vllm --save_outputs > "$out/$i/eval.log" 2>&1 &
+    pids+=("$!")
+  done
+  status=0
+  for pid in "${pids[@]}"; do wait "$pid" || status=$?; done
+  if ((status)); then echo "Check $out/*/eval.log" >&2; exit "$status"; fi
+  "$py" - "$out" "$k" "${bounds[-1]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+rows = [json.loads(line) for f in Path(sys.argv[1]).glob("*/*/*.jsonl") for line in f.open()]
+assert sorted(r["idx"] for r in rows) == list(range(int(sys.argv[3])))
+assert all(len(r["score"]) == int(sys.argv[2]) for r in rows)
+scores = [s for r in rows for s in r["score"]]
+print(f"Avg@{sys.argv[2]} = {sum(scores)}/{len(scores)} = {sum(scores)/len(scores):.2%}")
+PY
+)
+```
+
+在对应节点上运行各组命令。下例依次评测两个模型。每次调用都会将判分记录写入新目录，并输出 Avg@k。每个模型应计入 AIME 2024 的 960 条回答和 MATH-500 的 4,000 条回答。
+
+```bash
+evaluate_checkpoint aime24 "$GSPO_MODEL_PATH"
+evaluate_checkpoint aime24 "${run200:?}/step200-bf16"
+
+evaluate_checkpoint math "$GSPO_MODEL_PATH"
+evaluate_checkpoint math "${run200:?}/step200-bf16"
+```
 
 ## 训练与恢复
 
-请独占一台配备 8 张 A800 80 GB 的节点，为两份检查点预留约 60 GiB 空间。
-
-每轮采样 16 道题，每题生成 8 条回答。每轮更新两次，每次使用 64 条回答，每卡微批含 1 条回答。序列总长度上限为 18,432，其中提示最多占 1,024 个 token，生成部分最多占 17,408 个 token。以下命令运行 10 轮并保存第 10 轮的检查点。
+这是独立的断点恢复验证。使用相同的八卡配置和训练集，为两份检查点预留约 60 GiB。先运行 10 轮，记下输出的 `run` 路径。若换终端，恢复前重新定义 `GSPO_RUN`，并将 `run` 设为记录的目录。
 
 ```bash
 run=$(mktemp -d "$GSPO_WORK/ten-XXXXXX")
+echo "run=$run"
 "${GSPO_RUN[@]}" "runner.output_dir=$run" \
   runner.max_steps=10 runner.save_interval=10 runner.resume_dir=null
 ```
@@ -119,7 +247,7 @@ test -s "$ckpt/data/data.pt" &&
 
 日志应先出现 `Setting global step to 10`，随后出现 `Step limit given by max_steps=11 reached`。恢复后的检查点位于 `"$resume/gspo-token-math-fsdp/checkpoints/global_step_11"`。
 
-## 实测结果
+### 恢复结果
 
 | 指标                       | 前 10 轮 | 恢复后 1 轮 |
 | -------------------------- | -------: | ----------: |
@@ -131,4 +259,4 @@ test -s "$ckpt/data/data.pt" &&
 
 RLinf `b5527871` 在最后一轮写入 TensorBoard 前就返回了。使用原生启动器时，前 20 次更新中有 18 次写入 TensorBoard。续训只跑一轮，因此没有写入新的标量，请用日志和第 11 轮的检查点确认恢复成功。实测时在驱动进程返回前额外记录了指标，与 TensorBoard 重叠的 261 个标量均在容差内一致。
 
-恢复后首批 16 个训练样本的行号均与检查点中的数据读取状态吻合。两份检查点之间有 339 个模型张量发生变化，说明续训后优化器继续更新了权重。
+恢复后首批 16 个训练样本的行号均与检查点中的数据读取状态吻合。对比两份检查点，全部 339 个模型张量均发生变化，说明续训后优化器继续更新了权重。

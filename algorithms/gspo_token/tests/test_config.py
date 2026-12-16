@@ -60,9 +60,10 @@ def test_gspo_token_math_fsdp_config(monkeypatch, tmp_path, micro_batch_size):
     assert cfg.algorithm.clip_ratio_c is None
     assert not cfg.algorithm.importance_sampling_fix
 
-    assert cfg.data.rollout_batch_size == cfg.algorithm.group_size == 4
+    assert cfg.data.rollout_batch_size == 16
+    assert cfg.algorithm.group_size == 8
     assert cfg.algorithm.n_minibatches == 2
-    assert cfg.actor.global_batch_size == 8
+    assert cfg.actor.global_batch_size == 64
     assert cfg.actor.micro_batch_size == micro_batch_size
     assert cfg.algorithm.logprob_forward_micro_batch_size == micro_batch_size
     assert not cfg.runner.enable_dynamic_batch_size
@@ -79,6 +80,11 @@ def test_gspo_token_math_fsdp_config(monkeypatch, tmp_path, micro_batch_size):
     )
     assert not cfg.actor.fsdp_config.amp_autocast.enabled
     assert not cfg.actor.fsdp_config.grad_scaler.enabled
+    assert cfg.actor.fsdp_config.gradient_checkpointing
+    assert cfg.actor.optim.lr == cfg.actor.optim.min_lr == 1.0e-6
+    assert cfg.actor.optim.weight_decay == 0.0
+    assert cfg.actor.optim.lr_scheduler == "constant"
+    assert cfg.actor.optim.lr_warmup_steps == 0
 
     assert cfg.rollout.model.model_path == cfg.actor.model.model_path == model_path
     assert (
@@ -90,5 +96,10 @@ def test_gspo_token_math_fsdp_config(monkeypatch, tmp_path, micro_batch_size):
     assert not cfg.data.apply_chat_template
     assert cfg.data.val_data_paths is None and cfg.runner.val_check_interval < 0
     assert cfg.runner.max_steps == 2 and cfg.runner.save_interval == 1
-    assert cfg.runner.seq_length == 4096
-    assert cfg.algorithm.sampling_params.max_new_tokens == 3072
+    assert cfg.runner.seq_length == 18432
+    assert cfg.data.max_prompt_length == 1024
+    assert cfg.algorithm.kl_beta == 0.0
+    sampling = cfg.algorithm.sampling_params
+    assert sampling.max_new_tokens == 17408
+    assert sampling.temperature == sampling.top_p == sampling.repetition_penalty == 1.0
+    assert sampling.top_k == 1000000

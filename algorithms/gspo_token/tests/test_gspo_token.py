@@ -145,7 +145,7 @@ def test_requires_fp32(name, dtype):
         key: torch.zeros(2, 3) for key in ("logprobs", "old_logprobs", "advantages")
     }
     inputs[name] = inputs[name].to(dtype)
-    with pytest.raises(TypeError, match="FP32"):
+    with pytest.raises(TypeError, match=rf"FP32.*{name}={dtype}"):
         compute_gspo_token_loss(**inputs)
 
 
@@ -155,5 +155,5 @@ def test_rejects_broadcastable_shapes(name):
         key: torch.zeros(2, 3) for key in ("logprobs", "old_logprobs", "advantages")
     }
     inputs[name] = torch.ones(2, 1)
-    with pytest.raises(ValueError, match="match"):
+    with pytest.raises(ValueError, match=r"match.*\(2, 3\).*\(2, 1\)"):
         compute_gspo_token_loss(**inputs)

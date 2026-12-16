@@ -2,7 +2,7 @@
 
 [English](REPRODUCE.md) | [简体中文](REPRODUCE.zh-CN.md)
 
-Both the 200-rollout run and the checkpoint recovery test use the same training split and GRPO advantages. Follow the [setup and download steps](README.md) through the `GSPO_RUN` definition. Continue in the same Bash shell at the Hub root.
+Follow the [project setup](README.md) to install RLinf and download the model and Boba once. In each new Bash shell at the Hub root, [register the extension](README.md#register-and-check-on-cpu), [set the GPU and training paths](README.md#gpu-and-training-paths) and [define `GSPO_RUN`](README.md#training-and-checkpoint-recovery). If you already have the filtered `train.jsonl`, skip to [200 rollouts](#train-for-200-rollouts) or the separate [recovery check](#train-and-resume).
 
 ## Prepare the training split
 
@@ -17,10 +17,9 @@ hf download Maxwell-Jia/AIME_2024 aime_2024_problems.parquet --repo-type dataset
 
 The filter keeps the original Boba prompts in source order. It normalizes problem text for matching, removes exact matches and checks near matches with a Dice threshold of 0.80 over sets of 9-character substrings. The near-match check requires at least 30 distinct substrings.
 
-Run this block to rebuild `train.jsonl` and verify its SHA-256. It replaces that file in the run directory.
+Run this block to rebuild `train.jsonl` and verify its SHA-256. It overwrites `$GSPO_TRAIN_JSONL`.
 
 ```bash
-export GSPO_TRAIN_JSONL="$GSPO_WORK/data/train.jsonl"
 python - <<'PY'
 import hashlib
 import json
@@ -92,16 +91,145 @@ PY
 
 Of 106,109 rows, the filter excluded 8 exact and 19 near matches to held-out problems, 15,537 duplicates, 688 empty answers and 60 prompts over 1,024 tokens. Expect **89,797** rows.
 
-For the 200-rollout run, return to [Training and checkpoint recovery](README.md#training-and-checkpoint-recovery). Continue below to test checkpoint recovery separately.
+## Train for 200 rollouts
+
+Use a dedicated node with 8 A800 80 GB GPUs. The `actor,rollout,reward: all` placement shares all visible GPUs across the three components. Allow about 120 GiB for four checkpoints. Check the config and record the printed `run200` path.
+
+```bash
+run200=$(mktemp -d "$GSPO_WORK/long-XXXXXX")
+echo "run200=$run200" >&2
+GSPO_200=("${GSPO_RUN[@]}" "runner.output_dir=$run200"
+  runner.max_steps=200 runner.save_interval=50 runner.resume_dir=null)
+"${GSPO_200[@]}" --cfg job --resolve
+```
+
+Check for `max_steps: 200`, `save_interval: 50` and `resume_dir: null`. Start training in the same shell.
+
+```bash
+(
+  set -eu
+  for path in "$GSPO_MODEL_PATH/config.json" "$GSPO_TRAIN_JSONL"; do
+    test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
+  done
+  "${GSPO_200[@]}"
+)
+```
+
+After step 200, check for `data/data.pt` and `actor/model_state_dict/full_weights.pt` under `$run200/gspo-token-math-fsdp/checkpoints/global_step_200`.
+
+## Export step 200 to BF16
+
+Use the RLinf environment to convert the full FSDP weights on CPU and copy the original model config and tokenizer. In a new shell, set `run200` to the training directory you recorded.
+
+```bash
+python - "${run200:?}" "${GSPO_MODEL_PATH:?}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+
+run, model = map(Path, sys.argv[1:])
+ckpt = run / "gspo-token-math-fsdp/checkpoints/global_step_200"
+state = torch.load(ckpt / "actor/model_state_dict/full_weights.pt",
+                   map_location="cpu", weights_only=True, mmap=True)
+weights = {k: v.bfloat16().contiguous() for k, v in state.items()}
+assert len(weights) == 339 and all(torch.isfinite(t).all() for t in weights.values())
+out = run / "step200-bf16"
+out.mkdir()
+for name in ("config.json", "generation_config.json", "tokenizer_config.json", "tokenizer.json"):
+    shutil.copyfile(model / name, out / name)
+save_file(weights, str(out / "model.safetensors"), metadata={"format": "pt"})
+print(out, len(weights))
+PY
+```
+
+Expect a `model.safetensors` file with 339 tensors in `$run200/step200-bf16`.
+
+## Offline evaluation
+
+Install the [LLMEvalKit evaluation dependencies](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation) in a separate environment. Use the bundled AIME 2024 questions and MATH-500 for `math`. If `$GSPO_WORK/data/test.jsonl` is missing, run the [MATH-500 download command](#prepare-the-training-split) first.
+
+```bash
+kit="$GSPO_WORK/LLMEvalKit"
+git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
+git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
+uv venv --python 3.10 "$GSPO_WORK/eval-venv"
+uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
+  vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
+  word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
+  openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
+mkdir -p "$GSPO_WORK/eval-data/"{aime24,math}
+cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
+cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+```
+
+Each process runs one question shard on one GPU. Set `CUDA_VISIBLE_DEVICES` to the comma-separated list of GPUs allocated to you. We used 8 A800 GPUs per model for AIME 2024 and 4 A100 GPUs per model for MATH-500. On another node, prepare the environment and data, set `GSPO_WORK`, `GSPO_MODEL_PATH` and `run200` to the local paths, then define this function. The exported model must be under `$run200/step200-bf16`.
+
+```bash
+evaluate_checkpoint() (
+  set -eu
+  for path in "$2/config.json" "$GSPO_WORK/eval-data/$1/test.jsonl"; do
+    test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
+  done
+  IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:?}"
+  case "$1" in
+    aime24) k=32; bounds=(0 4 8 12 16 20 24 27 30) ;;
+    math)   k=8;  bounds=(0 125 250 375 500) ;;
+    *) exit 2 ;;
+  esac
+  count=$((${#bounds[@]} - 1))
+  test "${#gpus[@]}" -ge "$count" || { echo "Need $count visible GPUs" >&2; exit 1; }
+  out=$(mktemp -d "$GSPO_WORK/$1-XXXXXX")
+  echo "$2 -> $out"
+  py="$GSPO_WORK/eval-venv/bin/python"
+  export VLLM_USE_FLASHINFER_SAMPLER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+  pids=()
+  for ((i=0; i<count; i++)); do
+    mkdir "$out/$i"
+    CUDA_VISIBLE_DEVICES="${gpus[i]}" "$py" "$GSPO_WORK/LLMEvalKit/evaluation/math_eval.py" \
+      --model_name_or_path "$2" --data_names "$1" --data_dir "$GSPO_WORK/eval-data" \
+      --output_dir "$out/$i" --split test --prompt_type r1-distilled-qwen \
+      --num_test_sample -1 --seed 0 --temperature 0.6 --top_p 0.95 --n_sampling "$k" \
+      --start "${bounds[i]}" --end "${bounds[i+1]}" --max_tokens_per_call 32768 \
+      --use_vllm --save_outputs > "$out/$i/eval.log" 2>&1 &
+    pids+=("$!")
+  done
+  status=0
+  for pid in "${pids[@]}"; do wait "$pid" || status=$?; done
+  if ((status)); then echo "Check $out/*/eval.log" >&2; exit "$status"; fi
+  "$py" - "$out" "$k" "${bounds[-1]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+rows = [json.loads(line) for f in Path(sys.argv[1]).glob("*/*/*.jsonl") for line in f.open()]
+assert sorted(r["idx"] for r in rows) == list(range(int(sys.argv[3])))
+assert all(len(r["score"]) == int(sys.argv[2]) for r in rows)
+scores = [s for r in rows for s in r["score"]]
+print(f"Avg@{sys.argv[2]} = {sum(scores)}/{len(scores)} = {sum(scores)/len(scores):.2%}")
+PY
+)
+```
+
+Run each pair on the corresponding node. These commands evaluate the models sequentially. Each call writes scores to a fresh directory. Expect 960 responses per model for AIME 2024 and 4,000 for MATH-500. Avg@k includes all responses.
+
+```bash
+evaluate_checkpoint aime24 "$GSPO_MODEL_PATH"
+evaluate_checkpoint aime24 "${run200:?}/step200-bf16"
+
+evaluate_checkpoint math "$GSPO_MODEL_PATH"
+evaluate_checkpoint math "${run200:?}/step200-bf16"
+```
 
 ## Train and resume
 
-Use a dedicated node with eight A800 80 GB GPUs and about 60 GiB free for two checkpoints.
-
-Use 16 prompts per rollout, 8 samples per prompt, two optimizer updates of 64 responses each and one response per GPU microbatch. The sequence budget of 18,432 includes up to 1,024 prompt tokens and 17,408 generated tokens. Run ten rollouts and save step 10.
+This separate recovery check uses the same eight-GPU setup and training split. Allow about 60 GiB for two checkpoints. Train for ten rollouts and record the printed `run` path. In a new shell, define `GSPO_RUN` again and set `run` to the recorded directory before resuming.
 
 ```bash
 run=$(mktemp -d "$GSPO_WORK/ten-XXXXXX")
+echo "run=$run"
 "${GSPO_RUN[@]}" "runner.output_dir=$run" \
   runner.max_steps=10 runner.save_interval=10 runner.resume_dir=null
 ```
@@ -119,7 +247,7 @@ test -s "$ckpt/data/data.pt" &&
 
 Look for `Setting global step to 10` followed by `Step limit given by max_steps=11 reached`. The second checkpoint is under `"$resume/gspo-token-math-fsdp/checkpoints/global_step_11"`.
 
-## Observations
+### Recovery results
 
 | Measurement                           | Ten rollouts | Resumed rollout |
 | ------------------------------------- | -----------: | --------------: |

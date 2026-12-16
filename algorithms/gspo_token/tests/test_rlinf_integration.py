@@ -18,6 +18,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from rlinf.algorithms.registry import (
+    LOSS_REGISTRY,
     calculate_adv_and_returns,
     get_loss_agg_func,
     get_policy_loss,
@@ -57,7 +58,7 @@ def actor_kwargs(logprobs, old_logprobs, advantages, mask, **overrides):
     )
 
 
-def test_registration_is_idempotent():
+def test_registration_is_idempotent(monkeypatch):
     import gspo_token
 
     registered = get_policy_loss("gspo_token")
@@ -65,6 +66,50 @@ def test_registration_is_idempotent():
     gspo_token.register()
     assert get_policy_loss("gspo_token") is registered
     assert not get_policy_loss_spec("gspo_token").supports_importance_sampling_fix
+    monkeypatch.delitem(LOSS_REGISTRY, "gspo_token")
+    gspo_token.register()
+    assert get_policy_loss("gspo_token").__module__ == "gspo_token"
+
+
+def test_actor_aggregation_contract():
+    current = torch.zeros(1, 1)
+    kwargs = actor_kwargs(
+        current,
+        current,
+        current,
+        torch.ones_like(current),
+        loss_agg_func="SEQ-Mean-Token-MEAN",
+    )
+    loss, _ = policy_loss(**kwargs)
+    assert loss.item() == 0
+    kwargs.pop("loss_agg_func")
+    with pytest.raises(TypeError, match="callable loss_agg_func, got None"):
+        policy_loss(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("task_type", "embodied"), ("loss_mask_ratio", 0.0), ("critic_warmup", True)],
+)
+def test_unsupported_actor_options_without_aggregator(key, value):
+    # Embodied actors omit the reasoning-specific aggregation callback.
+    loss_fn = get_policy_loss("gspo_token")
+    with pytest.raises(NotImplementedError, match=key):
+        loss_fn(algorithm_cfg={}, **{key: value})
+
+
+def test_actor_rejects_dynamic_batches():
+    current = torch.zeros(1, 1)
+    kwargs = actor_kwargs(current, current, current, current.bool())
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_dynamic_batch_size": True},
+            "algorithm": kwargs["algorithm_cfg"],
+        }
+    )
+    kwargs["algorithm_cfg"] = cfg.algorithm
+    with pytest.raises(ValueError, match="runner.enable_dynamic_batch_size=false"):
+        policy_loss(**kwargs)
 
 
 def test_actor_dispatch_token_gradients_and_metrics():
@@ -203,12 +248,15 @@ def test_actor_log_ratio_bounds(delta, bounds, expected_ratio):
     ("config", "error", "option"),
     [
         ({"clip_ratio_low": -0.1}, ValueError, "clip_ratio_low"),
+        ({"clip_ratio_low": False}, ValueError, "clip_ratio_low.*False"),
+        ({"clip_ratio_high": True}, ValueError, "clip_ratio_high.*True"),
         ({"clip_ratio_high": None}, ValueError, "clip_ratio_high"),
         ({"clip_log_ratio_min": math.nan}, ValueError, "clip_log_ratio_min"),
+        ({"clip_log_ratio_max": False}, ValueError, "clip_log_ratio_max.*False"),
         (
             {"clip_log_ratio_min": 1, "clip_log_ratio_max": 0},
             ValueError,
-            "clip_log_ratio_min",
+            "clip_log_ratio_min.*1 > 0",
         ),
         ({"clip_ratio_c": 3}, NotImplementedError, "clip_ratio_c"),
         (
@@ -216,7 +264,12 @@ def test_actor_log_ratio_bounds(delta, bounds, expected_ratio):
             NotImplementedError,
             "importance_sampling_fix",
         ),
-        ({"loss_agg_func": "token-mean"}, ValueError, "seq-mean-token-mean"),
+        (
+            {"loss_agg_func": "token-mean"},
+            ValueError,
+            "seq-mean-token-mean.*'token-mean'",
+        ),
+        ({"use_valid_token_scale": True}, ValueError, "use_valid_token_scale=false"),
     ],
 )
 def test_actor_rejects_invalid_config(config, error, option):
