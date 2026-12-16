@@ -1,0 +1,3 @@
+# Audited alongside RLinf c663d6f32ecc251ce5c16ca7b09a86a5544bdbdf.
+# This CPU math package has no RLinf runtime dependency or extra package pins.
+# PyTorch is required from the caller's Python environment.
