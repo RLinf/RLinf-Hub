@@ -89,6 +89,7 @@ RLinf-Hub/
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/README.zh-CN.md) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base)（[LeRobot](https://github.com/huggingface/lerobot)） | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | 基于 `RLINF_EXT_MODULE` 接入的上游 LeRobot SmolVLA (450M) 推理适配器 |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/README.zh-CN.md) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | LIBERO 评测仅支持推理，含单任务对照验证 |
+| [VITRA-VLA-3B](models/vitra/README.zh-CN.md) | [Microsoft VITRA](https://github.com/microsoft/VITRA) | [@cook000](https://github.com/cook000) | `0.5.0.dev0` | 单卡预测人手动作（仅推理） |
 
 ### 仿真器与基准（[`envs/`](envs/)）
 

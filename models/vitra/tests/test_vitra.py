@@ -1,0 +1,175 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline RLinf contract tests using a deterministic stand-in for diffusion."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from rlinf.config import SupportedModel, validate_only_eval_rollout_model
+from rlinf_vitra import build_vitra, register
+from rlinf_vitra.adapter import VitraPolicy
+
+
+class Predictor:
+    def __init__(self):
+        self.calls = []
+
+    def predict_action(self, **kwargs):
+        self.calls.append(kwargs)
+        return np.ones((1, 16, 192), dtype=np.float32)
+
+
+class Stats:
+    def normalize_state(self, x):
+        return x + 1
+
+    def unnormalize_action(self, x):
+        return x * 2 + 3
+
+
+@pytest.fixture
+def policy():
+    return VitraPolicy(Predictor(), Stats(), lambda image, target: image)
+
+
+@pytest.fixture
+def obs():
+    return {
+        "main_images": np.zeros((2, 8, 8, 3), dtype=np.uint8),
+        "states": np.tile(np.arange(122), (2, 1)),
+        "hand_mask": [[True, False], [False, True]],
+        "fov": [[1, 0.8]] * 2,
+        "task_descriptions": ["left", "right"],
+    }
+
+
+def test_registration():
+    register()
+    register()
+    assert SupportedModel.get("vitra").value == "vitra"
+    assert callable(build_vitra)
+
+
+def test_hydra_rollout_config(policy, obs, tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB", str(Path(__file__).resolve().parents[3]))
+    (tmp_path / "eval.yaml").write_text(
+        "defaults:\n  - vitra@rollout.model\n  - _self_\n"
+        "hydra:\n  searchpath:\n    - file://${oc.env:HUB}/models/vitra/configs\n",
+        encoding="utf-8",
+    )
+    with initialize_config_dir(version_base=None, config_dir=str(tmp_path)):
+        cfg = compose(config_name="eval").rollout.model
+    validate_only_eval_rollout_model(cfg)
+    assert cfg.model_type == "vitra" and cfg.load_to_device and not cfg.is_lora
+    # MultiStepRolloutWorker forwards text sampling options without mode for extensions.
+    actions, _ = policy.predict_action_batch(
+        obs, do_sample=False, temperature=0.0, top_k=1, top_p=0.95, max_new_tokens=7
+    )
+    assert actions.shape == (2, cfg.num_action_chunks, cfg.action_dim)
+    for call in policy.policy.calls:
+        assert call["num_ddim_steps"] == 10 and call["sample_times"] == 1
+        assert (
+            not {"do_sample", "temperature", "top_k", "top_p", "max_new_tokens"}
+            & call.keys()
+        )
+    cfg.num_action_chunks = 1
+    with pytest.raises(ValueError, match="num_action_chunks"):
+        build_vitra(cfg)
+
+
+def test_both_hands(policy, obs):
+    obs["hand_mask"] = [[True, True]] * 2
+    actions, _ = policy.predict_action_batch(obs)
+    assert torch.all(actions == 5)
+    for call in policy.policy.calls:
+        mask = call["action_mask_torch"]
+        assert mask[..., :102].all() and not mask[..., 102:].any()
+        assert call["current_state_mask"].sum() == 102
+
+
+def test_batch(policy, obs):
+    actions, info = policy.predict_action_batch(obs)
+    assert actions.shape == (2, 16, 102)
+    assert actions.dtype == torch.float32 and actions.device.type == "cpu"
+    assert info["prev_logprobs"] is None and info["prev_values"] is None
+    assert torch.equal(info["forward_inputs"]["action"], actions.flatten(1))
+    for i, call in enumerate(policy.policy.calls):
+        assert call["instruction"] == obs["task_descriptions"][i]
+        expected = torch.zeros(1, 212)
+        expected[:, i * 51 : i * 51 + 51] = torch.arange(1, 52) + 61 * i
+        assert torch.equal(call["current_state"], expected)
+        assert torch.equal(call["current_state_mask"], expected.bool())
+        assert torch.equal(
+            call["action_mask_torch"], expected[:, None, :192].bool().expand(1, 16, 192)
+        )
+        assert torch.equal(actions[i], 5 * expected[:, :102].bool().expand(16, 102))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("states", torch.zeros(2, 102)),
+        ("hand_mask", [[False, False]] * 2),
+        ("fov", [[90, 60]] * 2),
+        ("main_images", torch.zeros(2, 8, 8, 3)),
+        ("task_descriptions", "lr"),
+    ],
+)
+def test_invalid_input(policy, obs, key, value):
+    obs[key] = value
+    with pytest.raises(ValueError):
+        policy.predict_action_batch(obs)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"mode": "train"}, {"calculate_values": True}, {"calculate_logprobs": True}],
+)
+def test_inference_only(policy, obs, options):
+    with pytest.raises(NotImplementedError):
+        policy.predict_action_batch(obs, **options)
+    with pytest.raises(NotImplementedError):
+        policy()
+
+
+def test_camera_angles_use_original_size(tmp_path, monkeypatch):
+    import hashlib
+
+    from PIL import Image
+    from rlinf_vitra.smoke import observation
+
+    monkeypatch.chdir(tmp_path)
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    image = Image.new("RGB", (12, 16))
+    exif = image.getexif()
+    exif[274] = 8
+    image.save(examples / "camera.jpg", exif=exif)
+    hand = {
+        "transl": np.zeros(3),
+        "global_orient": np.eye(3),
+        "hand_pose": np.tile(np.eye(3), (15, 1, 1)),
+        "beta": np.zeros(10),
+    }
+    path = examples / "camera.npy"
+    np.save(path, {"right": [hand], "fov_x": 90})
+    obs = observation(
+        "camera", "right", "test", hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert obs["main_images"].shape == (1, 12, 16, 3)
+    np.testing.assert_allclose(obs["fov"], [[np.pi / 2, 2 * np.arctan(16 / 12)]])

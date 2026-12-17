@@ -89,6 +89,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base) ([LeRobot](https://github.com/huggingface/lerobot)) | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | Inference-only LeRobot SmolVLA (450M) policy adapter via `RLINF_EXT_MODULE` |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Inference-only LIBERO evaluation with a single-task parity check |
+| [VITRA-VLA-3B](models/vitra/) | [Microsoft VITRA](https://github.com/microsoft/VITRA) | [@cook000](https://github.com/cook000) | `0.5.0.dev0` | Single-GPU inference for human hand motion prediction |
 
 ### Simulators & Benchmarks ([`envs/`](envs/))
 
