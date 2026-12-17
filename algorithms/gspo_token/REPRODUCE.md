@@ -2,11 +2,13 @@
 
 [English](REPRODUCE.md) | [简体中文](REPRODUCE.zh-CN.md)
 
-Follow the [project setup](README.md) to install RLinf and download the model and Boba once. In each new Bash shell at the Hub root, [register the extension](README.md#register-and-check-on-cpu), [set the GPU and training paths](README.md#gpu-and-training-paths) and [define `GSPO_RUN`](README.md#training-and-checkpoint-recovery). If you already have the filtered `train.jsonl`, skip to [200 rollouts](#train-for-200-rollouts) or the separate [recovery check](#train-and-resume).
+On an evaluation-only node, go straight to [offline evaluation](#offline-evaluation).
 
-## Prepare the training split
+On the training node, follow the [project setup](README.md) to install RLinf and download the model and Boba once. In each Bash shell at the Hub root, [register the extension](README.md#register-and-check-on-cpu), [set the GPU and training paths](README.md#gpu-and-training-paths) and [define `GSPO_RUN`](README.md#training-and-checkpoint-recovery). If you already have the filtered `train.jsonl`, skip to [200 rollouts](#train-for-200-rollouts) or the separate [recovery check](#train-and-resume).
 
-Download [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) and [AIME 2024](https://huggingface.co/datasets/Maxwell-Jia/AIME_2024) to screen for overlap. Their answers play no role in training.
+## Filter the Boba training set
+
+All training examples come from [`AReaL-boba-106k.jsonl`](README.md#download-the-model-and-data-once). Download [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) and [AIME 2024](https://huggingface.co/datasets/Maxwell-Jia/AIME_2024) below. The filter uses only their 530 problem statements to remove exact and near matches from Boba.
 
 ```bash
 hf download HuggingFaceH4/MATH-500 test.jsonl --repo-type dataset \
@@ -15,7 +17,7 @@ hf download Maxwell-Jia/AIME_2024 aime_2024_problems.parquet --repo-type dataset
   --revision 8d88b2876a82a080e2f172cc9b25d0d9d2cb4792 --local-dir "$GSPO_WORK/data"
 ```
 
-The filter keeps the original Boba prompts in source order. It normalizes problem text for matching, removes exact matches and checks near matches with a Dice threshold of 0.80 over sets of 9-character substrings. The near-match check requires at least 30 distinct substrings.
+The filter preserves Boba's original prompts and row order. It normalizes problem text only for comparison. For near matches, it computes Dice similarity over sets of 9-character substrings with a threshold of 0.80. This check applies to Boba problems with at least 30 distinct substrings.
 
 Run this block to rebuild `train.jsonl` and verify its SHA-256. It overwrites `$GSPO_TRAIN_JSONL`.
 
@@ -149,28 +151,37 @@ Expect a `model.safetensors` file with 339 tensors in `$run200/step200-bf16`.
 
 ## Offline evaluation
 
-Install the [LLMEvalKit evaluation dependencies](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation) in a separate environment. Use the bundled AIME 2024 questions and MATH-500 for `math`. If `$GSPO_WORK/data/test.jsonl` is missing, run the [MATH-500 download command](#prepare-the-training-split) first.
+In each evaluation shell, set `GSPO_WORK` to a writable directory, `GSPO_MODEL_PATH` to the original model directory and `run200` to the directory containing `step200-bf16`. Make sure both models are accessible on that node.
+
+Run this block once per `GSPO_WORK` directory to install the [LLMEvalKit evaluation dependencies](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation) with Git and uv. It uses the bundled AIME 2024 questions and downloads MATH-500 with `eval-venv/bin/hf` if the local file is missing or empty.
 
 ```bash
-kit="$GSPO_WORK/LLMEvalKit"
-git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
-git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
-uv venv --python 3.10 "$GSPO_WORK/eval-venv"
-uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
-  vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
-  word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
-  openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
-mkdir -p "$GSPO_WORK/eval-data/"{aime24,math}
-cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
-cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+(
+  set -eu
+  kit="${GSPO_WORK:?}/LLMEvalKit"
+  git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
+  git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
+  uv venv --python 3.10 "$GSPO_WORK/eval-venv"
+  uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
+    vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
+    word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
+    openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
+  mkdir -p "$GSPO_WORK/data" "$GSPO_WORK/eval-data/"{aime24,math}
+  if ! test -s "$GSPO_WORK/data/test.jsonl"; then
+    "$GSPO_WORK/eval-venv/bin/hf" download HuggingFaceH4/MATH-500 test.jsonl --repo-type dataset \
+      --revision 6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be --local-dir "$GSPO_WORK/data"
+  fi
+  cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
+  cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+)
 ```
 
-Each process runs one question shard on one GPU. Set `CUDA_VISIBLE_DEVICES` to the comma-separated list of GPUs allocated to you. We used 8 A800 GPUs per model for AIME 2024 and 4 A100 GPUs per model for MATH-500. On another node, prepare the environment and data, set `GSPO_WORK`, `GSPO_MODEL_PATH` and `run200` to the local paths, then define this function. The exported model must be under `$run200/step200-bf16`.
+Each process runs one question shard on one GPU. In each shell, set `CUDA_VISIBLE_DEVICES` to the comma-separated list of GPUs allocated to you, then define this function.
 
 ```bash
 evaluate_checkpoint() (
   set -eu
-  for path in "$2/config.json" "$GSPO_WORK/eval-data/$1/test.jsonl"; do
+  for path in "$2/config.json" "${GSPO_WORK:?}/eval-data/$1/test.jsonl"; do
     test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
   done
   IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:?}"
@@ -213,34 +224,42 @@ PY
 )
 ```
 
-Run each pair on the corresponding node. These commands evaluate the models sequentially. Each call writes scores to a fresh directory. Expect 960 responses per model for AIME 2024 and 4,000 for MATH-500. Avg@k includes all responses.
+Run the pair for your benchmark. Each call writes scores to a fresh directory. Avg@k includes all responses.
+
+For AIME 2024, we used 8 A800 GPUs. Expect 960 responses per model.
 
 ```bash
-evaluate_checkpoint aime24 "$GSPO_MODEL_PATH"
+evaluate_checkpoint aime24 "${GSPO_MODEL_PATH:?}"
 evaluate_checkpoint aime24 "${run200:?}/step200-bf16"
+```
 
-evaluate_checkpoint math "$GSPO_MODEL_PATH"
+For MATH-500, we used 4 A100 GPUs. Expect 4,000 responses per model.
+
+```bash
+evaluate_checkpoint math "${GSPO_MODEL_PATH:?}"
 evaluate_checkpoint math "${run200:?}/step200-bf16"
 ```
 
 ## Train and resume
 
-This separate recovery check uses the same eight-GPU setup and training split. Allow about 60 GiB for two checkpoints. Train for ten rollouts and record the printed `run` path. In a new shell, define `GSPO_RUN` again and set `run` to the recorded directory before resuming.
+This separate recovery check uses the same eight-GPU setup and training split. Allow about 60 GiB for two checkpoints. Train for ten rollouts and record the printed `run` path.
 
 ```bash
-run=$(mktemp -d "$GSPO_WORK/ten-XXXXXX")
+run=$(mktemp -d "${GSPO_WORK:?}/ten-XXXXXX")
 echo "run=$run"
-"${GSPO_RUN[@]}" "runner.output_dir=$run" \
+"${GSPO_RUN[@]}" "runner.output_dir=${run:?}" \
   runner.max_steps=10 runner.save_interval=10 runner.resume_dir=null
 ```
+
+If you switch shells, repeat the [setup at the top of this page](#reproduce-the-eight-gpu-math-run) to register the extension, set the paths and define `GSPO_RUN`. Then set `run` to the directory you recorded.
 
 After the launcher exits successfully, verify that the actor and data state exist. Launch a separate process in a fresh output directory. `runner.max_steps` counts total rollouts, so 11 runs one more rollout.
 
 ```bash
-ckpt="$run/gspo-token-math-fsdp/checkpoints/global_step_10"
-test -s "$ckpt/data/data.pt" &&
+ckpt="${run:?}/gspo-token-math-fsdp/checkpoints/global_step_10" &&
+  test -s "$ckpt/data/data.pt" &&
   test -s "$ckpt/actor/dcp_checkpoint/.metadata" &&
-  resume=$(mktemp -d "$GSPO_WORK/resume-XXXXXX") &&
+  resume=$(mktemp -d "${GSPO_WORK:?}/resume-XXXXXX") &&
   "${GSPO_RUN[@]}" "runner.output_dir=$resume" \
   runner.max_steps=11 runner.save_interval=1 "runner.resume_dir=$ckpt"
 ```

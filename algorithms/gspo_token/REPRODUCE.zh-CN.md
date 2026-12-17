@@ -2,11 +2,13 @@
 
 [English](REPRODUCE.md) | [简体中文](REPRODUCE.zh-CN.md)
 
-首次运行时，按[项目说明](README.zh-CN.md)安装环境并下载模型和 Boba。每次新开 Bash 终端，都从 Hub 根目录依次[注册扩展](README.zh-CN.md#注册扩展与-cpu-测试)、[设置 GPU 测试与训练路径](README.zh-CN.md#gpu-测试与训练路径)、[定义 `GSPO_RUN`](README.zh-CN.md#训练与断点恢复)。已有筛选后的 `train.jsonl` 可直接[训练 200 轮](#训练-200-轮)或单独[验证断点恢复](#训练与恢复)。
+仅做评测的节点可直接跳到[离线评测](#离线评测)。
 
-## 准备训练集
+在训练节点上，按[项目说明](README.zh-CN.md)安装环境并下载模型和 Boba。每次新开 Bash 终端，都从 Hub 根目录依次[注册扩展](README.zh-CN.md#注册扩展与-cpu-测试)、[设置 GPU 测试与训练路径](README.zh-CN.md#gpu-测试与训练路径)、[定义 `GSPO_RUN`](README.zh-CN.md#训练与断点恢复)。已有筛选后的 `train.jsonl` 可直接[训练 200 轮](#训练-200-轮)或单独[验证断点恢复](#训练与恢复)。
 
-下载 [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) 和 [AIME 2024](https://huggingface.co/datasets/Maxwell-Jia/AIME_2024)，仅用题面筛除训练集中的重叠题目。训练不使用这两个数据集的答案。
+## 筛选 Boba 训练集
+
+训练样本全部来自 [`AReaL-boba-106k.jsonl`](README.zh-CN.md#首次下载模型和数据)。以下命令下载 [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) 和 [AIME 2024](https://huggingface.co/datasets/Maxwell-Jia/AIME_2024)，仅用这 530 道评测题的题面筛除 Boba 中的相同或近似题目。
 
 ```bash
 hf download HuggingFaceH4/MATH-500 test.jsonl --repo-type dataset \
@@ -15,7 +17,7 @@ hf download Maxwell-Jia/AIME_2024 aime_2024_problems.parquet --repo-type dataset
   --revision 8d88b2876a82a080e2f172cc9b25d0d9d2cb4792 --local-dir "$GSPO_WORK/data"
 ```
 
-筛选脚本保留 Boba 原始提示和行序，只在匹配时规范化题面。除了完全匹配的题目，脚本还会排除高度相似的题目。它将题面切成长度为 9 的字符片段，去重后计算 Dice 相似度，阈值为 0.80。训练题至少要有 30 个不同片段才做近似匹配。
+脚本保留 Boba 的原始提示和行序，只在比对时规范化题面。近似匹配时，脚本将题面切成长度为 9 的字符片段，去重后计算 Dice 相似度，阈值为 0.80。Boba 题面至少要有 30 个不同片段才做近似匹配。
 
 运行下列命令重新生成 `train.jsonl` 并核对 SHA-256。脚本会覆盖 `$GSPO_TRAIN_JSONL`。
 
@@ -149,28 +151,37 @@ PY
 
 ## 离线评测
 
-在独立环境中安装 [LLMEvalKit 的评测依赖](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation)。AIME 2024 使用套件自带的题目，`math` 使用 MATH-500。若缺少 `$GSPO_WORK/data/test.jsonl`，先执行[准备训练集](#准备训练集)中的 MATH-500 下载命令。
+每次新开评测终端，先把 `GSPO_WORK` 设为可写的工作目录，`GSPO_MODEL_PATH` 设为原始模型目录，`run200` 设为包含 `step200-bf16` 的目录。换节点后，确保两个模型目录在本机都可读。
+
+每个 `GSPO_WORK` 目录只需运行一次以下命令，用 Git 和 uv 安装 [LLMEvalKit 的评测依赖](https://github.com/RLinf/LLMEvalKit/tree/c0148580dbe46bc7dc82bef57e4f3f3062ead17e/evaluation)。AIME 2024 使用套件自带的题目。若本地的 MATH-500 文件缺失或为空，脚本会用 `eval-venv/bin/hf` 下载。
 
 ```bash
-kit="$GSPO_WORK/LLMEvalKit"
-git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
-git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
-uv venv --python 3.10 "$GSPO_WORK/eval-venv"
-uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
-  vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
-  word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
-  openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
-mkdir -p "$GSPO_WORK/eval-data/"{aime24,math}
-cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
-cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+(
+  set -eu
+  kit="${GSPO_WORK:?}/LLMEvalKit"
+  git clone https://github.com/RLinf/LLMEvalKit.git "$kit"
+  git -C "$kit" checkout --detach c0148580dbe46bc7dc82bef57e4f3f3062ead17e
+  uv venv --python 3.10 "$GSPO_WORK/eval-venv"
+  uv --no-config pip install --python "$GSPO_WORK/eval-venv/bin/python" \
+    vllm==0.11.0 transformers==4.57.1 datasets==3.6.0 rlinf-latex2sympy2==1.9.0 \
+    word2number==1.1 Pebble==5.1.3 timeout-decorator==0.5.0 numpy==2.2.0 \
+    openai==2.6.1 mistral-common==1.8.5 xgrammar==0.1.25 'setuptools<81'
+  mkdir -p "$GSPO_WORK/data" "$GSPO_WORK/eval-data/"{aime24,math}
+  if ! test -s "$GSPO_WORK/data/test.jsonl"; then
+    "$GSPO_WORK/eval-venv/bin/hf" download HuggingFaceH4/MATH-500 test.jsonl --repo-type dataset \
+      --revision 6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be --local-dir "$GSPO_WORK/data"
+  fi
+  cp "$kit/evaluation/data/aime24/test.jsonl" "$GSPO_WORK/eval-data/aime24/"
+  cp "$GSPO_WORK/data/test.jsonl" "$GSPO_WORK/eval-data/math/"
+)
 ```
 
-每个进程独占一张卡，按题号分片。将 `CUDA_VISIBLE_DEVICES` 设为分配给你的 GPU 列表，用逗号分隔。AIME 2024 每个模型用 8 张 A800，MATH-500 每个模型用 4 张 A100。换节点时，在新节点准备好评测环境和数据，设置 `GSPO_WORK`、`GSPO_MODEL_PATH` 和 `run200`，再定义以下函数。`$run200/step200-bf16` 应指向导出目录。
+每个进程用一张卡处理一组题目。在每个终端中，将 `CUDA_VISIBLE_DEVICES` 设为分配给你的 GPU 列表，用逗号分隔，再定义以下函数。
 
 ```bash
 evaluate_checkpoint() (
   set -eu
-  for path in "$2/config.json" "$GSPO_WORK/eval-data/$1/test.jsonl"; do
+  for path in "$2/config.json" "${GSPO_WORK:?}/eval-data/$1/test.jsonl"; do
     test -s "$path" || { echo "Missing or empty file: $path" >&2; exit 1; }
   done
   IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:?}"
@@ -213,34 +224,42 @@ PY
 )
 ```
 
-在对应节点上运行各组命令。下例依次评测两个模型。每次调用都会将判分记录写入新目录，并输出 Avg@k。每个模型应计入 AIME 2024 的 960 条回答和 MATH-500 的 4,000 条回答。
+按评测集选择下方对应的一组命令。每次调用都会将判分记录写入新目录，Avg@k 计入所有回答。
+
+AIME 2024 使用 8 张 A800，每个模型应生成 960 条回答。
 
 ```bash
-evaluate_checkpoint aime24 "$GSPO_MODEL_PATH"
+evaluate_checkpoint aime24 "${GSPO_MODEL_PATH:?}"
 evaluate_checkpoint aime24 "${run200:?}/step200-bf16"
+```
 
-evaluate_checkpoint math "$GSPO_MODEL_PATH"
+MATH-500 使用 4 张 A100，每个模型应生成 4,000 条回答。
+
+```bash
+evaluate_checkpoint math "${GSPO_MODEL_PATH:?}"
 evaluate_checkpoint math "${run200:?}/step200-bf16"
 ```
 
 ## 训练与恢复
 
-这是独立的断点恢复验证。使用相同的八卡配置和训练集，为两份检查点预留约 60 GiB。先运行 10 轮，记下输出的 `run` 路径。若换终端，恢复前重新定义 `GSPO_RUN`，并将 `run` 设为记录的目录。
+这是独立的断点恢复验证。使用相同的八卡配置和训练集，为两份检查点预留约 60 GiB。先运行 10 轮，记下输出的 `run` 路径。
 
 ```bash
-run=$(mktemp -d "$GSPO_WORK/ten-XXXXXX")
+run=$(mktemp -d "${GSPO_WORK:?}/ten-XXXXXX")
 echo "run=$run"
-"${GSPO_RUN[@]}" "runner.output_dir=$run" \
+"${GSPO_RUN[@]}" "runner.output_dir=${run:?}" \
   runner.max_steps=10 runner.save_interval=10 runner.resume_dir=null
 ```
+
+若换了终端，先按[页首说明](#复现八卡数学推理训练)重新注册扩展、设置路径并定义 `GSPO_RUN`，再将 `run` 设为刚才记录的目录。
 
 训练正常退出后，检查 actor 和数据读取状态。另起进程恢复训练，结果写入新目录。`runner.max_steps` 表示累计轮数，设为 11 即再跑一轮。
 
 ```bash
-ckpt="$run/gspo-token-math-fsdp/checkpoints/global_step_10"
-test -s "$ckpt/data/data.pt" &&
+ckpt="${run:?}/gspo-token-math-fsdp/checkpoints/global_step_10" &&
+  test -s "$ckpt/data/data.pt" &&
   test -s "$ckpt/actor/dcp_checkpoint/.metadata" &&
-  resume=$(mktemp -d "$GSPO_WORK/resume-XXXXXX") &&
+  resume=$(mktemp -d "${GSPO_WORK:?}/resume-XXXXXX") &&
   "${GSPO_RUN[@]}" "runner.output_dir=$resume" \
   runner.max_steps=11 runner.save_interval=1 "runner.resume_dir=$ckpt"
 ```
