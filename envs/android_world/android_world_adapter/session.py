@@ -1,0 +1,147 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Self
+
+if TYPE_CHECKING:
+    from android_world.env.interface import AsyncEnv, State
+    from android_world.env.json_action import JSONAction
+    from android_world.task_evals.task_eval import TaskEval
+
+
+_CLICK_ERRORS = (
+    "Invalid element index:",
+    "Bbox is not present on element.",
+    "Invalid click action:",
+)
+
+
+class SessionFailure(RuntimeError):
+    """Discard this episode and its rollout group, including earlier steps."""
+
+
+@dataclass(frozen=True)
+class Transition:
+    """One decision with both AndroidWorld observations."""
+
+    observation: "State"
+    action: "JSONAction"
+    next_observation: "State"
+    action_error: str | None = None
+
+
+class AndroidWorldSession:
+    """Own one AsyncEnv and one TaskEval for a single episode."""
+
+    def __init__(
+        self, env: "AsyncEnv", task: "TaskEval", *, wait_to_stabilize: bool = True
+    ):
+        self.env = env
+        self.task = task
+        self.wait_to_stabilize = wait_to_stabilize
+        self._state = None
+        self._started = False
+        self._closed = False
+        self.failed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        try:
+            self.close()
+        except SessionFailure as cleanup:
+            if exc is None:
+                raise
+            exc.add_note(f"AndroidWorld cleanup failed: {cleanup.__cause__}")
+
+    @contextmanager
+    def _operation(self, name: str, *, requires_reset: bool = True) -> Iterator[None]:
+        if self.failed:
+            raise SessionFailure("Discard the failed session and its group")
+        if self._closed:
+            raise RuntimeError("Session closed")
+        if requires_reset and self._state is None:
+            raise RuntimeError("Call reset first")
+        try:
+            yield
+        except Exception as error:
+            self.failed = True
+            raise SessionFailure(f"AndroidWorld {name} failed") from error
+
+    def _observe(self) -> "State":
+        state = self.env.get_state(wait_to_stabilize=self.wait_to_stabilize)
+        pixels = state.pixels
+        if (
+            pixels is None
+            or pixels.ndim != 3
+            or pixels.shape[2] != 3
+            or not pixels.size
+            or state.ui_elements is None
+        ):
+            raise ValueError("Expected nonempty RGB screenshot and UI elements")
+        return state
+
+    def reset(self) -> "State":
+        """Initialize once. Later calls return the current observation."""
+        with self._operation("reset", requires_reset=False):
+            if not self._started:
+                self.env.reset(go_home=self.task.start_on_home_screen)
+                self._started = True
+                self.task.initialize_task(self.env)
+                self._state = self._observe()
+            return self._state
+
+    def step(self, action: "JSONAction") -> Transition:
+        """Execute one parsed action and retain even identical frames."""
+        with self._operation("step"):
+            before = self._state
+            action_error = None
+            try:
+                self.env.execute_action(action)
+            except ValueError as error:
+                # AndroidWorld resolves click indices against a fresh UI tree.
+                # Only these pre-dispatch rejections are safe to recover from.
+                click = action.action_type in ("click", "double_tap", "long_press")
+                if not click or not str(error).startswith(_CLICK_ERRORS):
+                    raise
+                action_error = str(error)
+            self._state = self._observe()
+            return Transition(before, action, self._state, action_error)
+
+    def evaluate(self) -> float:
+        """Return the upstream score, including partial credit."""
+        with self._operation("evaluation"):
+            score = float(self.task.is_successful(self.env))
+            if not 0 <= score <= 1:
+                raise ValueError(f"Invalid task score {score}")
+            return score
+
+    def close(self) -> None:
+        """Attempt both cleanup operations once, even after a failed step."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            try:
+                if self._started:
+                    self.task.tear_down(self.env)
+            finally:
+                self.env.close()
+        except Exception as error:
+            self.failed = True
+            raise SessionFailure("AndroidWorld cleanup failed") from error
