@@ -83,6 +83,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [VLA-MOPD](algorithms/vla_mopd/) | [VLA-MOPD](https://arxiv.org/abs/2611.12286) ([GitHub](https://github.com/yxuan1234/VLA-MOPD)) | [@yxuan1234](https://github.com/yxuan1234) | `main (e33a868eb)` + [RLinf#2079](https://github.com/RLinf/RLinf/pull/2079) | Multi-teacher on-policy flow-ODE distillation for Pi0.5 on LIBERO via `RLINF_EXT_MODULE` |
 | [GSPO-token](algorithms/gspo_token/) | [GSPO §4.3](https://arxiv.org/html/2507.18071v2#S4.SS3) | [@LeongSaifei](https://github.com/LeongSaifei) | `b5527871` | Policy loss supporting sequence-level clipping and per-token advantages, with a single-turn FSDP math recipe |
 | [CISPO](algorithms/cispo/) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | Clipped importance weights for token-level policy gradients in math reasoning |
+| [InSync Planner](algorithms/insync/) | [InSync](https://arxiv.org/abs/2612.04415) ([GitHub](https://github.com/InSync-robotics/InSync)) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Single-turn GRPO for a Qwen3.5-4B EB-ALFRED planner, rewarded by InSync's environment pool via `RLINF_EXT_MODULE` |
 
 ### Models ([`models/`](models/))
 
