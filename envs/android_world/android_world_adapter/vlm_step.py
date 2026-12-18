@@ -37,9 +37,10 @@ def parse_click(reply: str, size: tuple[int, int]) -> JSONAction:
     return JSONAction(action_type="click", x=data[0], y=data[1])
 
 
-def run_step(session, pixels, goal, endpoint, model, output):
-    output.mkdir(parents=True, exist_ok=False)
+def run_step(session, pixels, goal, endpoint, model, output, *, output_created=False):
     image = Image.fromarray(pixels)
+    if not output_created:
+        output.mkdir(parents=True)
     image.save(output / "before.png")
     encoded = base64.b64encode((output / "before.png").read_bytes()).decode("ascii")
     prompt = (
@@ -67,9 +68,16 @@ def run_step(session, pixels, goal, endpoint, model, output):
         timeout=(10, 120),
         allow_redirects=False,
     )
-    response.raise_for_status()
-    reply = response.json()["choices"][0]["message"]["content"]
+    if not 200 <= response.status_code < 300:
+        raise requests.HTTPError(
+            f"Unexpected HTTP {response.status_code}", response=response
+        )
+    choice = response.json()["choices"][0]
+    reply = choice["message"]["content"]
     (output / "reply.txt").write_text(reply, encoding="utf-8")
+    # Some single-shot servers omit finish_reason.
+    if choice.get("finish_reason", "stop") != "stop":
+        raise ValueError(f"Unexpected finish_reason: {choice['finish_reason']}")
     action = parse_click(reply, image.size)
     transition = session.step(action)
     Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
@@ -90,6 +98,7 @@ def main():
     parser.add_argument("--console-port", type=int, required=True)
     parser.add_argument("--grpc-port", type=int, required=True)
     args = parser.parse_args()
+    args.output.mkdir(parents=True)
     task = SystemWifiTurnOn(SystemWifiTurnOn.generate_random_params())
     env = env_launcher.load_and_setup_env(
         adb_path=args.adb, console_port=args.console_port, grpc_port=args.grpc_port
@@ -99,9 +108,16 @@ def main():
         if tuple(env.logical_screen_size) != state.pixels.shape[1::-1]:
             raise ValueError("Screenshot and device coordinates differ")
         run_step(
-            session, state.pixels, task.goal, args.endpoint, args.model, args.output
+            session,
+            state.pixels,
+            task.goal,
+            args.endpoint,
+            args.model,
+            args.output,
+            output_created=True,
         )
-        print("score", session.evaluate())
+        score = session.evaluate()
+    print("score", score)
 
 
 if __name__ == "__main__":
