@@ -90,6 +90,7 @@ RLinf-Hub/
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/README.zh-CN.md) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base)（[LeRobot](https://github.com/huggingface/lerobot)） | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | 基于 `RLINF_EXT_MODULE` 接入的上游 LeRobot SmolVLA (450M) 推理适配器 |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/README.zh-CN.md) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | LIBERO 评测仅支持推理，含单任务对照验证 |
+| [TOPReward 免训练 VLM 奖励](models/topreward/README.zh-CN.md) | [TOPReward（LeRobot 实现）](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 在 LIBERO 的 Wan + OpenVLA-OFT GRPO 中用不训练的 Qwen3-VL 取代每个套件单独训练的 ResNet 奖励 |
 
 ### 仿真器与基准（[`envs/`](envs/)）
 
