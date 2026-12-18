@@ -91,6 +91,15 @@ python "$RLINF_PATH/examples/reasoning/main_grpo.py" \
 
 Each step sends `rollout_batch_size × group_size` plans to the pool; scale `--workers` with it. Training runs much faster with `uv pip install flash-linear-attention`, which provides kernels for Qwen3.5's linear-attention layers.
 
+## Multi-turn (Draft)
+
+`insync/agent_loop.py`, `insync/advantage.py`, `insync/train_multiturn.py` and `configs/qwen3.5-4b-grpo-fsdp-insync-mt.yaml` are InSync's multi-turn loop and its turn-level advantage `insync_turn`, moved from [RLinf#2050](https://github.com/RLinf/RLinf/pull/2050). They do not run on RLinf `main` yet: the loop gives each planner turn its own image row through `AgentLoopOutput.multi_modal_inputs` and `generate(image_data=...)`, the interfaces of [RLinf#1891](https://github.com/RLinf/RLinf/pull/1891) before it merged, and #1891 landed on the Session Server path instead. Two pieces remain before multi-turn is usable:
+
+- Move the loop onto RLinf's Session Server multimodal path.
+- Land the padding fix in RLinf core: when a batch carries images, rows added to align data-parallel ranks must copy an image row's inputs with zero loss, otherwise a rank skips the vision tower and FSDP deadlocks.
+
+`insync_turn` itself runs on `main`; its tests pass.
+
 ## Verification and Results
 
 Run the offline CPU tests from the RLinf-Hub root:
