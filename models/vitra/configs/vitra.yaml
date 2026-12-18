@@ -1,0 +1,10 @@
+model_type: vitra
+precision: fp32
+is_lora: false
+load_to_device: true
+num_action_chunks: 16
+action_dim: 102
+config_file: modelcfg.json
+statistics: stats.json
+checkpoint: vitra.pt
+backbone: pg

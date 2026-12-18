@@ -1,0 +1,10 @@
+# Tested with rlinf==0.5.0.dev0 at a293781b84326ae27d61d29d784ce87dd7905b0b (core only).
+# Microsoft VITRA b355172 calls the PaliGemma causal mask API from this release.
+transformers==4.47.1
+huggingface-hub==0.36.2
+tokenizers==0.21.4
+timm==1.0.24
+numpy==1.26.4
+scipy==1.14.1
+rich
+Pillow
