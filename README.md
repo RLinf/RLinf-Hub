@@ -102,6 +102,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [HumanoidMimicGen G1 Push Button](envs/humanoid_mimicgen/) | [HumanoidMimicGen](https://github.com/NVlabs/humanoidmimicgen) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | Recorded G1 action replay in the native simulator and an RLinf worker |
 | [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | Language-conditioned flower insertion replay |
 | [ALFWorld](envs/alfworld/) | [alfworld/alfworld](https://github.com/alfworld/alfworld) | [@KITE919](https://github.com/KITE919) | `4927f14` | TextWorld commands and reference solution replay on one CPU worker |
+| [RoboTwin adjust_bottle Extra Seeds](envs/robotwin_extra_seeds/) | [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 513 more expert-screened `adjust_bottle` initial states for RLinf's `seeds_path` |
 
 ### Real-World Robots ([`robots/`](robots/))
 
