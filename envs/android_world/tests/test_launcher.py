@@ -16,6 +16,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
@@ -154,21 +155,31 @@ def test_device_replay():
             state = session.step(
                 json_action.JSONAction(action_type="open_app", app_name="settings")
             ).next_observation
-            for label in ("Network & internet", "Internet", "Use Wi-Fi"):
-                for _ in range(4):
+            for targets in (
+                ("Network & internet",),
+                ("Internet",),
+                ("Use Wi-Fi", "Wi-Fi"),
+            ):
+                # Slow emulators may still return the previous screen or an empty tree.
+                deadline = time.monotonic() + 120
+                while True:
                     labels = [
                         (element.text or "").replace("\u2011", "-")
                         for element in state.ui_elements
                     ]
-                    if label in labels:
+                    target = next((text for text in targets if text in labels), None)
+                    if target is not None:
                         break
+                    if time.monotonic() >= deadline:
+                        pytest.fail(
+                            f"Timed out waiting for {targets}; last labels: {labels}"
+                        )
                     state = session.step(
                         json_action.JSONAction(action_type="wait")
                     ).next_observation
-                assert label in labels, labels
                 transition = session.step(
                     json_action.JSONAction(
-                        action_type="click", index=labels.index(label)
+                        action_type="click", index=labels.index(target)
                     )
                 )
                 assert transition.action_error is None
