@@ -1,0 +1,108 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run one visual decision on a dedicated AndroidWorld emulator."""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+
+import requests
+from android_world.env.json_action import JSONAction
+from PIL import Image
+
+from android_world_adapter import AndroidWorldSession
+
+
+def parse_click(reply: str, size: tuple[int, int]) -> JSONAction:
+    data = json.loads(reply)
+    if not isinstance(data, list) or len(data) != 2:
+        raise ValueError("Expected one [x, y] pixel pair")
+    for value, limit in zip(data, size, strict=True):
+        if type(value) is not int or not 0 <= value < limit:
+            raise ValueError("Invalid pixel coordinate")
+    return JSONAction(action_type="click", x=data[0], y=data[1])
+
+
+def run_step(session, pixels, goal, endpoint, model, output):
+    output.mkdir(parents=True, exist_ok=False)
+    image = Image.fromarray(pixels)
+    image.save(output / "before.png")
+    encoded = base64.b64encode((output / "before.png").read_bytes()).decode("ascii")
+    prompt = (
+        f"Android task: {goal}. Pick the center of a visible item to tap next. "
+        f"The only available action is click. Image size: {image.width} x "
+        f"{image.height}. Use integer pixel coordinates from the top left. "
+        "Reply with just one JSON array [x, y] containing two integers. "
+        "No Markdown or explanation."
+    )
+    content = [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+        {"type": "text", "text": prompt},
+    ]
+    key = os.getenv("ANDROID_WORLD_VLM_KEY")
+    response = requests.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {key}"} if key else {},
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0,
+            "max_tokens": 32,
+            "stop": ["\n"],
+        },
+        timeout=(10, 120),
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    reply = response.json()["choices"][0]["message"]["content"]
+    (output / "reply.txt").write_text(reply, encoding="utf-8")
+    action = parse_click(reply, image.size)
+    transition = session.step(action)
+    Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
+    if transition.action_error:
+        raise RuntimeError(transition.action_error)
+    return transition
+
+
+def main():
+    from android_world.env import env_launcher
+    from android_world.task_evals.single.system import SystemWifiTurnOn
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", required=True, help="Full chat completions URL")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--adb", required=True)
+    parser.add_argument("--console-port", type=int, required=True)
+    parser.add_argument("--grpc-port", type=int, required=True)
+    args = parser.parse_args()
+    task = SystemWifiTurnOn(SystemWifiTurnOn.generate_random_params())
+    env = env_launcher.load_and_setup_env(
+        adb_path=args.adb, console_port=args.console_port, grpc_port=args.grpc_port
+    )
+    with AndroidWorldSession(env, task) as session:
+        state = session.reset()
+        if tuple(env.logical_screen_size) != state.pixels.shape[1::-1]:
+            raise ValueError("Screenshot and device coordinates differ")
+        run_step(
+            session, state.pixels, task.goal, args.endpoint, args.model, args.output
+        )
+        print("score", session.evaluate())
+
+
+if __name__ == "__main__":
+    main()
