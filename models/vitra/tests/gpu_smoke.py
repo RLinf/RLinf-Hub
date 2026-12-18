@@ -16,6 +16,7 @@
 
 import hashlib
 import io
+import os
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 from PIL import Image, ImageOps
+from rlinf.config import SupportedModel
 from rlinf.models import get_model
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import load_user_extension_module
@@ -75,14 +77,50 @@ def observation(name, side, prompt, digest):
     }
 
 
-def main():
+def validate_actions(actions, active):
+    """Reject malformed predictions even under python -O."""
+    if not isinstance(actions, torch.Tensor):
+        raise TypeError(f"Expected a tensor, got {type(actions).__name__}")
+    if (
+        actions.shape != (1, 16, 102)
+        or actions.dtype != torch.float32
+        or actions.device.type != "cpu"
+    ):
+        raise RuntimeError(
+            f"Expected CPU float32 [1,16,102], got {actions.shape}, {actions.dtype}, {actions.device}"
+        )
+    y = actions.numpy()
+    if not np.isfinite(y).all():
+        raise RuntimeError("Non-finite VITRA actions")
+    if y[..., ~active].any() or not y[..., active].any():
+        raise RuntimeError("Unexpected active or inactive hand output")
+    return y
+
+
+def main() -> None:
+    """Run the pinned examples from the directory containing the assets."""
+    if "rlinf_vitra" not in [
+        m.strip() for m in os.getenv("RLINF_EXT_MODULE", "").split(",")
+    ]:
+        raise RuntimeError("Set RLINF_EXT_MODULE=rlinf_vitra")
     load_user_extension_module()
+    try:
+        SupportedModel.get("vitra")
+    except NotImplementedError as exc:
+        raise RuntimeError(
+            "VITRA registration failed. Check PYTHONPATH and RLINF_EXT_MODULE"
+        ) from exc
     cfg = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/vitra.yaml")
-    if Worker.torch_device_type != "cuda":
+    if Worker.torch_device_type != "cuda" or not Worker.torch_platform.is_available():
         raise RuntimeError("The upstream VITRA implementation requires CUDA")
     platform = Worker.torch_platform
     print(torch.__version__, platform.get_device_name())
-    model = get_model(cfg).eval()
+    model = get_model(cfg)
+    if model is None:
+        raise RuntimeError(
+            "get_model returned None for vitra. Check extension registration"
+        )
+    model.eval()
     if next(model.parameters()).device.type != Worker.torch_device_type:
         raise RuntimeError("RLinf did not place the policy on the worker device")
     print("Loaded", type(model).__name__)
@@ -94,9 +132,7 @@ def main():
         actions, _ = model.predict_action_batch(obs)
         elapsed = time.perf_counter() - start
         active = np.repeat(obs["hand_mask"][0], 51)
-        y = actions.numpy()
-        assert y.shape == (1, 16, 102) and np.isfinite(y).all()
-        assert not y[..., ~active].any() and y[..., active].any()
+        y = validate_actions(actions, active)
         np.save(f"{example[0]}_actions.npy", y)
         print(
             example[:2],

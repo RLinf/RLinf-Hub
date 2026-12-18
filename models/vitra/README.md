@@ -23,13 +23,13 @@ export RLINF_EXT_MODULE=rlinf_vitra
 
 ## Offline tests
 
-Use a deterministic stand-in for diffusion to check registration, masks, camera angles and input validation.
+From the Hub root, run the offline tests. The tests use a deterministic stand-in for diffusion to check registration, masks, camera angles and input validation.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q models/vitra/tests
 ```
 
-Expect `13 passed`.
+Expect `35 passed`.
 
 ## Ray registration test
 
@@ -43,7 +43,7 @@ Expect `RAY_SMOKE_OK` with two distinct process IDs.
 
 ## Usage
 
-Request [PaliGemma access](https://huggingface.co/google/paligemma2-3b-mix-224). In the same shell, fetch the examples, processor, configuration, statistics and full VITRA checkpoint (about 15 GB).
+Even with local weights, use the same shell to enter `$RUN`, clone the pinned VITRA revision, add it to `PYTHONPATH` and link the examples.
 
 ```bash
 cd "$RUN"
@@ -53,7 +53,7 @@ export PYTHONPATH="$PYTHONPATH:$RUN/upstream"
 ln -s upstream/examples examples
 ```
 
-If you already have the assets, place `pg/`, `modelcfg.json`, `stats.json` and `vitra.pt` in `$RUN` and skip to the checksum. Otherwise download and link them in the same shell.
+For downloads, request [PaliGemma access](https://huggingface.co/google/paligemma2-3b-mix-224). The commands below fetch processor metadata, VITRA configuration, statistics and about 15 GB of weights. If you already have the assets, place `pg/`, `modelcfg.json`, `stats.json` and `vitra.pt` in `$RUN` and skip to the checksum. Otherwise download and link them in the same shell.
 
 ```bash
 hf auth login
@@ -73,16 +73,30 @@ echo '7f57dfd4451d68f41accab8a06bb388d6fdc2cce87ee8b31fafa7c8f01d83796  vitra.pt
 Run the examples in the same directory. Replace 0 with the index of your allocated GPU.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 python -m rlinf_vitra.smoke
+CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 python "$HUB/models/vitra/tests/gpu_smoke.py"
 ```
 
-On one NVIDIA A40, the left and right examples produced `0001_actions.npy` and `0002_actions.npy`, each with shape `[1,16,102]`. The smoke test checks finite outputs and zeros for the inactive hand. Task success rates were not measured.
+On success, stdout shows both shapes, `active RMS` and `Peak CUDA allocated bytes`. Look for `0001_actions.npy` and `0002_actions.npy` in `$RUN`, each with shape `[1,16,102]`. An earlier run on one NVIDIA A40 verified finite outputs and zeros for the inactive hand. Task success was not measured.
 
 ## Inputs and outputs
 
-This model fragment sets `rollout.model.num_action_chunks` to 16 and `action_dim` to 102 for evaluation. Supply all five fields from a custom environment. RLinf text sampling options have no effect on action sampling.
+The model fragment `models/vitra/configs/vitra.yaml` sets `rollout.model.num_action_chunks` to 16 and `action_dim` to 102 for evaluation. Supply all five fields from a custom environment. RLinf text sampling options have no effect on action sampling.
 
-The example loads `configs/vitra.yaml` directly. For Hydra composition, add `file://${oc.env:HUB}/models/vitra/configs` to the primary config’s `hydra.searchpath` and `vitra@rollout.model` to `defaults`. Adjust `config_file`, `statistics`, `checkpoint` and `backbone` relative to the run directory.
+The smoke script reads the model fragment directly. To compose it with Hydra, keep `HUB` and `RUN` exported and include this in your primary config. Merge existing keys instead of duplicating them.
+
+```yaml
+defaults:
+  - vitra@rollout.model
+  - _self_
+hydra:
+  searchpath: ["file://${oc.env:HUB}/models/vitra/configs"]
+rollout:
+  model:
+    config_file: ${oc.env:RUN}/modelcfg.json
+    statistics: ${oc.env:RUN}/stats.json
+    checkpoint: ${oc.env:RUN}/vitra.pt
+    backbone: ${oc.env:RUN}/pg
+```
 
 | env_obs key | Shape | Meaning |
 | --- | --- | --- |
@@ -92,6 +106,6 @@ The example loads `configs/vitra.yaml` directly. For Hydra composition, add `fil
 | `hand_mask` | B × 2 | Boolean flags for left and right, at least one active |
 | `fov` | B × 2 | Horizontal and vertical fields of view in radians |
 
-For right-hand prediction, supply `[False, True]` and fill the first 61 state entries with zeros. Each hand contains translation (3), global xyz Euler angles (3), joint Euler angles (45) and MANO shape coefficients (10). Use radians for all angles. The examples compute vertical field of view from the original dimensions before EXIF rotation, following upstream.
+For a single right-hand example, supply `[[False, True]]` and fill the first 61 state entries with zeros. Each hand contains translation (3), global xyz Euler angles (3), joint Euler angles (45) and MANO shape coefficients (10). Use radians for all angles. The examples compute vertical field of view from the original dimensions before EXIF rotation, following upstream.
 
-`predict_action_batch(env_obs)` defaults to evaluation mode and processes observations sequentially. It normalizes states with the matching statistics and drops the shape coefficients. The model uses FP32 weights with upstream BF16 autocast. It returns CPU FP32 actions (B × 16 × 102, 51 per hand) and metadata. Inactive channels are zeroed after denormalization.
+`predict_action_batch(env_obs)` defaults to evaluation mode and processes observations sequentially. It normalizes states with the matching statistics and drops the shape coefficients. Inference runs in FP32 with BF16 autocast disabled, matching upstream `load_model`. It returns CPU FP32 actions (B × 16 × 102, 51 per hand) and metadata. Inactive channels are zeroed after denormalization.

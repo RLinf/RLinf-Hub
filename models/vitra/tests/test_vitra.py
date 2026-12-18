@@ -14,15 +14,20 @@
 
 """Offline RLinf contract tests using a deterministic stand-in for diffusion."""
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import gpu_smoke
 import numpy as np
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 from rlinf.config import SupportedModel, validate_only_eval_rollout_model
+from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf_vitra import build_vitra, register
-from rlinf_vitra.adapter import VitraPolicy
+from rlinf_vitra.adapter import VitraPolicy, _validate_stats
 
 
 class Predictor:
@@ -150,8 +155,8 @@ def test_inference_only(policy, obs, options):
 def test_camera_angles_use_original_size(tmp_path, monkeypatch):
     import hashlib
 
+    from gpu_smoke import observation
     from PIL import Image
-    from rlinf_vitra.smoke import observation
 
     monkeypatch.chdir(tmp_path)
     examples = tmp_path / "examples"
@@ -173,3 +178,139 @@ def test_camera_angles_use_original_size(tmp_path, monkeypatch):
     )
     assert obs["main_images"].shape == (1, 12, 16, 3)
     np.testing.assert_allclose(obs["fov"], [[np.pi / 2, 2 * np.arctan(16 / 12)]])
+
+
+def test_missing_extension(monkeypatch):
+    monkeypatch.delenv("RLINF_EXT_MODULE", raising=False)
+    with pytest.raises(RuntimeError, match="RLINF_EXT_MODULE"):
+        gpu_smoke.main()
+
+
+def test_missing_builder(monkeypatch):
+    register()
+    monkeypatch.setenv("RLINF_EXT_MODULE", "rlinf_vitra")
+    platform = SimpleNamespace(
+        get_device_name=lambda: "test", is_available=lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_smoke,
+        "Worker",
+        SimpleNamespace(torch_device_type="cuda", torch_platform=platform),
+    )
+    monkeypatch.setattr(gpu_smoke, "get_model", lambda cfg: None)
+    with pytest.raises(RuntimeError, match="returned None"):
+        gpu_smoke.main()
+
+
+@pytest.mark.parametrize("case", ["shape", "nan", "inactive", "empty"])
+def test_bad_smoke_output(case):
+    active = np.repeat([True, False], 51)
+    actions = torch.zeros(1, 16, 102)
+    actions[..., :51] = 1
+    if case == "shape":
+        actions = actions[:, 0]
+    elif case == "nan":
+        actions[0, 0, 0] = torch.nan
+    elif case == "inactive":
+        actions[..., 51] = 1
+    else:
+        actions.zero_()
+    with pytest.raises(RuntimeError):
+        gpu_smoke.validate_actions(actions, active)
+
+
+@pytest.mark.parametrize("dtype,precision", [(torch.float16, "fp32"), (None, "bf16")])
+def test_precision_before_imports(dtype, precision):
+    cfg = OmegaConf.create(
+        {"num_action_chunks": 16, "action_dim": 102, "precision": precision}
+    )
+    with pytest.raises(ValueError, match="fp32"):
+        build_vitra(cfg, dtype)
+
+
+def test_action_type(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text(
+        json.dumps(
+            {
+                "state_encoder": {"state_dim": 212},
+                "action_model": {"action_dim": 192},
+                "fwd_pred_next_n": 16,
+                "vla_name": "VITRA_Paligemma",
+                "loss_type": "human",
+                "train_dataset": {"action_type": "keypoints"},
+            }
+        )
+    )
+    cfg = OmegaConf.create(
+        {"num_action_chunks": 16, "action_dim": 102, "config_file": str(path)}
+    )
+    with pytest.raises(ValueError, match="keypoints"):
+        build_vitra(cfg)
+
+
+@pytest.mark.parametrize(
+    "field", ["action_mean", "state_mean", "action_std", "state_std"]
+)
+def test_statistics(field):
+    stats = SimpleNamespace(
+        action_mean=np.zeros(102),
+        state_mean=np.zeros(122),
+        action_std=np.ones(102),
+        state_std=np.ones(122),
+    )
+    _validate_stats(stats)
+    setattr(stats, field, np.zeros(1))
+    with pytest.raises(ValueError, match=field):
+        _validate_stats(stats)
+
+
+@pytest.mark.parametrize("key", ["states", "fov"])
+def test_bool_input(policy, obs, key):
+    obs[key] = torch.ones_like(torch.as_tensor(obs[key]), dtype=torch.bool)
+    with pytest.raises(ValueError, match=key):
+        policy.predict_action_batch(obs)
+
+
+@pytest.mark.parametrize("shape", [(2, 0, 8, 3), (2, 8, 0, 3)])
+def test_empty_image(policy, obs, shape):
+    obs["main_images"] = torch.zeros(shape, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="nonempty"):
+        policy.predict_action_batch(obs)
+
+
+def test_bfloat_state(policy, obs):
+    obs["states"] = torch.as_tensor(obs["states"], dtype=torch.bfloat16)
+    policy.predict_action_batch(obs)
+    assert policy.policy.calls[0]["current_state"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("mode", [ForwardType.DEFAULT, ForwardType.REFL])
+def test_forward_type(policy, mode):
+    with pytest.raises(NotImplementedError):
+        policy(mode)
+
+
+def test_unregistered_extension(monkeypatch):
+    monkeypatch.setenv("RLINF_EXT_MODULE", "rlinf_vitra")
+
+    def missing(name):
+        raise NotImplementedError(name)
+
+    monkeypatch.setattr(gpu_smoke, "load_user_extension_module", lambda: None)
+    monkeypatch.setattr(gpu_smoke, "SupportedModel", SimpleNamespace(get=missing))
+    with pytest.raises(RuntimeError, match="registration failed"):
+        gpu_smoke.main()
+
+
+def test_hidden_device(monkeypatch):
+    register()
+    monkeypatch.setenv("RLINF_EXT_MODULE", "rlinf_vitra")
+    platform = SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setattr(
+        gpu_smoke,
+        "Worker",
+        SimpleNamespace(torch_device_type="cuda", torch_platform=platform),
+    )
+    with pytest.raises(RuntimeError, match="requires CUDA"):
+        gpu_smoke.main()

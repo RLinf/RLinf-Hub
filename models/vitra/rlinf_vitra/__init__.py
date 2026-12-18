@@ -19,8 +19,11 @@ from rlinf.models import register_model
 
 from .adapter import build_vitra
 
+__all__ = ["build_vitra", "register"]
+
 
 def register() -> None:
+    """Register VITRA once per RLinf process."""
     try:
         SupportedModel.get("vitra")
     except NotImplementedError:
