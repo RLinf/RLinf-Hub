@@ -48,3 +48,19 @@ PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/
 ```bash
 ANDROID_WORLD_DEVICE_TEST=1 python -m pytest -q -rs envs/android_world/tests/test_launcher.py::test_device_replay
 ```
+
+也可以从仓库根目录用一条命令启动已准备好的专用 AVD、运行上述测试并在退出时关闭该模拟器。确保 5554、5555、8554 端口空闲。无 KVM 时在命令前加 `ANDROID_I_WANT_MY_TCG=yes ANDROID_WORLD_SOFTWARE=1`。
+
+```bash
+PYTHONPATH="$PWD/envs/android_world" ANDROID_WORLD_DEVICE_TEST=1 \
+  ANDROID_WORLD_AVD=AndroidWorldAvd python -m pytest -q -rs \
+  envs/android_world/tests/test_launcher.py::test_device_replay
+```
+
+验收标准是 `1 passed` 且退出码为 0，不是 `skipped`。测试不会关闭云主机。软件模拟下的实测环境为 Python 3.11.16、Emulator 37.3.10、英文 Android 13 API 33 x86_64 AOSP（480×854，160 dpi）。这次验证仅覆盖系统设置任务，不代表完整应用套件。冷启动曾因无障碍服务尚未绑定而失败。若出现 `Could not get a11y tree`，在模拟器运行时检查以下三项：启动完成值为 `1`、到宿主机的路由可用、Forwarder 已进入 `Bound services`（不只是 `Enabled`）。不要通过直接开启 Wi-Fi 来修复任务。
+
+```bash
+adb -s emulator-5554 shell getprop sys.boot_completed
+adb -s emulator-5554 shell ip route get 10.0.2.2
+adb -s emulator-5554 shell dumpsys accessibility | grep 'Bound services'
+```

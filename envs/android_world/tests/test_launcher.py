@@ -142,7 +142,11 @@ def test_device_replay():
     tasks = registry.TaskRegistry()
     task_type = tasks.get_registry(tasks.ANDROID_WORLD_FAMILY)["SystemWifiTurnOn"]
     with launcher.emulator(
-        avd=None, console_port=5554, grpc_port=8554, timeout=180
+        avd=os.getenv("ANDROID_WORLD_AVD") or None,
+        console_port=5554,
+        grpc_port=8554,
+        timeout=1800 if os.getenv("ANDROID_WORLD_AVD") else 180,
+        software=os.getenv("ANDROID_WORLD_SOFTWARE") == "1",
     ) as adb:
         env = env_launcher.load_and_setup_env(adb_path=adb)
         task = task_type(task_type.generate_random_params())

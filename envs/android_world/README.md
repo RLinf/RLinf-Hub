@@ -48,3 +48,19 @@ Run the device test separately on a booted, English-language API 33 emulator wit
 ```bash
 ANDROID_WORLD_DEVICE_TEST=1 python -m pytest -q -rs envs/android_world/tests/test_launcher.py::test_device_replay
 ```
+
+Alternatively, from the repository root, start a prepared dedicated AVD, run the same test and stop that emulator on exit. Keep ports 5554, 5555 and 8554 free. Without KVM, prefix the command with `ANDROID_I_WANT_MY_TCG=yes ANDROID_WORLD_SOFTWARE=1`.
+
+```bash
+PYTHONPATH="$PWD/envs/android_world" ANDROID_WORLD_DEVICE_TEST=1 \
+  ANDROID_WORLD_AVD=AndroidWorldAvd python -m pytest -q -rs \
+  envs/android_world/tests/test_launcher.py::test_device_replay
+```
+
+Require `1 passed` and exit code 0, not a skip. This does not shut down the cloud host. The software-mode replay was verified on an already running English Android 13 API 33 x86_64 AOSP device (480×854, 160 dpi), Python 3.11.16 and Emulator 37.3.10. This covers Settings, not the full app suite. A cold run failed before accessibility binding completed. For `Could not get a11y tree`, check for boot value `1`, a route to the host and the Forwarder under `Bound services` while the emulator is running. Do not turn on Wi-Fi to repair the task.
+
+```bash
+adb -s emulator-5554 shell getprop sys.boot_completed
+adb -s emulator-5554 shell ip route get 10.0.2.2
+adb -s emulator-5554 shell dumpsys accessibility | grep 'Bound services'
+```
