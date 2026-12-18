@@ -1,0 +1,31 @@
+# RLinf's BWM RoboTwin adjust_bottle PPO recipe with the world model served
+# elsewhere (backend: remote). The T5 scorer and action bridge stay local.
+defaults:
+  - bwm_robotwin_adjust_bottle_ppo_openpi_pi05
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+runner:
+  logger:
+    experiment_name: "bwm_robotwin_adjust_bottle_ppo_openpi_pi05_remote"
+
+env:
+  train:
+    backend: remote
+    num_frames: 59               # condition_frame_length + chunk
+    image_size: [480, 640]       # RoboTwin head camera, as BWM generates it
+    remote:
+      adapter: videos_sync       # vLLM-Omni's POST /v1/videos/sync
+      server_urls: []            # env worker with rank r uses server_urls[r % len]
+      model: null                # the served model id, as the endpoint spells it
+      prompt: "adjust the bottle"
+      num_inference_steps: 50
+      fps: 24
+      request_timeout_s: 300
+      warmup_timeout_s: 1800     # first request only; it pays a kernel build
+      max_retries: 2
+      retry_backoff_s: 1.0
+      reward_backend: bwm        # whose scorer runs locally on the returned frames
