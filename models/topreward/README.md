@@ -1,0 +1,100 @@
+# TOPReward Frozen-VLM Reward for RLinf
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+A world-model reward that never trains: a frozen Qwen3-VL sees the frames Wan generated together with a sentence asserting the task was completed, and the reward is whether `exp(log P(" True"))` clears a threshold, following [TOPReward](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward). It replaces the per-suite `ResnetRewModel` in RLinf's Wan + OpenVLA-OFT + GRPO recipes for LIBERO; switching suites changes only the instruction text. Moved here from [RLinf#1554](https://github.com/RLinf/RLinf/pull/1554).
+
+## Supported Scope
+
+- **RLinf version:** `main` (`2596b45`) for the offline tests; the training readings below come from RLinf#1554 on an earlier commit.
+- **Upstream:** [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct), Wan checkpoints [RLinf-Wan-LIBERO-Spatial](https://huggingface.co/RLinf/RLinf-Wan-LIBERO-Spatial) and [RLinf-Wan-LIBERO-Object](https://huggingface.co/RLinf/RLinf-Wan-LIBERO-Object).
+- **Capabilities:** a `wan_topreward` world-model backend (Wan generation unchanged, reward from the frozen VLM) and GRPO recipes for LIBERO-Spatial and LIBERO-Object.
+- **Limitations:** the 0/1 label drives `terminations` and the loss mask exactly as the ResNet's `round()` does; the probability itself is not exposed. Each env worker holds its own copy of the VLM weights.
+
+## Directory Layout
+
+```text
+models/topreward/
+├── README.md
+├── README.zh-CN.md
+├── requirements.txt
+├── configs/
+│   ├── wan_libero_spatial_topreward_grpo_openvlaoft.yaml
+│   └── wan_libero_object_topreward_grpo_openvlaoft.yaml
+├── topreward/
+│   ├── __init__.py        # register(): the wan_topreward backend
+│   ├── backend.py         # WanBackend with the frozen-VLM reward model
+│   └── reward_model.py    # TOPRewardModel
+└── tests/
+    └── test_topreward.py
+```
+
+## Install
+
+Install RLinf with the Wan world model and OpenVLA-OFT, from an RLinf checkout:
+
+```bash
+bash requirements/install.sh embodied --model openvla-oft --env wan
+```
+
+Then, from the RLinf-Hub root, upgrade transformers in that environment for Qwen3-VL:
+
+```bash
+python -m pip install -r models/topreward/requirements.txt
+```
+
+Download Qwen3-VL-8B-Instruct, the Wan checkpoint, and the OpenVLA-OFT SFT checkpoint of the suite, as in RLinf's [Wan example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/wan.html).
+
+## Usage
+
+Export the module so RLinf registers the backend in the driver and every Ray worker:
+
+```bash
+export PYTHONPATH="$PWD/models/topreward${PYTHONPATH:+:$PYTHONPATH}"
+export RLINF_EXT_MODULE=topreward
+export RLINF_PATH=/path/to/RLinf
+export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
+```
+
+The recipes extend RLinf's `wan_libero_<suite>_grpo_openvlaoft` and override only `env.train.backend` and `env.train.reward_model`. Set the checkpoint paths of the base recipe plus `env.train.reward_model.from_pretrained`, then launch:
+
+```bash
+python "$EMBODIED_PATH/train_embodied_agent.py" \
+    --config-path "$PWD/models/topreward/configs" \
+    --config-name wan_libero_spatial_topreward_grpo_openvlaoft \
+    env.train.reward_model.from_pretrained=/path/to/Qwen3-VL-8B-Instruct \
+    env.train.wan_wm_hf_ckpt_path=/path/to/RLinf-Wan-LIBERO-Spatial
+```
+
+`env.train.reward_model` keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `from_pretrained` | — | Qwen3-VL path |
+| `success_prob_threshold` | `0.46` | `exp(log P(" True"))` at or above this is a success |
+| `window_frames` | `16` | frames per call, ending at the chunk boundary |
+| `fps` | `2.0` | passed to the processor's `video_metadata`; it drives the temporal encoding |
+
+Two things to know before tuning:
+
+- **The window is the sensitive knob, not the threshold.** Scoring one action chunk alone loses the separation between succeeding and failing episodes; letting the call also see the previous chunk restores it. The backend drops a slot's cached frames when the env restarts that slot, so a window never spans two episodes.
+- **The prompt asserts, it does not ask.** A question-style prompt scored an unrelated instruction higher than the correct one on the same frames.
+
+## Verification and Results
+
+Run the offline CPU tests from the RLinf-Hub root (the VLM forward and diffsynth are stubbed):
+
+```bash
+PYTHONPATH="$PWD/models/topreward:$RLINF_PATH" pytest -q models/topreward/tests
+```
+
+They cover the threshold semantics, the per-slot frame window, building the reward model from the env config, registration through `register()`, and the backend dropping a restarted slot's frames. Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `9 passed`.
+
+Task-level results, from RLinf#1554 and not re-run for this move: `Wan + OpenVLA-OFT + GRPO`, 8 × AMD Instinct MI300X, 20 steps per arm, each arm paired with a ResNet arm that differs only in the reward model, scored on the real LIBERO simulator with all 500 episodes enumerated (one reading has a standard error of 2.2 points; a difference of two readings, 3.1 points).
+
+| Suite | Base | ResNet classifier (best) | Frozen Qwen3-VL (best) |
+|---|---|---|---|
+| Spatial | `0.448` | `0.574` | `0.560` |
+| Object | `0.342` | `0.368` | `0.348` |
+
+Both gaps sit inside the 3.1-point standard error. The object row reuses the threshold and window calibrated on spatial. On object both scorers gain little over the base, so that row shows the scorer transfers across suites, not that the recipe is strong on object. Cost is one VLM forward per env slot per action chunk.
