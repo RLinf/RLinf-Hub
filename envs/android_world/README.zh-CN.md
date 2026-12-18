@@ -57,6 +57,10 @@ PYTHONPATH="$PWD/envs/android_world" ANDROID_WORLD_DEVICE_TEST=1 \
   envs/android_world/tests/test_launcher.py::test_device_replay
 ```
 
+连接前，启动器等待开机完成、无障碍系统服务可用、存在到 `10.0.2.2` 的路由且应用窗口获得焦点。连续两次检查的 `system_server` PID 必须相同。只读检查不会关闭弹窗或更改网络。以上是前置条件，不等于 Forwarder 已连通；设备测试另行验证 reset 和点击后返回的无障碍树非空。
+
+非默认端口可通过 `ANDROID_WORLD_CONSOLE_PORT`（偶数）和 `ANDROID_WORLD_GRPC_PORT` 设置。设备测试为模拟器、AndroidWorld 及新 CLI 任务复用这对端口。共享 ADB 服务时请串行执行。
+
 验收标准是 `1 passed` 且退出码为 0，不是 `skipped`。测试不会关闭云主机。软件模拟下的实测环境为 Python 3.11.16、Emulator 37.3.10、英文 Android 13 API 33 x86_64 AOSP（480×854，160 dpi）。这次验证仅覆盖系统设置任务，不代表完整应用套件。冷启动曾因无障碍服务尚未绑定而失败。若出现 `Could not get a11y tree`，在模拟器运行时检查以下三项：启动完成值为 `1`、到宿主机的路由可用、Forwarder 已进入 `Bound services`（不只是 `Enabled`）。不要通过直接开启 Wi-Fi 来修复任务。
 
 ```bash

@@ -57,6 +57,10 @@ PYTHONPATH="$PWD/envs/android_world" ANDROID_WORLD_DEVICE_TEST=1 \
   envs/android_world/tests/test_launcher.py::test_device_replay
 ```
 
+Before connecting, the launcher waits for boot, the accessibility system service, a route to `10.0.2.2`, and an app window. Two consecutive probes must report the same `system_server` PID. The probe does not dismiss dialogs or change networking. This is a prerequisite, not proof of Forwarder connectivity: the device test checks nonempty accessibility forests after reset and clicks.
+
+For non-default ports, set `ANDROID_WORLD_CONSOLE_PORT` (even) and `ANDROID_WORLD_GRPC_PORT`. The device test reuses them for the emulator, AndroidWorld, and the fresh CLI episode. Run serially when sharing an ADB server.
+
 Require `1 passed` and exit code 0, not a skip. This does not shut down the cloud host. The software-mode replay was verified on an already running English Android 13 API 33 x86_64 AOSP device (480×854, 160 dpi), Python 3.11.16 and Emulator 37.3.10. This covers Settings, not the full app suite. A cold run failed before accessibility binding completed. For `Could not get a11y tree`, check for boot value `1`, a route to the host and the Forwarder under `Bound services` while the emulator is running. Do not turn on Wi-Fi to repair the task.
 
 ```bash

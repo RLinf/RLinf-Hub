@@ -33,26 +33,49 @@ def _tool(name: str, directory: str) -> str:
     return binary
 
 
+# Read only: AndroidWorld installs the Forwarder after the device is ready.
+_READY = r"""
+[ "$(getprop sys.boot_completed)" = 1 ] || { echo 'boot incomplete'; exit 1; }
+service check accessibility | grep -q ': found' || { echo 'accessibility unavailable'; exit 1; }
+ip route get 10.0.2.2 >/dev/null || { echo 'no host route'; exit 1; }
+focus=$(dumpsys window | grep -m1 mCurrentFocus)
+case "$focus" in
+  *FallbackHome*|*Application\ Not\ Responding*|*ImmersiveModeConfirmation*) ;;
+  *Window*/*) pidof system_server; exit $? ;;
+esac
+echo "waiting for app window: $focus"; exit 1
+"""
+
+
 def _wait_for_boot(
     adb: str, serial: str, timeout: int, process: subprocess.Popen | None
 ) -> None:
     deadline = time.monotonic() + timeout
     last = "device not ready"
+    previous_pid = None
     while (remaining := deadline - time.monotonic()) > 0:
         if process is not None and process.poll() is not None:
             raise RuntimeError(f"Emulator exited with code {process.returncode}")
         try:
             result = subprocess.run(
-                [adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                [adb, "-s", serial, "shell", _READY],
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=min(5, remaining),
+                timeout=min(15, remaining),
             )
-            if result.returncode == 0 and result.stdout.strip() == "1":
-                return
-            last = result.stderr.strip() or "boot incomplete"
+            output = result.stdout.strip()
+            if result.returncode == 0 and output.isdecimal():
+                if previous_pid == output:
+                    return
+                previous_pid = output
+                last = "waiting for stable system_server"
+            else:
+                previous_pid = None
+                last = output or result.stderr.strip() or "no system_server"
+
         except subprocess.TimeoutExpired:
+            previous_pid = None
             last = "ADB timed out"
         time.sleep(max(0, min(1, deadline - time.monotonic())))
     raise TimeoutError(f"{serial} not ready after {timeout}s: {last}")
