@@ -34,6 +34,8 @@ class WifiDevice:
         self.taps = []
         self.fail = False
         self.empty = False
+        self.ignore_disable = False
+        self.invalid_wifi = False
 
     def reset(self, go_home):
         if go_home:
@@ -81,6 +83,7 @@ class WifiDevice:
         if (
             "wifi" in adb_call.generic.args
             and "disable" in adb_call.generic.args
+            and not self.ignore_disable
             and not self.fail
         ):
             self.wifi = False
@@ -94,6 +97,8 @@ class WifiDevice:
             and not self.empty
         ):
             response.generic.output = b"1" if self.wifi else b"0"
+            if self.invalid_wifi:
+                response.generic.output = b"null\n"
         return response
 
     def close(self):
@@ -224,7 +229,21 @@ def test_missing_argument(kind):
         assert session.step(JSONAction(action_type="wait")).action_error is None
 
 
-@pytest.mark.parametrize("phase", ["reset", "step", "evaluation", "empty", "normal"])
+def test_scroll_zero_does_not_dispatch():
+    class Device(WifiDevice):
+        def execute_adb_call(self, adb_call):
+            pytest.fail(f"Unexpected gesture: {adb_call}")
+
+    with AndroidWorldSession(Device(), WifiTask()) as session:
+        session.reset()
+        result = session.step(JSONAction(action_type="scroll", index=0, direction="down"))
+        assert "index=0" in result.action_error
+        assert session.evaluate() == 0.0
+
+
+@pytest.mark.parametrize(
+    "phase", ["reset", "step", "evaluation", "empty", "normal", "ignored", "null"]
+)
 def test_native_wifi_adb_results(phase):
     from android_world.task_evals.single.system import SystemWifiTurnOn
 
@@ -237,6 +256,19 @@ def test_native_wifi_adb_results(phase):
 
     device = WifiDevice()
     with AndroidWorldSession(device, Task(Task.generate_random_params())) as session:
+        if phase in ("ignored", "null"):
+            device.ignore_disable = phase == "ignored"
+            if not device.ignore_disable:
+                session.reset()
+                device.invalid_wifi = True
+            with pytest.raises(SessionFailure) as error:
+                if device.ignore_disable:
+                    session.reset()
+                else:
+                    session.evaluate()
+            assert "Wi-Fi" in str(error.value.__cause__)
+            assert session.failed
+            return
         if phase != "reset":
             session.reset()
             assert session.evaluate() == 0.0

@@ -93,6 +93,11 @@ class AndroidWorldSession:
                     and not response.generic.output.strip()
                 ):
                     raise RuntimeError("Empty settings response")
+                if (
+                    list(args) == ["shell", "settings", "get", "global", "wifi_on"]
+                    and response.generic.output.strip() not in (b"0", b"1", b"2")
+                ):
+                    raise RuntimeError("Invalid Wi-Fi state")
                 return response
 
             inherited = "execute_adb_call" not in vars(controller)
@@ -129,7 +134,13 @@ class AndroidWorldSession:
             if not self._started:
                 self.env.reset(go_home=self.task.start_on_home_screen)
                 self._started = True
+                from android_world.task_evals.single.system import SystemWifiTurnOn
+
                 self.task.initialize_task(self.env)
+                if isinstance(self.task, SystemWifiTurnOn) and self.task.is_successful(
+                    self.env
+                ):
+                    raise RuntimeError("Wi-Fi still enabled after initialization")
                 self._state = self._observe()
             return self._state
 
@@ -145,6 +156,9 @@ class AndroidWorldSession:
                     action_error = "Missing text"
                 elif kind in ("scroll", "swipe") and not action.direction:
                     action_error = "Missing direction"
+                elif kind == "scroll" and index == 0:
+                    # Upstream treats zero as an unscoped full-screen scroll.
+                    action_error = "Unsupported scroll index=0"
                 elif index is not None and kind in (
                     "click",
                     "double_tap",

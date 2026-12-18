@@ -210,6 +210,7 @@ def test_device_replay():
                     "wifi_on",
                 ],
                 text=True,
+                timeout=15,
             ).strip()
 
         env = env_launcher.load_and_setup_env(adb_path=adb, **ports)
