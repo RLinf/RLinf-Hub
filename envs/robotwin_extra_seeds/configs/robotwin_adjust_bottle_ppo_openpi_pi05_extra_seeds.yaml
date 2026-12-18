@@ -1,0 +1,16 @@
+# RLinf's RoboTwin adjust_bottle PPO recipe, resetting only from the extra seeds.
+defaults:
+  - robotwin_adjust_bottle_ppo_openpi_pi05
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+runner:
+  logger:
+    experiment_name: "robotwin_adjust_bottle_ppo_openpi_pi05_extra_seeds"
+
+env:
+  train:
+    seeds_path: ${oc.env:RLINF_HUB_PATH}/envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json
