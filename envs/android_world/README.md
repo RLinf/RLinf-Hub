@@ -39,6 +39,25 @@ ANDROID_I_WANT_MY_TCG=yes python -m android_world_adapter \
 
 The CLI prints the goal, RGB image shape, UI element count and `score 0.0`: this task starts with Wi-Fi off. Each action returns one transition even if the pixels do not change. [Session settings](configs/session.yaml) control UI stabilization. Discard the episode and its rollout group on `SessionFailure`.
 
+## Temporary single-step VLM check
+
+After installation, run from the repository root. Use a dedicated, already booted emulator with working ADB routing and the native Forwarder. Reset disables Wi-Fi. The emulator stays running after the check. The screenshot goes to the service: use a trusted endpoint and a clean device. If required, set `ANDROID_WORLD_VLM_KEY` in the environment for Bearer authentication.
+
+```bash
+cd envs/android_world
+python -m pip install requests Pillow
+python -m android_world_adapter.vlm_step \
+  --adb "$(command -v adb)" --console-port 5554 --grpc-port 8554 \
+  --endpoint http://127.0.0.1:8000/v1/chat/completions \
+  --model your-model --output outputs/wifi-001
+```
+
+Set `--adb` to the ADB executable, `--console-port` and `--grpc-port` to the emulator ports, `--endpoint` to the full chat completions URL and `--model` to the served model ID. Choose a new `--output` directory for each run. The command saves `before.png`, the model text in `reply.txt` and `after.png` as each stage completes.
+
+The service must accept task text and a PNG data URL in `image_url` (temperature 0, 32 tokens, newline stop). Return HTTP 2xx and a single line of JSON in `choices[0].message.content`: `[x,y]` in integer pixels from the original screenshot's top left. If present, `finish_reason` must be `stop`.
+
+A click alone does not establish success. A Windows Python 3.12 AOSP run with remote Qwen3-Omni executed a click and scored 0. Remote inference over an SSH tunnel is only a development check. Final integration requires the model and Android environment on the same host and remains unverified.
+
 ## Verification
 
 Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above; no emulator is needed.

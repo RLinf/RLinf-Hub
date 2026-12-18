@@ -20,11 +20,12 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import requests
 from android_world.env.json_action import JSONAction
 from PIL import Image
 
-from android_world_adapter import AndroidWorldSession
+from android_world_adapter import AndroidWorldSession, Transition
 
 
 def parse_click(reply: str, size: tuple[int, int]) -> JSONAction:
@@ -37,7 +38,16 @@ def parse_click(reply: str, size: tuple[int, int]) -> JSONAction:
     return JSONAction(action_type="click", x=data[0], y=data[1])
 
 
-def run_step(session, pixels, goal, endpoint, model, output, *, output_created=False):
+def run_step(
+    session: AndroidWorldSession,
+    pixels: np.ndarray,
+    goal: str,
+    endpoint: str,
+    model: str,
+    output: Path,
+    *,
+    output_created: bool = False,
+) -> Transition:
     image = Image.fromarray(pixels)
     if not output_created:
         output.mkdir(parents=True)
@@ -86,7 +96,7 @@ def run_step(session, pixels, goal, endpoint, model, output, *, output_created=F
     return transition
 
 
-def main():
+def main() -> None:
     from android_world.env import env_launcher
     from android_world.task_evals.single.system import SystemWifiTurnOn
 

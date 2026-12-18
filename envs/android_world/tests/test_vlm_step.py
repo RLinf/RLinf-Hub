@@ -19,10 +19,9 @@ import sys
 
 import pytest
 import requests
-
-from android_world_adapter import AndroidWorldSession, vlm_step
-from android_world_adapter.session import SessionFailure
+from android_world_adapter import AndroidWorldSession, SessionFailure, vlm_step
 from android_world_adapter.vlm_step import parse_click
+
 from tests.test_session import WifiDevice, WifiTask
 
 

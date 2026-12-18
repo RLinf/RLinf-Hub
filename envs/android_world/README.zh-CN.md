@@ -39,6 +39,25 @@ ANDROID_I_WANT_MY_TCG=yes python -m android_world_adapter \
 
 命令行会输出任务目标、RGB 截图尺寸、界面元素数量和 `score 0.0`。任务开始时 Wi-Fi 处于关闭状态，等待不会得分。即使画面不变，每个动作也会返回一条状态转移记录。可在[会话配置](configs/session.yaml)中选择是否等待界面稳定。遇到 `SessionFailure`，调用方应丢弃本轮轨迹及其所在的采样组。
 
+## 临时单步 VLM 开发验证
+
+按安装说明准备依赖后，从仓库根目录运行。使用已完成启动、ADB 路由正常且原生 Forwarder 就绪的专用模拟器。任务重置会关闭 Wi-Fi，退出后模拟器保持运行。截图会发给模型服务，请使用可信端点和不含私人数据的设备。如需 Bearer 认证，通过环境变量 `ANDROID_WORLD_VLM_KEY` 提供密钥。
+
+```bash
+cd envs/android_world
+python -m pip install requests Pillow
+python -m android_world_adapter.vlm_step \
+  --adb "$(command -v adb)" --console-port 5554 --grpc-port 8554 \
+  --endpoint http://127.0.0.1:8000/v1/chat/completions \
+  --model your-model --output outputs/wifi-001
+```
+
+`--adb` 指向 ADB 可执行文件，`--console-port` 和 `--grpc-port` 指定模拟器端口，`--endpoint` 是完整的聊天补全地址，`--model` 是服务提供的模型 ID。每次为 `--output` 指定不存在的目录。程序按阶段保存点击前截图 `before.png`、模型原文 `reply.txt` 和点击后截图 `after.png`。
+
+服务需接受任务文本和 `image_url` 中的 PNG data URL（温度 0，最多 32 个 token，换行停止）。响应须为 HTTP 2xx，`choices[0].message.content` 须为单行 JSON `[x,y]`，坐标为以原图左上角为原点的整数像素。若提供 `finish_reason`，其值须为 `stop`。
+
+执行点击不代表任务成功。此前 Windows Python 3.12 AOSP 与远端 Qwen3-Omni 联调执行了点击，奖励为 0。SSH 隧道连接远端推理仅用于临时开发验证。正式集成要求模型与 Android 环境同机部署，尚未完成验收。
+
 ## 验证
 
 离线会话测试使用固定版本的 AndroidWorld 动作、任务和 protobuf。请先安装上述依赖，无需模拟器。
