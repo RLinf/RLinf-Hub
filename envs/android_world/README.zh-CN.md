@@ -13,6 +13,10 @@ python -m pip install -r envs/android_world/requirements.txt
 export PYTHONPATH="$PWD/envs/android_world"
 ```
 
+推荐 Linux + KVM、Python 3.11 和 API 33 Google APIs 镜像。该组合尚待干净环境复验。Windows Python 3.11 下，android_env 1.2.3 安装 Forwarder 时仍持有临时 APK，ADB 可能无法打开文件。此前 Windows WHPX 回放使用 AOSP 镜像和本地修改过的依赖，不能证明原版安装可直接复现。
+
+在 Windows WHPX 和 Android 13 AOSP 上，Python 3.12.16 与原版 `android_env==1.2.3` 通过了 `test_device_replay`。此回放环境通过 `PYTHONPATH` 加载 AndroidWorld 源码，安装其依赖时省略了 `matplotlib==3.6.1`，另装 `Pillow` 和 `PyYAML`。上述完整安装流程尚未在 Windows 上验证。
+
 创建名为 `AndroidWorldAvd` 的 Pixel 6 虚拟设备，选择 Android 13（API 33）的 Google APIs 镜像。AndroidWorld 需要模拟器内的 root 权限，请避开 Google Play 镜像。设置 `ANDROID_HOME`，或将 `adb` 和 `emulator` 加入 `PATH`。任务初始化会更改设备时间、应用数据和 Wi-Fi 状态，请使用专用设备，同一时间只运行一个会话。
 
 ## 运行
@@ -37,7 +41,7 @@ ANDROID_I_WANT_MY_TCG=yes python -m android_world_adapter \
 
 ## 验证
 
-离线测试只需 `pytest`、`numpy` 和 `PyYAML`。未安装 AndroidWorld 时，测试会跳过上游动作解析检查。
+离线会话测试使用固定版本的 AndroidWorld 动作、任务和 protobuf。请先安装上述依赖，无需模拟器。
 
 ```bash
 PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/tests

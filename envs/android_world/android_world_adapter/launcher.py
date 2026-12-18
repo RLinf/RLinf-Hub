@@ -67,6 +67,13 @@ def _wait_for_boot(
             output = result.stdout.strip()
             if result.returncode == 0 and output.isdecimal():
                 if previous_pid == output:
+                    if process is not None and process.poll() is not None:
+                        raise RuntimeError(
+                            f"Emulator exited with code {process.returncode}"
+                        )
+                    if time.monotonic() >= deadline:
+                        last = "final probe exceeded deadline"
+                        break
                     return
                 previous_pid = output
                 last = "waiting for stable system_server"

@@ -21,6 +21,7 @@ from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
 import pytest
+
 from android_world_adapter import launcher
 
 
@@ -59,6 +60,33 @@ def test_readiness_requires_consecutive_healthy_samples(tools):
     ]
     with start():
         assert run.call_count == 5
+
+
+def test_exit_during_final_probe(monkeypatch):
+    with subprocess.Popen(
+        [sys.executable, "-c", "input(); exit(17)"], stdin=subprocess.PIPE
+    ) as child:
+        samples = iter([False, True])
+
+        def probe(*args, **kwargs):
+            if next(samples):
+                child.communicate(b"\n", timeout=5)
+            return subprocess.CompletedProcess(args, 0, "601")
+
+        monkeypatch.setattr(launcher.subprocess, "run", probe)
+        with pytest.raises(RuntimeError, match="code 17"):
+            launcher._wait_for_boot("adb", "emulator-5556", 10, child)
+
+
+def test_final_probe_exceeds_deadline(tools, monkeypatch):
+    monkeypatch.setattr(launcher.time, "monotonic", Mock(side_effect=[0, 0, 1, 1, 11]))
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 0, "601")),
+    )
+    with pytest.raises(TimeoutError, match="deadline"):
+        launcher._wait_for_boot("adb", "emulator-5556", 10, None)
 
 
 def test_launch_and_cleanup_on_setup_failure(tools):
@@ -152,6 +180,7 @@ def test_device_replay():
     from android_world import registry
     from android_world.env import env_launcher
     from android_world.env.json_action import JSONAction
+
     from android_world_adapter import AndroidWorldSession
 
     tasks = registry.TaskRegistry()
@@ -167,10 +196,27 @@ def test_device_replay():
         timeout=1800 if avd else 180,
         software=os.getenv("ANDROID_WORLD_SOFTWARE") == "1",
     ) as adb:
+
+        def wifi_state():
+            return subprocess.check_output(
+                [
+                    adb,
+                    "-s",
+                    f"emulator-{ports['console_port']}",
+                    "shell",
+                    "settings",
+                    "get",
+                    "global",
+                    "wifi_on",
+                ],
+                text=True,
+            ).strip()
+
         env = env_launcher.load_and_setup_env(adb_path=adb, **ports)
         task = task_type(task_type.generate_random_params())
         with AndroidWorldSession(env, task) as session:
             state = session.reset()
+            assert wifi_state() == "0"
             assert state.forest is not None and state.forest.ByteSize() > 0
 
             def step(action_type, **kwargs):
@@ -210,9 +256,11 @@ def test_device_replay():
             click("Use Wi-Fi", "Wi-Fi", check_off=True)
             step("wait")
             assert session.evaluate() == 1.0
+            assert wifi_state() in ("1", "2")
 
         # Close the session, not the emulator, before the new CLI episode.
         _check_fresh_episode(**ports)
+        assert wifi_state() == "0"
 
 
 def _check_fresh_episode(*, console_port: int, grpc_port: int):

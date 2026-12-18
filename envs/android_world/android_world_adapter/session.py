@@ -78,7 +78,32 @@ class AndroidWorldSession:
         if requires_reset and self._state is None:
             raise RuntimeError("Call reset first")
         try:
-            yield
+            controller = self.env.controller
+            # The upstream action/task helpers sometimes discard failed responses.
+            from android_world.env import adb_utils
+
+            execute = controller.execute_adb_call
+
+            def checked(adb_call):
+                response = execute(adb_call)
+                adb_utils.check_ok(response)
+                args = adb_call.generic.args
+                if (
+                    list(args[:3]) == ["shell", "settings", "get"]
+                    and not response.generic.output.strip()
+                ):
+                    raise RuntimeError("Empty settings response")
+                return response
+
+            inherited = "execute_adb_call" not in vars(controller)
+            controller.execute_adb_call = checked
+            try:
+                yield
+            finally:
+                if inherited:
+                    del controller.execute_adb_call
+                else:
+                    controller.execute_adb_call = execute
         except Exception as error:
             self.failed = True
             raise SessionFailure(f"AndroidWorld {name} failed") from error
@@ -94,6 +119,8 @@ class AndroidWorldSession:
             or state.ui_elements is None
         ):
             raise ValueError("Expected nonempty RGB screenshot and UI elements")
+        if state.forest is None or not state.forest.windows:
+            raise ValueError("Missing accessibility forest windows")
         return state
 
     def reset(self) -> "State":
@@ -112,7 +139,40 @@ class AndroidWorldSession:
             before = self._state
             action_error = None
             try:
-                self.env.execute_action(action)
+                kind = action.action_type
+                index = getattr(action, "index", None)
+                if kind == "input_text" and not action.text:
+                    action_error = "Missing text"
+                elif kind in ("scroll", "swipe") and not action.direction:
+                    action_error = "Missing direction"
+                elif index is not None and kind in (
+                    "click",
+                    "double_tap",
+                    "long_press",
+                    "input_text",
+                    "scroll",
+                ):
+                    current = self._observe()
+                    elements = current.ui_elements
+                    if not 0 <= index < min(len(elements), len(before.ui_elements)) or (
+                        elements[index] != before.ui_elements[index]
+                        or elements[index] is None
+                        or elements[index].bbox_pixels is None
+                    ):
+                        self._state = current
+                        return Transition(
+                            before, action, current, "Stale element index"
+                        )
+                    from android_world.env import actuation
+
+                    actuation.execute_adb_action(
+                        action,
+                        elements,
+                        self.env.logical_screen_size,
+                        self.env.controller,
+                    )
+                else:
+                    self.env.execute_action(action)
             except ValueError as error:
                 # AndroidWorld resolves click indices against a fresh UI tree.
                 # Only these pre-dispatch rejections are safe to recover from.

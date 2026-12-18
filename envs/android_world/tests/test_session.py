@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from android_world.env.json_action import JSONAction
+
 from android_world_adapter import AndroidWorldSession, SessionFailure
 
 
@@ -25,9 +27,13 @@ class WifiDevice:
     def __init__(self):
         self.wifi = True
         self.screen = "Home"
-        self.banner = False
         self.closed = False
-        self.reads = 0
+        self.controller = self
+        self.logical_screen_size = (100, 100)
+        self.target = "Wi-Fi"
+        self.taps = []
+        self.fail = False
+        self.empty = False
 
     def reset(self, go_home):
         if go_home:
@@ -35,30 +41,60 @@ class WifiDevice:
         return self.get_state()
 
     def get_state(self, wait_to_stabilize=False):
-        self.reads += 1
         # Synthetic RGB marker for the switch, not an emulator screenshot.
         pixels = np.zeros((8, 16, 3), dtype=np.uint8)
         if self.screen == "Internet" and self.wifi:
             pixels[:, 8:, 1] = 255
-        ui = {"Home": ["Settings"], "Internet": [f"Wi-Fi {self.wifi}"]}
+        from android_env.proto.a11y.android_accessibility_forest_pb2 import (
+            AndroidAccessibilityForest,
+        )
+
+        forest = AndroidAccessibilityForest()
+        forest.windows.add(id=1)
+        center = (10, 20) if self.target == "Wi-Fi" else (80, 90)
+        element = SimpleNamespace(
+            text=f"{self.target} {self.wifi}",
+            bbox_pixels=SimpleNamespace(center=center),
+        )
         return SimpleNamespace(
             pixels=pixels,
-            ui_elements=(["Notification"] if self.banner else []) + ui[self.screen],
+            forest=forest,
+            ui_elements=[element],
         )
 
     def execute_action(self, action):
         if action.action_type == "wait":
             return
-        if action.action_type != "click":
-            raise ValueError("Unsupported action")
-        if action.index != 0:
-            raise ValueError(
-                f"Invalid element index: {action.index}, must be between 0 and 0."
-            )
-        if self.screen == "Internet":
-            self.wifi = not self.wifi
-        else:
-            raise ValueError("Expected Internet settings")
+        from android_world.env import actuation
+
+        actuation.execute_adb_action(
+            action, self.get_state().ui_elements, self.logical_screen_size, self
+        )
+
+    def execute_adb_call(self, adb_call):
+        from android_env.proto.adb_pb2 import AdbResponse
+
+        if adb_call.HasField("tap"):
+            self.taps.append((adb_call.tap.x, adb_call.tap.y))
+            if not self.fail:
+                self.wifi = not self.wifi
+        if (
+            "wifi" in adb_call.generic.args
+            and "disable" in adb_call.generic.args
+            and not self.fail
+        ):
+            self.wifi = False
+        response = AdbResponse(
+            status=AdbResponse.INTERNAL_ERROR if self.fail else AdbResponse.OK
+        )
+
+        if (
+            list(adb_call.generic.args)
+            == ["shell", "settings", "get", "global", "wifi_on"]
+            and not self.empty
+        ):
+            response.generic.output = b"1" if self.wifi else b"0"
+        return response
 
     def close(self):
         self.closed = True
@@ -83,18 +119,16 @@ def test_wifi_turn_on():
     device = WifiDevice()
     with AndroidWorldSession(device, WifiTask()) as session:
         initial = session.reset()
-        assert initial.ui_elements == ["Wi-Fi False"]
-        reads = device.reads
+        assert initial.ui_elements[0].text == "Wi-Fi False"
         wait = session.step(SimpleNamespace(action_type="wait"))
         assert wait.observation is initial
         np.testing.assert_array_equal(initial.pixels, wait.next_observation.pixels)
         assert session.evaluate() == 0.0
-        click = session.step(SimpleNamespace(action_type="click", index=0))
+        click = session.step(JSONAction(action_type="click", index=0))
         score = session.evaluate()
         assert click.observation is wait.next_observation
-        assert click.next_observation.ui_elements == ["Wi-Fi True"]
+        assert click.next_observation.ui_elements[0].text == "Wi-Fi True"
         assert not np.array_equal(initial.pixels, click.next_observation.pixels)
-        assert device.reads - reads == 2
         assert score == 1.0
     assert device.closed and device.screen == "Home"
 
@@ -102,15 +136,16 @@ def test_wifi_turn_on():
 def test_stale_click_can_be_corrected():
     with AndroidWorldSession(WifiDevice(), WifiTask()) as session:
         device = session.env
-        device.banner = True
-        initial = session.reset()
-        assert initial.ui_elements[1] == "Wi-Fi False"
-        device.banner = False
-        rejected = session.step(SimpleNamespace(action_type="click", index=1))
-        assert rejected.action_error and rejected.next_observation.ui_elements == [
-            "Wi-Fi False"
-        ]
-        session.step(SimpleNamespace(action_type="click", index=0))
+        session.reset()
+        device.target = "Other"
+        click = JSONAction(action_type="click", index=0)
+        rejected = session.step(click)
+        assert rejected.action_error and not device.taps
+        assert rejected.next_observation.ui_elements[0].text == "Other False"
+        device.target = "Wi-Fi"
+        session.step(JSONAction(action_type="wait"))
+        session.step(click)
+        assert device.taps == [(10, 20)]
         assert session.evaluate() == 1.0
 
 
@@ -120,11 +155,13 @@ def test_connection_lost_after_click(monkeypatch):
         session.reset()
 
         def disconnected(wait_to_stabilize):
-            raise ConnectionError("Device offline")
+            if device.taps:
+                raise ConnectionError("Device offline")
+            return WifiDevice.get_state(device)
 
         monkeypatch.setattr(device, "get_state", disconnected)
         with pytest.raises(SessionFailure) as failure:
-            session.step(SimpleNamespace(action_type="click", index=0))
+            session.step(JSONAction(action_type="click", index=0))
         assert isinstance(failure.value.__cause__, ConnectionError)
         assert device.wifi
         with pytest.raises(SessionFailure):
@@ -139,13 +176,17 @@ def test_cleanup_preserves_original_failure(monkeypatch):
     def disconnect(env):
         raise ConnectionError("offline during cleanup")
 
+    def invalid(action):
+        raise ValueError("dispatch failed")
+
+    monkeypatch.setattr(device, "execute_action", invalid)
     monkeypatch.setattr(task, "tear_down", disconnect)
     with (
         pytest.raises(SessionFailure, match="step failed") as error,
         AndroidWorldSession(device, task) as session,
     ):
         session.reset()
-        session.step(SimpleNamespace(action_type="invalid"))
+        session.step(JSONAction(action_type="wait"))
     assert isinstance(error.value.__cause__, ValueError)
     assert "offline during cleanup" in str(error.value.__notes__)
     assert device.closed
@@ -164,13 +205,70 @@ def test_bad_initial_observation_closes_device(monkeypatch):
 
 
 def test_upstream_action_round_trip():
-    action = pytest.importorskip("android_world.env.json_action").JSONAction
     with AndroidWorldSession(WifiDevice(), WifiTask()) as session:
         initial = session.reset()
-        click = action(action_type="click", index="0")
+        click = JSONAction(action_type="click", index="0")
         transition = session.step(click)
         assert transition.observation is initial
         assert transition.action.index == 0
         assert session.evaluate() == 1
         with pytest.raises(ValueError):
-            action(action_type="click", index=0, x=1, y=2)
+            JSONAction(action_type="click", index=0, x=1, y=2)
+
+
+@pytest.mark.parametrize("kind", ["input_text", "scroll", "swipe"])
+def test_missing_argument(kind):
+    with AndroidWorldSession(WifiDevice(), WifiTask()) as session:
+        session.reset()
+        assert session.step(JSONAction(action_type=kind)).action_error
+        assert session.step(JSONAction(action_type="wait")).action_error is None
+
+
+@pytest.mark.parametrize("phase", ["reset", "step", "evaluation", "empty", "normal"])
+def test_native_wifi_adb_results(phase):
+    from android_world.task_evals.single.system import SystemWifiTurnOn
+
+    class Task(SystemWifiTurnOn):
+        def initialize_device_time(self, env):
+            pass
+
+        def _initialize_apps(self, env):
+            pass
+
+    device = WifiDevice()
+    with AndroidWorldSession(device, Task(Task.generate_random_params())) as session:
+        if phase != "reset":
+            session.reset()
+            assert session.evaluate() == 0.0
+            if phase == "normal":
+                session.step(JSONAction(action_type="click", index=0))
+                assert session.evaluate() == 1.0
+                return
+        device.empty = phase == "empty"
+        device.fail = not device.empty
+        with pytest.raises(SessionFailure) as failure:
+            if phase == "reset":
+                session.reset()
+            elif phase == "step":
+                session.step(JSONAction(action_type="click", index=0))
+            else:
+                session.evaluate()
+        expected = "Empty settings response" if device.empty else "ADB command failed"
+        assert expected in str(failure.value.__cause__)
+        assert session.failed
+        assert device.taps == ([(10, 20)] if phase == "step" else [])
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_forest(monkeypatch, missing):
+    device = WifiDevice()
+    state = device.get_state()
+    state.forest.Clear()
+    if missing:
+        state.forest = None
+    monkeypatch.setattr(device, "get_state", lambda **kw: state)
+    with (
+        AndroidWorldSession(device, WifiTask()) as session,
+        pytest.raises(SessionFailure, match="reset failed"),
+    ):
+        session.reset()

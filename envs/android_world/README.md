@@ -13,6 +13,10 @@ python -m pip install -r envs/android_world/requirements.txt
 export PYTHONPATH="$PWD/envs/android_world"
 ```
 
+Recommended: Linux with KVM, Python 3.11 and the API 33 Google APIs image. Clean reproduction on that combination is pending. On Windows with Python 3.11, android_env 1.2.3 keeps the temporary Forwarder APK open during installation; ADB may fail to open it. A previous Windows WHPX replay used an AOSP image and a locally patched dependency. It does not validate the stock installation.
+
+On Windows WHPX with Android 13 AOSP, `test_device_replay` passed with Python 3.12.16 and unmodified `android_env==1.2.3`. This replay-only environment used AndroidWorld source on `PYTHONPATH` and its requirements with `matplotlib==3.6.1` omitted, plus `Pillow` and `PyYAML`. The full install above was not verified on Windows.
+
 Prepare a Pixel 6 AVD named `AndroidWorldAvd` with the Android 13 (API 33) Google APIs image, not Google Play. AndroidWorld needs root access inside the emulator. Set `ANDROID_HOME` or put `adb` and `emulator` on `PATH`. Use a dedicated AVD: setup changes device time, app data and Wi-Fi settings. Run only one session per device.
 
 ## Run
@@ -37,7 +41,7 @@ The CLI prints the goal, RGB image shape, UI element count and `score 0.0`: this
 
 ## Verification
 
-For offline tests, only `pytest`, `numpy` and `PyYAML` are required. The upstream action check skips if AndroidWorld is missing.
+Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above; no emulator is needed.
 
 ```bash
 PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/tests
