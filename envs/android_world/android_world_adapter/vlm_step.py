@@ -16,10 +16,8 @@
 
 import argparse
 import base64
-import json
 import os
-from collections.abc import Callable
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -28,54 +26,62 @@ from android_world.env.json_action import JSONAction
 from PIL import Image
 
 from android_world_adapter import AndroidWorldSession, Transition
+from android_world_adapter.sampling import InferenceBackend, ModelOutput, decode_action
 
 
 def parse_click(
     reply: str, size: tuple[int, int], *, normalized: bool = False
 ) -> JSONAction:
-    lines = reply.strip().splitlines()
-    if len(lines) >= 3 and lines[0] == "```json" and lines[-1] == "```":
-        reply = "\n".join(lines[1:-1])
-    data = json.loads(reply)
-    if not isinstance(data, list) or len(data) != 2:
+    action, encoding = decode_action(ModelOutput(reply), size, normalized=normalized)
+    if encoding not in ("click", "fenced_click"):
         raise ValueError("Expected one [x, y] pixel pair")
-    for i, (value, limit) in enumerate(zip(data, size, strict=True)):
-        if type(value) is not int or not 0 <= value < (1000 if normalized else limit):
-            raise ValueError("Invalid click coordinate")
-        if normalized:
-            data[i] = value * limit // 1000
-    return JSONAction(action_type="click", x=data[0], y=data[1])
+    return action.to_android_world()
 
 
-def chat_completion(
-    png: bytes, prompt: str, *, endpoint: str, model: str
-) -> tuple[str, str | None]:
-    """Return generated text and termination status from a chat endpoint."""
-    encoded = base64.b64encode(png).decode("ascii")
-    content = [
-        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
-        {"type": "text", "text": prompt},
-    ]
-    key = os.getenv("ANDROID_WORLD_VLM_KEY")
-    response = requests.post(
-        endpoint,
-        headers={"Authorization": f"Bearer {key}"} if key else {},
-        json={
-            "model": model,
-            "messages": [{"role": "user", "content": content}],
-            "temperature": 0,
-            "max_tokens": 32,
-        },
-        timeout=(10, 120),
-        allow_redirects=False,
-    )
-    if not 200 <= response.status_code < 300:
-        raise requests.HTTPError(
-            f"Unexpected HTTP {response.status_code}", response=response
+@dataclass(frozen=True)
+class SGLangBackend:
+    """Call a running SGLang Chat server with one PNG and a task prompt."""
+
+    model: str
+    endpoint: str = "http://127.0.0.1:30000/v1/chat/completions"
+    temperature: float = 0.0
+    top_p: float = 1.0
+
+    def __call__(self, png: bytes, prompt: str) -> ModelOutput:
+        encoded = base64.b64encode(png).decode("ascii")
+        content = [
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{encoded}"},
+            },
+            {"type": "text", "text": prompt},
+        ]
+        key = os.getenv("ANDROID_WORLD_VLM_KEY")
+        response = requests.post(
+            self.endpoint,
+            headers={"Authorization": f"Bearer {key}"} if key else {},
+            json={
+                "model": self.model,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": self.temperature,
+                "top_p": self.top_p,
+                "max_tokens": 32,
+            },
+            timeout=(10, 120),
+            allow_redirects=False,
         )
-    choice = response.json()["choices"][0]
-    # Some single-shot servers omit finish_reason.
-    return choice["message"]["content"], choice.get("finish_reason", "stop")
+        if not 200 <= response.status_code < 300:
+            raise requests.HTTPError(
+                f"Unexpected HTTP {response.status_code}", response=response
+            )
+        body = response.json()
+        choice = body["choices"][0]
+        # Some single-shot servers omit finish_reason.
+        return ModelOutput(
+            choice["message"]["content"],
+            choice.get("finish_reason", "stop"),
+            body.get("id"),
+        )
 
 
 def run_step(
@@ -89,7 +95,7 @@ def run_step(
     output_created: bool = False,
     normalized: bool = False,
 ) -> Transition:
-    infer = partial(chat_completion, endpoint=endpoint, model=model)
+    infer = SGLangBackend(model=model, endpoint=endpoint)
     return run_visual_step(
         session,
         pixels,
@@ -105,7 +111,7 @@ def run_visual_step(
     session: AndroidWorldSession,
     pixels: np.ndarray,
     goal: str,
-    infer: Callable[[bytes, str], tuple[str, str | None]],
+    infer: InferenceBackend,
     output: Path,
     *,
     output_created: bool = False,
@@ -128,11 +134,13 @@ def run_visual_step(
         "Reply with just one JSON array [x, y] containing two integers. "
         "No Markdown or explanation."
     )
-    reply, reason = infer((output / "before.png").read_bytes(), prompt)
+    model_output = infer((output / "before.png").read_bytes(), prompt)
+    reply, reason = model_output.text, model_output.finish_reason
     (output / "reply.txt").write_text(reply, encoding="utf-8")
     if reason != "stop":
         raise ValueError(f"Unexpected finish_reason: {reason}")
-    action = parse_click(reply, image.size, normalized=normalized)
+    action, _ = decode_action(model_output, image.size, normalized=normalized)
+    action = action.to_android_world()
     transition = session.step(action)
     Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
     if transition.action_error:
@@ -145,7 +153,9 @@ def main() -> None:
     from android_world.task_evals.single.system import SystemWifiTurnOn
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", required=True, help="Full chat completions URL")
+    parser.add_argument(
+        "--endpoint", default=SGLangBackend.endpoint, help="Full chat completions URL"
+    )
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--adb", required=True)

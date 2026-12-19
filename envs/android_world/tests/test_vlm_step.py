@@ -19,9 +19,9 @@ import sys
 
 import pytest
 import requests
+
 from android_world_adapter import AndroidWorldSession, SessionFailure, vlm_step
 from android_world_adapter.vlm_step import parse_click
-
 from tests.test_session import WifiDevice, WifiTask
 
 
@@ -216,7 +216,7 @@ def test_backend_result_controls_dispatch(tmp_path, reason):
     def infer(png, prompt):
         assert png == (output / "before.png").read_bytes()
         assert "wifi" in prompt and "0 to 999" in prompt
-        return "[856,551]", reason
+        return vlm_step.ModelOutput("[856,551]", reason)
 
     with AndroidWorldSession(device, WifiTask()) as session:
         state = session.reset()
@@ -234,3 +234,20 @@ def test_backend_result_controls_dispatch(tmp_path, reason):
                 run()
             assert device.taps == []
         assert (output / "reply.txt").read_text() == "[856,551]"
+
+
+def test_sglang_sampling(monkeypatch):
+    def post(url, **kwargs):
+        assert url == "http://127.0.0.1:30000/v1/chat/completions"
+        request = kwargs["json"]
+        assert request["temperature"] == 0.8
+        assert request["top_p"] == 0.95
+        assert request["model"] == "served-model"
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"choices":[{"message":{"content":"[867,548]"},"finish_reason":"length"}]}'
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    infer = vlm_step.SGLangBackend("served-model", temperature=0.8, top_p=0.95)
+    assert infer(b"image", "tap") == vlm_step.ModelOutput("[867,548]", "length")
