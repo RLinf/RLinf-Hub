@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 import torch
-from gigpo_runtime.train import load_replay_batch
+from gigpo.scripts.online_alfworld import load_replay_batch
 
 
 class ReplaySafetyTests(unittest.TestCase):

@@ -1,49 +1,48 @@
-# GiGPO for RLinf
+# GiGPO
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-GiGPO adds episode-level and step-level credit assignment to RLinf, with a CPU math package and a bounded ALFWorld training recipe using free-form generation and native FSDP2. The runtime is tested against RLinf `db0a529cefa2e2423d9f08adc0f52751750a02c2` and registers `adv_type: gigpo` through `RLINF_EXT_MODULE`.
+This project integrates Group-in-Group Policy Optimization (GiGPO) with RLinf for ALFWorld training. It uses RLinf's dynamic advantage hook and native FSDP2 Actor with an ALFWorld/Hugging Face rollout adapter. The supported RLinf source revision is `db0a529cefa2e2423d9f08adc0f52751750a02c2`.
 
-The upstream paper is [Group-in-Group Policy Optimization for LLM Agent Training](https://arxiv.org/abs/2505.10978), by Lang Feng, Zhenghai Xue, Tingcong Liu and Bo An (2025). The [reference implementation](https://github.com/langfengQ/verl-agent/tree/20bd331bdbc9026a5668e11362178e10ab7400c8) is pinned at `20bd331bdbc9026a5668e11362178e10ab7400c8`.
+## Install
 
-## Install and usage
-
-For a CPU math check, use Python with PyTorch already installed. Run from the RLinf-Hub repository root:
+Create or activate the compatible RLinf environment and prepare the reference checkout, model and ALFWorld game as described in [RUNTIME.md](RUNTIME.md). From the RLinf-Hub root, install the project extras:
 
 ```bash
 python -m pip install -r algorithms/gigpo/requirements.txt
-PYTHONPATH=algorithms/gigpo python -c "from gigpo_math import GiGPOConfig, compute_gigpo; print(GiGPOConfig(), callable(compute_gigpo))"
 ```
 
-The command prints the default configuration and `True`. Math defaults are `gamma=1.0`, `mean_norm`, epsilon `1e-6`, and step weight `1.0`; see [configs/gigpo_math.yaml](configs/gigpo_math.yaml). The math-only requirements file records the historical audit baseline `c663d6f32ecc251ce5c16ca7b09a86a5544bdbdf`.
+## Run
 
-For training, follow [RUNTIME.md](RUNTIME.md) in order: prepare the pinned RLinf environment, install runtime extras, select the checkpoint and game, register the extension, then run one GPU update. It includes the GRPO comparison, checkpoint output, metrics and error recovery. Applications with their own environment can use the [free-form interface](FREE_FORM_RUNTIME.md).
-
-## Verification and scope
-
-Run these portable CPU tests from the Hub root:
+After completing the environment and asset steps in [RUNTIME.md](RUNTIME.md), launch one bounded update on an allocated GPU:
 
 ```bash
-PYTHONPATH=algorithms/gigpo python -m unittest tests.test_contract tests.test_golden_cases tests.test_cpu_execution tests.test_package_import -v
+export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld:${PYTHONPATH:-}"
+export RLINF_EXT_MODULE=gigpo.runtime
+export GIGPO_OUTPUT_DIR="$GIGPO_WORKSPACE/native-run"
+python -m gigpo.scripts.native_alfworld --config algorithms/gigpo/configs/native_alfworld.yaml
 ```
 
-The command reports 11 tests. Full runtime and source-parity checks require the environment and pinned reference described in [RUNTIME.md](RUNTIME.md#verification). The repository includes a recorded four-success ALFWorld fixture; source parity can skip cases if the reference checkout is missing. Inspect the test summary.
+The guide documents registration, configuration, output evidence, checkpoint reuse, and the native GRPO comparison.
 
-The retained WP2 baseline passed 181 CPU and real-artifact tests with zero skips. Bounded single-GPU and dual-GPU FSDP2 runs exercised genuine returns, gradients, parameter updates and synchronized evaluation; the exact evidence is in [RUNTIME.md](RUNTIME.md#recorded-results). Task-success improvement and paper-level benchmarks remain unestablished.
+## Verification
 
-The math preserves the pinned implementation's turn-row weighting for episode statistics, including its difference from trajectory-equal weighting in paper Eq. 3. It supports `mean_norm` and `mean_std_norm`, exact pre-action Anchor grouping within each prompt group, and response masks. Float32 `mean_std_norm` can overflow for outcomes near the float32 limit. The ALFWorld recipe uses fixed microbatches, explicit episode caps, and `10 × won` step rewards; it does not support packing, dynamic batching or cross-rank load balancing.
+From the RLinf-Hub root, after setting the `PYTHONPATH` described in [RUNTIME.md](RUNTIME.md), run the CPU contract, math parity, and data transport tests:
 
-## Citation
+The complete suite also needs the test-only TensorDict dependency and the pinned reference checkout on PYTHONPATH. Inspect the dry-run plan before installing; do not replace an existing Torch build. Required parity fails if source or reference dependencies are missing. Offline tests may skip optional reference checks when the flag is unset.
 
-```bibtex
-@article{feng2025group,
-  title={Group-in-Group Policy Optimization for LLM Agent Training},
-  author={Feng, Lang and Xue, Zhenghai and Liu, Tingcong and An, Bo},
-  journal={arXiv preprint arXiv:2505.10978},
-  year={2025}
-}
+```bash
+python -m pip freeze > dependencies-before-tests.txt
+python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
 ```
 
-## License
+Inspect this test-dependency dry-run plan. If it would replace an existing Torch build, resolve the conflict first. Once compatible, install and test:
 
-This contribution uses the [Apache License 2.0](LICENSE).
+```bash
+python -m pip install -r algorithms/gigpo/requirements-test.txt
+GIGPO_REQUIRE_REFERENCE_PARITY=1 python -m pytest -q algorithms/gigpo/tests algorithms/gigpo/integration_tests
+```
+
+pytest should exit without failures and execute the required reference checks. Review skips separately.
+
+The single-A40 native smoke passed two consecutive updates with real ALFWorld win/truncation returns, finite nonzero gradients, changed parameters, exact weight synchronization and cleanup/reinitialization. Maximum behavior/Actor logprob error was `0.00007820` against a `0.0002` limit. See [RUNTIME.md](RUNTIME.md) for the measured configuration and earlier results. The supported layout is one Actor rank and one HF rollout instance; pristine installation remains unverified.

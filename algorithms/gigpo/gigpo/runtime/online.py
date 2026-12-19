@@ -2,13 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real causal-model online policy and event-owned ALFWorld rollouts."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from typing import Any
+
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+    from transformers import PretrainedConfig, PreTrainedTokenizerBase
+
 import math
 
 import torch
-from gigpo_math import ContractError
+
+from gigpo.math import ContractError
+
+from .config import DEFAULT_MAX_NEW_TOKENS
+from .seeds import derive_seed, isolated_torch_rng
 
 
-def context_window(config) -> int:
+def context_window(config: PretrainedConfig) -> int:
     """Return the declared Qwen/GPT2 context without silently truncating input."""
     values = config.to_dict()
     context = values.get("max_position_embeddings")
@@ -19,7 +34,9 @@ def context_window(config) -> int:
     return context
 
 
-def command_constraints(tokenizer, commands):
+def command_constraints(
+    tokenizer: PreTrainedTokenizerBase, commands: Sequence[str]
+) -> tuple[list[str], dict[tuple[int, ...], list[int]], list[list[int]]]:
     """All original admissible commands, except help (as in original prompt)."""
     actions = sorted({a for a in commands if a != "help"})
     if not actions:
@@ -45,7 +62,9 @@ class ConstrainedCausalPolicy:
         self.model, self.tokenizer = model.eval(), tokenizer
         self.use_chat_template = use_chat_template
 
-    def respond(self, prompt, commands, seed):
+    def respond(
+        self, prompt: str, commands: Sequence[str], seed: int
+    ) -> dict[str, Any]:
         tokenizer = self.tokenizer
         if self.use_chat_template:
             prompt = tokenizer.apply_chat_template(
@@ -61,15 +80,14 @@ class ConstrainedCausalPolicy:
                 "prompt exceeds checkpoint context; do not silently retokenize/truncate"
             )
 
-        def allowed(batch_id, ids):
+        def allowed(batch_id: int, ids: torch.Tensor) -> list[int]:
             prefix = tuple(ids.tolist()[len(prompt_ids) :])
             if prefix not in tree:
                 raise ContractError("generation left legal command trie")
             return tree[prefix]
 
-        torch.manual_seed(seed)
         device = next(self.model.parameters()).device
-        with torch.inference_mode():
+        with isolated_torch_rng(seed, device), torch.inference_mode():
             generated = self.model.generate(
                 input_ids=torch.tensor([prompt_ids], dtype=torch.long, device=device),
                 attention_mask=torch.ones(
@@ -79,6 +97,7 @@ class ConstrainedCausalPolicy:
                 max_new_tokens=max(map(len, candidates)),
                 do_sample=True,
                 temperature=1.0,
+                repetition_penalty=1.0,
                 top_k=0,
                 top_p=1.0,
                 eos_token_id=tokenizer.eos_token_id,
@@ -121,7 +140,14 @@ class ConstrainedCausalPolicy:
 class AlfworldFreeFormPolicy:
     """Generate freely; project actions with the pinned original ALFWorld parser."""
 
-    def __init__(self, model, tokenizer, *, use_chat_template=True, max_new_tokens=256):
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        *,
+        use_chat_template=True,
+        max_new_tokens=DEFAULT_MAX_NEW_TOKENS,
+    ):
         from .free_form import FreeFormCausalPolicy
 
         self.policy = FreeFormCausalPolicy(
@@ -129,7 +155,9 @@ class AlfworldFreeFormPolicy:
         )
         self.max_new_tokens = max_new_tokens
 
-    def respond(self, prompt, commands, seed):
+    def respond(
+        self, prompt: str, commands: Sequence[str], seed: int
+    ) -> dict[str, Any]:
         result = self.policy.respond(
             prompt, seed=seed, max_new_tokens=self.max_new_tokens
         )
@@ -158,7 +186,7 @@ class AlfworldRolloutOwner:
         self.records = []
         self.manifest = []
 
-    def collect(self):
+    def collect(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         obs, infos = self.manager.reset({})
         n = len(self.episode_ids)
         if len(obs["anchor"]) != n:
@@ -180,10 +208,12 @@ class AlfworldRolloutOwner:
                     continue
                 if obs["anchor"][i] != infos[i]["observation_text"]:
                     raise ContractError("pre-action raw Anchor mismatch")
+                identity = self.episode_ids[i]
+                model_seed = derive_seed(self.seed_offset, "model", identity, turn)
                 result = self.policy.respond(
                     obs["text"][i],
                     self.manager.envs.get_admissible_commands[i],
-                    seed=self.seed_offset + 1729 + 100 * i + turn,
+                    seed=model_seed,
                 )
                 generated.append(result)
                 responses.append(result["response_text"])
@@ -235,7 +265,8 @@ class AlfworldRolloutOwner:
                     "environment_action_valid": environment_action_valid,
                     "action_admissible": action_admissible,
                     "environment_action": response["response_text"],
-                    "sampling_seed": self.seed_offset + 1729 + 100 * i + turn,
+                    "sampling_seed": model_seed,
+                    "sampling_seed_identity": ["model", identity, turn],
                     "done": done,
                     "won": won,
                     "gamefile": info["extra.gamefile"],
@@ -276,7 +307,11 @@ class AlfworldRolloutOwner:
         return self.records, self.manifest
 
 
-def constrained_token_statistics(logits, batch, constraints):
+def constrained_token_statistics(
+    logits: torch.Tensor,
+    batch: DynamicActorBatch,
+    constraints: Sequence[Sequence[Sequence[int]]],
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Teacher-forced actor statistics under the SAME sampling distribution.
 
     Token at absolute j is predicted by logits[j-1]. No shift of the stored

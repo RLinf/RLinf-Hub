@@ -1,0 +1,27 @@
+defaults:
+  - online_alfworld
+  - _self_
+
+runner:
+  max_epochs: 1
+  max_steps: 1
+  resume_dir: null
+  val_check_interval: -1
+  save_interval: -1
+  output_dir: ${oc.env:GIGPO_OUTPUT_DIR}
+  experiment_name: gigpo-alfworld
+  logger:
+    log_path: ${oc.env:GIGPO_OUTPUT_DIR}
+    logger_backends: []
+actor:
+  worker_class: gigpo.runtime.worker:GiGPOMAFSDPActor
+reward:
+  group_name: AlfworldReward
+  worker_class: gigpo.runtime.native_runner:AlfworldRewardWorker
+algorithm:
+  group_size: 16
+gigpo:
+  rollout_mode: constrained
+  rollout_step_cap: 10
+  rollout_device: auto
+  max_new_tokens: 256

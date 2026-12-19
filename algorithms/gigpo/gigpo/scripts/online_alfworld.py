@@ -10,6 +10,7 @@ import os
 import signal
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -59,6 +60,25 @@ def wait_phase(handle, stage):
     return result
 
 
+def _raise_worker_failure_signal(
+    sig: int, evidence: dict[str, object], handle: object | None
+) -> None:
+    """Record early or in-flight WorkerGroup failures before raising."""
+    remote_error = getattr(handle, "_wait_error", None) if handle is not None else None
+    stage = evidence.get("stage") or "startup"
+    evidence["worker_signal"] = {
+        "signal": int(sig),
+        "stage": stage,
+        "remote_error_type": type(remote_error).__name__ if remote_error else None,
+        "remote_error": str(remote_error) if remote_error else None,
+    }
+    raise RuntimeError(
+        "RLinf WorkerGroup reported SIGUSR1 at stage {}: {}".format(
+            stage, remote_error or "remote Ray error unavailable"
+        )
+    )
+
+
 _ACTIVE_PHASE_HANDLE = None
 
 
@@ -100,7 +120,59 @@ def load_config(path: str):
     return cfg
 
 
+@contextmanager
+def preserve_process_state():
+    """Restore RLinf and Python process globals after a bounded run."""
+    import torch
+    from rlinf.scheduler import Cluster
+
+    env_keys = ("RLINF_EXT_MODULE", "GIGPO_DIAGNOSTIC_DIR", "RAY_ADDRESS")
+    previous_env = {key: os.environ.get(key) for key in env_keys}
+    previous_namespace = Cluster.NAMESPACE
+    previous_threads = torch.get_num_threads()
+    previous_sigusr1 = signal.getsignal(signal.SIGUSR1)
+    try:
+        yield
+    finally:
+        Cluster.NAMESPACE = previous_namespace
+        torch.set_num_threads(previous_threads)
+        signal.signal(signal.SIGUSR1, previous_sigusr1)
+        for key, value in previous_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def run(
+    config,
+    output: Path,
+    baseline_groups: int,
+    updates: int,
+    step_cap: int,
+    replay_artifact: Path | list[Path] | None = None,
+    expected_gpus: int = 1,
+    precision: str | None = None,
+    rollout_groups: int | None = None,
+    baseline_artifact: list[Path] | None = None,
+):
+    """Run the bounded workflow while restoring process-wide settings."""
+    with preserve_process_state():
+        return _run_impl(
+            config,
+            output,
+            baseline_groups,
+            updates,
+            step_cap,
+            replay_artifact,
+            expected_gpus,
+            precision,
+            rollout_groups,
+            baseline_artifact,
+        )
+
+
+def _run_impl(
     config,
     output: Path,
     baseline_groups: int,
@@ -123,16 +195,20 @@ def run(
     from rlinf.utils.attention import resolve_attn_implementation
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
-    from .estimator import advantage_evidence, configure_estimator, step_evidence
-    from .production import (
+    from gigpo.runtime.config import validate_supported_optimizer
+    from gigpo.runtime.estimator import configure_estimator
+    from gigpo.runtime.production import (
         merge_rollout_results,
         require_group_split,
         require_matching_attention,
         require_matching_precision,
-        require_sampling_temperature,
+        require_sampling_distribution,
         resolve_rollout_precision,
         to_rollout_result,
     )
+    from gigpo.runtime.provenance import verify_rlinf_provenance
+    from gigpo.runtime.seeds import derive_seed
+    from gigpo.scripts.estimator_evidence import advantage_evidence, step_evidence
 
     check_limits(baseline_groups, updates, step_cap)
     if replay_artifact is not None and baseline_artifact is not None:
@@ -143,8 +219,30 @@ def run(
         )
     output.mkdir(parents=True, exist_ok=False)
     cfg = load_config(config)
+    previous_extension = os.environ.get("RLINF_EXT_MODULE")
+    if previous_extension not in (None, "gigpo", "gigpo.runtime"):
+        raise RuntimeError(
+            f"RLINF_EXT_MODULE is {previous_extension!r}; expected 'gigpo' or 'gigpo.runtime'"
+        )
+    os.environ.setdefault("RLINF_EXT_MODULE", "gigpo")
+    from gigpo import register
+
+    register()
+    from rlinf.config import validate_cfg
+    from rlinf.utils.logging import get_logger
+
+    logger = get_logger()
+    try:
+        cfg = validate_cfg(cfg)
+    except Exception:
+        if previous_extension is None:
+            os.environ.pop("RLINF_EXT_MODULE", None)
+        else:
+            os.environ["RLINF_EXT_MODULE"] = previous_extension
+        raise
+    optimizer_config = validate_supported_optimizer(cfg.actor.optim)
     configure_estimator(cfg.algorithm)
-    require_sampling_temperature(cfg.algorithm)
+    require_sampling_distribution(cfg.algorithm)
     if rollout_groups is not None:
         if type(rollout_groups) is not int or rollout_groups < 1:
             raise ValueError("rollout_groups must be a positive integer")
@@ -164,15 +262,17 @@ def run(
         )
         cfg.actor.fsdp_config.amp_autocast.enabled = precision == "bf16"
         cfg.actor.fsdp_config.amp_autocast.precision = precision
-    if updates and (
-        Worker.torch_device_type != "cuda"
-        or Worker.torch_platform.device_count() != expected_gpus
-    ):
+    device_type = Worker.torch_device_type
+    device_count = Worker.torch_platform.device_count()
+    if updates and (device_type == "cpu" or device_count != expected_gpus):
         raise RuntimeError(
-            f"expected {expected_gpus} CUDA GPUs, found {Worker.torch_platform.device_count()}"
+            f"expected {expected_gpus} accelerator devices of type {device_type}, "
+            f"found {device_count}"
         )
+    cfg.gigpo.rollout_device = (
+        str(Worker.torch_platform.current_device()) if updates else "cpu"
+    )
     if updates == 0:
-        cfg.gigpo.rollout_device = "cpu"
         cfg.gigpo.cpu_threads = 4
     if cfg.actor.model.precision not in ("fp32", "bf16"):
         raise NotImplementedError("online acceptance supports fp32 or bf16")
@@ -183,19 +283,14 @@ def run(
     groups_per_step = int(cfg.data.rollout_batch_size)
     require_group_split(groups_per_step, expected_gpus)
     load_user_extension_module()
-    expected_root = Path(os.environ.get("RLINF_EXPECTED_ROOT", "")).resolve()
-    actual_package = Path(rlinf.__file__).resolve()
-    actual_worker = Path(rlinf_worker_module.__file__).resolve()
-    expected_sha = os.environ.get("RLINF_EXPECTED_SHA", "")
-    if not expected_root.is_dir() or not expected_sha:
-        raise RuntimeError(
-            "accepted-main import root and SHA must be declared by the launcher"
-        )
-    if (
-        expected_root not in actual_package.parents
-        or expected_root not in actual_worker.parents
-    ):
-        raise RuntimeError("RLinf import provenance does not match accepted-main root")
+    expected_root = os.environ.get("RLINF_EXPECTED_ROOT") or None
+    expected_sha = os.environ.get("RLINF_EXPECTED_SHA") or None
+    rlinf_provenance = verify_rlinf_provenance(
+        rlinf,
+        rlinf_worker_module,
+        expected_root=expected_root,
+        expected_sha=expected_sha,
+    )
     torch.set_num_threads(1)
     mode = str(cfg.gigpo.get("rollout_mode", "free_form"))
     if mode not in ("free_form", "constrained"):
@@ -213,9 +308,6 @@ def run(
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(Path(__file__).parent.glob("*.py"))
         },
-        "entropy": 0.0,
-        "momentum": 0.0,
-        "weight_decay": 0.0,
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
         "device": Worker.torch_platform.get_device_name() if updates else "cpu",
@@ -237,24 +329,33 @@ def run(
         if replay_artifact
         else "fresh_online",
         "fresh_online_learning": replay_artifact is None,
-        "rlinf_provenance": {
-            "expected_root": str(expected_root),
-            "expected_sha": expected_sha,
-            "package_module": str(actual_package),
-            "worker_module": str(actual_worker),
-            "root_match": True,
-        },
+        "rlinf_provenance": rlinf_provenance,
+        "seed_base": int(cfg.actor.seed),
+        "optimizer": optimizer_config,
         "configured_rollout_step_cap": int(cfg.gigpo.rollout_step_cap),
     }
     OmegaConf.save(cfg, output / "resolved_config.yaml", resolve=True)
     begin = time.perf_counter()
+    seed_assignments: dict[int, tuple[int, str, int, int]] = {}
+
+    def group_seed(namespace: str, index: int, group: int) -> int:
+        identity = (int(cfg.actor.seed), namespace, index, group)
+        seed = derive_seed(*identity)
+        previous = seed_assignments.get(seed)
+        if previous is not None and previous != identity:
+            raise RuntimeError(
+                f"derived sampling seed collision: {previous!r} vs {identity!r}"
+            )
+        seed_assignments[seed] = identity
+        return seed
 
     def save():
         evidence["elapsed_seconds"] = time.perf_counter() - begin
         (output / "summary.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        print(
-            json.dumps({"status": evidence["status"], "stage": evidence.get("stage")}),
-            flush=True,
+        logger.info(
+            "GiGPO run status=%s stage=%s",
+            evidence["status"],
+            evidence.get("stage"),
         )
 
     cluster = None
@@ -269,24 +370,8 @@ def run(
         cluster = Cluster(num_nodes=1)
         previous_sigusr1 = signal.getsignal(signal.SIGUSR1)
 
-        def worker_failure_signal(sig, frame):
-            handle = _ACTIVE_PHASE_HANDLE
-            remote_error = (
-                getattr(handle, "_wait_error", None) if handle is not None else None
-            )
-            evidence["worker_signal"] = {
-                "signal": int(sig),
-                "stage": evidence.get("stage"),
-                "remote_error_type": type(remote_error).__name__
-                if remote_error
-                else None,
-                "remote_error": str(remote_error) if remote_error else None,
-            }
-            raise RuntimeError(
-                "RLinf WorkerGroup reported SIGUSR1 at stage {}: {}".format(
-                    evidence["stage"], remote_error or "remote Ray error unavailable"
-                )
-            )
+        def worker_failure_signal(sig, _frame):
+            _raise_worker_failure_signal(sig, evidence, _ACTIVE_PHASE_HANDLE)
 
         signal.signal(signal.SIGUSR1, worker_failure_signal)
         os.environ["RAY_ADDRESS"] = ray.get_runtime_context().gcs_address
@@ -315,13 +400,13 @@ def run(
             }
             return record
 
-        def collect(name, seed):
-            results, summaries = [], []
+        def collect(name, seed_namespace, seed_index):
+            results, summaries, group_seeds = [], [], []
             for group in range(groups_per_step):
                 label = name if group == 0 else f"{name}-g{group}"
-                pending = rollout.collect(
-                    raw, str(output / label), step_cap, seed + 1000 * group
-                )
+                seed = group_seed(seed_namespace, seed_index, group)
+                group_seeds.append(seed)
+                pending = rollout.collect(raw, str(output / label), step_cap, seed)
                 # Surface Ray/ObjectRef errors before receiving from an empty Channel.
                 received = wait_worker_result(
                     pending, cfg.gigpo.get("worker_timeout_seconds", 1800)
@@ -343,6 +428,9 @@ def run(
                     "they must match so every data-parallel rank receives its share"
                 )
             record = evaluate_results(results, summaries, "fresh_online")
+            record["seed_namespace"] = seed_namespace
+            record["seed_index"] = seed_index
+            record["group_seeds"] = group_seeds
             save()
             return results, record
 
@@ -448,7 +536,7 @@ def run(
                 save()
         else:
             for i in range(baseline_groups):
-                _, record = collect("baseline-" + str(i), 50000 + 1000 * i)
+                _, record = collect("baseline-" + str(i), "paired_evaluation", i)
                 evidence["baseline"].append(record)
                 save()
         if not any(x["wins"] for x in evidence["baseline"]):
@@ -498,21 +586,22 @@ def run(
                     f"Actor ranks disagree on optimizer/policy version: {versions}"
                 )
             version = versions.pop()
-            weights = wait_phase(
-                actor.get_model_state_dict(cpu_offload=True, full_state_dict=True),
-                "model_state",
-            )[0]
-            sync = wait_phase(rollout.load_policy(weights, version), "policy_sync")[0]
+            wait_phase(
+                rollout.prepare_policy_version(version), "prepare_policy_version"
+            )
+            sender = actor.sync_model_to_rollout()
+            sync = wait_phase(rollout.sync_model_from_actor(), "policy_sync")[0]
+            wait_phase(sender, "sync_model_to_rollout")
+            wait_phase(actor.del_reshard_state_dict(), "del_reshard_state_dict")
             if isinstance(sync, dict) and sync.get("__gigpo_phase_error__"):
                 raise RuntimeError(f"policy_sync failed: {sync}")
-            del weights
             return sync
 
         for i in range(updates):
             evidence["stage"] = "online_update_" + str(i)
             if replay_artifact is None:
                 sync = synchronize()
-                results, record = collect("train-" + str(i), 70000 + 1000 * i)
+                results, record = collect("train-" + str(i), "training", i)
             else:
                 sync = {
                     "status": "SKIPPED",
@@ -542,9 +631,9 @@ def run(
                 metrics = wait_phase(actor.run_training(raw), "run_training")[0]
             import math
 
-            assert math.isfinite(metrics[1][0]["actor/final_loss"]), (
-                "nonfinite policy loss"
-            )
+            final_loss = float(metrics[1][0]["actor/final_loss"])
+            if not math.isfinite(final_loss):
+                raise RuntimeError(f"policy loss must be finite; got {final_loss!r}")
             rank_measurements = wait_phase(actor.online_evidence(), "actor_evidence")
             rank_measurements = (
                 rank_measurements
@@ -602,7 +691,7 @@ def run(
                 )
             record["effective_update"] = (
                 record["optimizer"]["gradient_norm"] > 0
-                and record["optimizer"]["max_parameter_delta"] > 0
+                and record["optimizer"]["sampled_parameter_delta"] > 0
                 and any(value != 0 for value in record["joint_advantage"])
             )
             evidence["training"].append(record)
@@ -628,7 +717,7 @@ def run(
             save()
         if replay_artifact is None:
             for i in range(baseline_groups):
-                _, record = collect("post-" + str(i), 50000 + 1000 * i)
+                _, record = collect("post-" + str(i), "paired_evaluation", i)
                 evidence["post_eval"].append(record)
                 save()
         else:
@@ -638,9 +727,14 @@ def run(
             final_ranks if isinstance(final_ranks, list) else [final_ranks]
         )
         evidence["actor"] = evidence["actor_ranks"][0]
+        evidence["optimizer"] = evidence["actor"]["optimizer"]
+        evidence["seed_assignments"] = [
+            {"seed": seed, "identity": list(identity)}
+            for seed, identity in sorted(seed_assignments.items())
+        ]
         if evidence["effective_updates"] == updates and any(
             x["optimizer"]["gradient_norm"] > 0
-            and x["optimizer"]["max_parameter_delta"] > 0
+            and x["optimizer"]["sampled_parameter_delta"] > 0
             and len(set(x["returns"])) > 1
             for x in evidence["training"]
         ):

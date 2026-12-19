@@ -1,9 +1,0 @@
-# Tested against RLinf accepted main db0a529cefa2e2423d9f08adc0f52751750a02c2.
-# The dynamic advantage hook comes from RLinf PR #1977.
-# Install on top of the compatible RLinf FSDP environment.
-alfworld==0.4.2
-textworld==1.8.0
-PyYAML==6.0.4
-hydra-core==1.3.2
-# Imported by the pinned ALFWorld wrapper; not part of RLinf reasoning extras.
-gymnasium==0.29.1

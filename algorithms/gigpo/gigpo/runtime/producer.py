@@ -2,10 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Event-owned episode ledger and pinned-Core export; no reward/state inference."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+
 import math
 from dataclasses import dataclass, replace
 
-from gigpo_math import ContractError
+from gigpo.math import ContractError
 
 
 def check(condition: bool, message: str) -> None:
@@ -113,7 +122,7 @@ class MetadataProducer:
         self._episodes: dict[str, Episode] = {}
         self._finalized = False
 
-    def declared_cap(self, identity):
+    def declared_cap(self, identity: str) -> int | None:
         return (
             self.episode_step_caps[identity]
             if self.episode_step_caps is not None
@@ -121,7 +130,7 @@ class MetadataProducer:
         )
 
     @property
-    def bounded(self):
+    def bounded(self) -> bool:
         return self.rollout_step_cap is not None or self.episode_step_caps is not None
 
     def snapshot(self) -> tuple[Episode, ...]:
@@ -279,8 +288,10 @@ class MetadataProducer:
 
 
 def export_core_batch(
-    producers: list[MetadataProducer], keep_rows=None, row_order=None
-):
+    producers: list[MetadataProducer],
+    keep_rows: Sequence[tuple[str, str, int]] | None = None,
+    row_order: Sequence[tuple[str, str, int]] | None = None,
+) -> tuple[DynamicActorBatch, tuple[tuple[str, str, int], ...]]:
     """Export real Core rows/merge, then optionally filter/reorder aligned rows.
 
     Manifest records come from the sealed unfiltered ledgers. keep_rows and

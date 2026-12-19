@@ -8,8 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from gigpo_math import ContractError
-from gigpo_runtime.online import context_window
+from gigpo.math import ContractError
+from gigpo.runtime.config import validate_native_runner_critic_config
+from gigpo.runtime.online import context_window
 from omegaconf import OmegaConf
 
 
@@ -39,9 +40,11 @@ class ContextWindowTests(unittest.TestCase):
 
     def test_replay_ingress_is_explicitly_bounded(self):
         tree = ast.parse(
-            (Path(__file__).parents[1] / "gigpo_runtime/train.py").read_text()
+            (Path(__file__).parents[1] / "gigpo/scripts/online_alfworld.py").read_text()
         )
-        source = (Path(__file__).parents[1] / "gigpo_runtime/train.py").read_text()
+        source = (
+            Path(__file__).parents[1] / "gigpo/scripts/online_alfworld.py"
+        ).read_text()
         self.assertIn("replay_artifact is not None and updates != 1", source)
         self.assertTrue(
             any(
@@ -58,17 +61,32 @@ class ContextWindowTests(unittest.TestCase):
         )
         self.assertEqual(
             config.rollout.worker_class,
-            "gigpo_runtime.rollout_worker:GiGPOAlfworldRolloutWorker",
+            "gigpo.runtime.rollout_worker:GiGPOAlfworldRolloutWorker",
         )
+        self.assertIs(config.critic.use_critic_model, False)
+        validate_native_runner_critic_config(config)
+
+    def test_native_runner_critic_preflight_rejects_invalid_configs(self):
+        for config in (
+            OmegaConf.create({}),
+            OmegaConf.create({"critic": None}),
+            OmegaConf.create({"critic": {}}),
+            OmegaConf.create({"critic": {"use_critic_model": True}}),
+        ):
+            with (
+                self.subTest(config=config),
+                self.assertRaises((TypeError, ValueError)),
+            ):
+                validate_native_runner_critic_config(config)
 
     def test_wp3_environment_overrides_keep_scalar_types(self):
         path = Path(__file__).parents[1] / "configs/online_alfworld.yaml"
         with patch.dict(
             "os.environ",
             {
-                "WP3_STEP_ADVANTAGE_W": "0.25",
-                "WP3_SEED": "2027",
-                "WP3_ESTIMATOR": "gigpo",
+                "GIGPO_STEP_ADVANTAGE_W": "0.25",
+                "GIGPO_SEED": "2027",
+                "GIGPO_ESTIMATOR": "gigpo",
             },
         ):
             config = OmegaConf.load(path)

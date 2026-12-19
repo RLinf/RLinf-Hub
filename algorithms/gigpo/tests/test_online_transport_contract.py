@@ -5,14 +5,14 @@
 import unittest
 
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime.production import (
+from gigpo.math import ContractError
+from gigpo.runtime.production import (
     finalize_worker_batch,
     merge_rollout_results,
     require_group_split,
     require_matching_attention,
     require_matching_precision,
-    require_sampling_temperature,
+    require_sampling_distribution,
     resolve_rollout_precision,
     to_rollout_result,
 )
@@ -32,12 +32,28 @@ def group_batch(group_size, turns=2):
         "idx_to_traj": idx_to_traj,
         "prompt_lengths": torch.full((rows,), 2, dtype=torch.int32),
         "response_lengths": torch.full((rows,), 3, dtype=torch.int32),
+        "rollout_logprobs": [
+            torch.tensor([0.0, 0.0, -0.5, -0.5, -0.5]) for _ in range(rows)
+        ],
         "is_end": torch.tensor(
             [turn == turns - 1 for _ in range(group_size) for turn in range(turns)],
             dtype=torch.bool,
         ),
         "rewards": torch.zeros(rows),
         "extra:gigpo_manifest": manifest.expand(rows, -1, -1),
+        "extra:turn_index": torch.tensor(
+            [turn for _trajectory in range(group_size) for turn in range(turns)],
+            dtype=torch.int64,
+        ),
+        "extra:anchor_state_id": torch.tensor(
+            [
+                trajectory * 10 + turn
+                for trajectory in range(group_size)
+                for turn in range(turns)
+            ],
+            dtype=torch.int64,
+        ),
+        "extra:policy_version": torch.zeros(rows, dtype=torch.int64),
     }
     catalog = {"generation_mode": "free_form", "constraints": [None] * group_size}
     return batch, catalog
@@ -52,10 +68,10 @@ def cfg_with(param_dtype, requested="auto"):
     )
 
 
-class SamplingTemperatureTests(unittest.TestCase):
+class SamplingDistributionTests(unittest.TestCase):
     def test_supported_sampling_configuration(self):
         for temperature in (1, 1.0):
-            require_sampling_temperature(
+            require_sampling_distribution(
                 OmegaConf.create({"sampling_params": {"temperature": temperature}})
             )
 
@@ -65,11 +81,30 @@ class SamplingTemperatureTests(unittest.TestCase):
                 self.subTest(temperature=temperature),
                 self.assertRaisesRegex(ValueError, "sampling_params.temperature=1.0"),
             ):
-                require_sampling_temperature(
+                require_sampling_distribution(
                     OmegaConf.create({"sampling_params": {"temperature": temperature}})
                 )
         with self.assertRaisesRegex(ValueError, "sampling_params.temperature"):
-            require_sampling_temperature({})
+            require_sampling_distribution({})
+
+    def test_nonunit_repetition_penalty_is_rejected(self):
+        for penalty in (0.9, 1.1, 0, None, True, "1", float("nan")):
+            with (
+                self.subTest(penalty=penalty),
+                self.assertRaisesRegex(
+                    ValueError, "sampling_params.repetition_penalty=1.0"
+                ),
+            ):
+                require_sampling_distribution(
+                    OmegaConf.create(
+                        {
+                            "sampling_params": {
+                                "temperature": 1.0,
+                                "repetition_penalty": penalty,
+                            }
+                        }
+                    )
+                )
 
 
 class PrecisionResolutionTests(unittest.TestCase):
@@ -164,7 +199,7 @@ class AttentionBackendTests(unittest.TestCase):
 
 class BoundedAlignmentTests(unittest.TestCase):
     def test_training_forward_is_compared_with_recorded_behavior(self):
-        from gigpo_runtime.learning_actor import GiGPOOnlineActor
+        from gigpo.scripts.online_actor import GiGPOOnlineActor
 
         state = type("State", (), {})()
         state._alignment_max, state._alignment_sum, state._alignment_tokens = (
@@ -217,7 +252,7 @@ class BoundedAlignmentTests(unittest.TestCase):
     def test_padding_only_microbatch_keeps_alignment_counters(self):
         from types import SimpleNamespace
 
-        from gigpo_runtime.learning_actor import GiGPOOnlineActor
+        from gigpo.scripts.online_actor import GiGPOOnlineActor
 
         state = SimpleNamespace(
             _alignment_max=0.5, _alignment_sum=1.0, _alignment_tokens=2
@@ -240,7 +275,7 @@ class LogprobNormalizationTests(unittest.TestCase):
     def test_bf16_scores_use_generation_float32_normalization(self):
         from types import SimpleNamespace
 
-        from gigpo_runtime.worker import GiGPOMAFSDPActor
+        from gigpo.runtime.worker import GiGPOMAFSDPActor
 
         logits = torch.tensor(
             [[[0.1, 1.2, -0.7]]], dtype=torch.bfloat16, requires_grad=True
@@ -259,7 +294,7 @@ class LogprobNormalizationTests(unittest.TestCase):
 
 class BoundedUpdateTests(unittest.TestCase):
     def test_the_update_envelope_admits_ten_to_twenty_updates(self):
-        from gigpo_runtime.train import check_limits
+        from gigpo.scripts.online_alfworld import check_limits
 
         check_limits(1, 10, 50)
         check_limits(16, 20, 50)

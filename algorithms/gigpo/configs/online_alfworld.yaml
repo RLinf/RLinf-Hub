@@ -10,7 +10,7 @@ actor:
   training_backend: fsdp
   enable_dp_load_balance: false
   calculate_flops: false
-  seed: ${oc.decode:${oc.env:WP3_SEED,2026}}
+  seed: ${oc.decode:${oc.env:GIGPO_SEED,2026}}
   pack_traj: false
   enable_offload: false
   sync_precision: fp32
@@ -27,10 +27,6 @@ actor:
     lr_scheduler: constant
     total_training_steps: 2
     lr_warmup_steps_ratio: 0.0
-    adam_beta1: 0.0
-    adam_beta2: 0.0
-    adam_eps: 1.0e-05
-    min_lr: 0.0
     weight_decay: 0.0
     clip_grad: 1.0
   tokenizer:
@@ -62,12 +58,12 @@ actor:
       enabled: false
   micro_batch_size: 1
   gigpo_disable_dropout: true
-  worker_class: gigpo_runtime.learning_actor:GiGPOOnlineActor
+  worker_class: gigpo.scripts.online_actor:GiGPOOnlineActor
 agentloop:
   is_dynamic_rollout_batch: true
 rollout:
   group_name: GiGPORollout
-  worker_class: gigpo_runtime.rollout_worker:GiGPOAlfworldRolloutWorker
+  worker_class: gigpo.runtime.rollout_worker:GiGPOAlfworldRolloutWorker
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   model:
@@ -75,12 +71,12 @@ rollout:
     model_type: qwen2
     precision: fp32
 algorithm:
-  adv_type: ${oc.env:WP3_ESTIMATOR,gigpo}
+  adv_type: ${oc.env:GIGPO_ESTIMATOR,gigpo}
   group_size: 8
   gamma: 0.9
   gigpo_mode: mean_norm
   gigpo_manifest_version: 2
-  step_advantage_w: ${oc.decode:${oc.env:WP3_STEP_ADVANTAGE_W,0.5}}
+  step_advantage_w: ${oc.decode:${oc.env:GIGPO_STEP_ADVANTAGE_W,0.5}}
   normalize_advantages: false
   n_minibatches: 1
   calculate_entropy: false
@@ -98,6 +94,7 @@ algorithm:
   shuffle_rollout: false
   sampling_params:
     temperature: 1.0
+    repetition_penalty: 1.0
 data:
   rollout_batch_size: 1
   max_prompt_length: 3500
@@ -110,7 +107,9 @@ gigpo:
   root: ${oc.env:GIGPO_WORKSPACE}
   rollout_step_cap: 50
   gamefile: ${oc.env:GIGPO_GAMEFILE}
-  reference_root: ${oc.env:GIGPO_REFERENCE_ROOT}
+  reference_root: ${oc.env:GIGPO_REFERENCE_ROOT,}
   history_length: 4
-  rollout_device: cuda
   use_chat_template: true
+
+critic:
+  use_critic_model: false

@@ -2,17 +2,18 @@
 
 [English](FREE_FORM_RUNTIME.md) | [简体中文](FREE_FORM_RUNTIME.zh-CN.md)
 
-自备环境的应用可用此接口提交轨迹。安装、注册、ALFWorld 启动命令和实测结果见[运行指南](RUNTIME.zh-CN.md)。
+本页说明 ALFWorld rollout adapter 使用的 HF sampler。自定义环境 adapter 可以调用这个采样接口；这里不提供端到端训练器。环境准备、注册、启动命令和验证结果见[运行指南](RUNTIME.zh-CN.md)。
 
-`gigpo_runtime.free_form.FreeFormCausalPolicy` 提供原生自由文本采样。`make_policy(None, model, tokenizer)` 选择该策略，`token_rows()` 在轨迹进入 adapter 前校验每行。必需字段见 [configs/gigpo_free_form.yaml](configs/gigpo_free_form.yaml)：
+创建 `FreeFormCausalPolicy(model, tokenizer, use_chat_template=False)`，再调用 `respond(prompt, seed=..., max_new_tokens=...)`。返回记录包含：
 
 | 字段 | 含义 |
 |---|---|
-| `prompt_token_ids`, `response_token_ids`, `response_mask` | 实际 token 与有效响应位置 |
-| `prompt_group_id`, `episode_id`, `turn_id` | 分组成员与动作顺序 |
-| `anchor` | 动作前原始观察 |
-| `reward` | 环境实测 reward |
+| `prompt_text`、`prompt_token_ids` | 格式化后的 prompt 及实际 token ID |
+| `response_text`、`response_token_ids` | 生成文本及实际 token ID |
+| `response_mask` | 生成 token 的布尔 mask |
+| `rollout_logprobs` | 采样分布下各生成 token 的行为 logprob |
+| `sequence_end`、`generation_mode` | EOS 观测结果与采样模式 |
 
-Rollout owner 还需提供行为 logprob、序列边界和可信 episode manifest。保留模型实际采样的无效响应，由环境判定；Actor 在相同自由文本分布下重算概率。
+环境 adapter 负责提供 group 和 episode ID、动作前的原始 Anchor、reward 事件、episode manifest 和 policy version metadata。它还要将 GiGPO 数值字段放入 RLinf 的 `extra_fields_train` 路径，保证字段随训练 batch 对齐。Actor 必须按同一采样分布重算概率。
 
-ALFWorld 受约束对照需显式调用 `make_policy("constrained", ...)`，并使用合法命令分布下的 Actor 统计，不能与自由文本目标混用概率。两种模式共享 GiGPO 数学和 episode、Anchor 元数据规则。
+ALFWorld recipe 会在 `AlfworldFreeFormPolicy` 中使用该 sampler；受约束动作对照使用独立的采样分布和匹配的 Actor 统计。支持的入口和限制见[运行指南](RUNTIME.zh-CN.md)。

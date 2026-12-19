@@ -1,17 +1,17 @@
 # Copyright 2026 The RLinf Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""GiGPO extension entry; importing the math package never imports RLinf."""
+"""GiGPO RLinf extension; experiment tools live in gigpo.scripts."""
 
 
 def register() -> None:
-    """Register the real critic-free estimator, rejecting name collisions."""
+    """Idempotently register GiGPO as an RLinf dynamic advantage."""
     from rlinf.algorithms.registry import (
         ADV_REGISTRY,
         get_advantage_spec,
         register_advantage,
     )
 
-    from .adapter import compute_gigpo_advantages
+    from .runtime.adapter import compute_gigpo_advantages
 
     existing = ADV_REGISTRY.get("gigpo")
     if existing is not None:

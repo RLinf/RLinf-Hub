@@ -9,7 +9,7 @@ runtime check. Error injection patches only one method on a real empty group.
 import unittest
 from unittest.mock import patch
 
-from gigpo_runtime.train import close_worker_groups
+from gigpo.scripts.online_alfworld import close_worker_groups
 from rlinf.scheduler import Worker
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 

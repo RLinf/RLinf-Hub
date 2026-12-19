@@ -7,34 +7,38 @@ not reconstructed from filtered training rows. Tokenization is caller-supplied.
 Raw text equivalence is preserved exactly; no observation normalization/hash.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from typing import Any
+
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+
 import math
 from collections import defaultdict
 
-from gigpo_math import ContractError
-
 from .producer import MetadataProducer, ObservedAction, export_core_batch
+from .validation import require
 
 
-def require(condition, message):
-    if not condition:
-        raise ContractError(message)
-
-
-def canonical_observation(value):
+def canonical_observation(value: str) -> tuple[int, ...]:
     """Lossless codepoint tuple, preserving precisely Python-string equality."""
     require(type(value) is str and bool(value), "raw observation must be nonempty text")
     return tuple(map(ord, value))
 
 
 def build_alfworld_batch(
-    records,
-    trusted_manifest,
-    encode=None,
+    records: Sequence[Mapping[str, Any]],
+    trusted_manifest: Sequence[Mapping[str, Any]],
+    encode: Callable[[str], Sequence[int]] | None = None,
     *,
-    rollout_step_cap=None,
-    episode_step_caps=None,
-    invalid_action_penalty_coef=0.1,
-):
+    rollout_step_cap: int | None = None,
+    episode_step_caps: Mapping[tuple[str, str], int] | None = None,
+    invalid_action_penalty_coef: float = 0.1,
+) -> tuple[DynamicActorBatch, tuple[tuple[str, str, int], ...], dict[str, Any]]:
     """Return actual Core ActorBatch, row identities, and raw metadata catalog.
 
     records contain observed pre/post-action text, tagged response, reward,

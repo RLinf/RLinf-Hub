@@ -3,15 +3,10 @@
 """Policy-only SGD Actor with bounded online-learning measurements."""
 
 import hashlib
-import json
-import os
-import traceback
-from pathlib import Path
 
 import torch
 
-from .estimator import estimator_batch
-from .worker import GiGPOMAFSDPActor
+from gigpo.runtime.worker import GiGPOMAFSDPActor
 
 
 class GiGPOOnlineActor(GiGPOMAFSDPActor):
@@ -34,45 +29,16 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
         self._alignment_tokens = 0
         self._alignment_worst = None
 
-    def _phase_error(self, stage, exc):
-        error = {
-            "__gigpo_phase_error__": True,
-            "stage": stage,
-            "exception_type": type(exc).__name__,
-            "message": str(exc),
-            "traceback": traceback.format_exc(),
-        }
-        root = os.environ.get("GIGPO_DIAGNOSTIC_DIR")
-        if root:
-            path = Path(root)
-            path.mkdir(parents=True, exist_ok=True)
-            (path / ("actor-" + stage + "-error.json")).write_text(
-                json.dumps(error, indent=2) + "\n"
-            )
-        return error
-
     def init_worker(self):
-        try:
-            return super().init_worker()
-        # Preserve arbitrary remote failures in the diagnostic envelope.
-        except Exception as exc:  # noqa: BLE001
-            return self._phase_error("init_worker", exc)
+        return super().init_worker()
 
     def run_inference(self, input_channel, output_channel, compute_ref_logprobs):
-        try:
-            return super().run_inference(
-                input_channel, output_channel, compute_ref_logprobs
-            )
-        # Preserve arbitrary remote failures in the diagnostic envelope.
-        except Exception as exc:  # noqa: BLE001
-            return self._phase_error("run_inference", exc)
+        return super().run_inference(
+            input_channel, output_channel, compute_ref_logprobs
+        )
 
     def run_training(self, input_channel):
-        try:
-            return super().run_training(input_channel)
-        # Preserve arbitrary remote failures in the diagnostic envelope.
-        except Exception as exc:  # noqa: BLE001
-            return self._phase_error("run_training", exc)
+        return super().run_training(input_channel)
 
     def compute_advantages_and_returns(self, batch):
         if batch.get("advantages") is not None:
@@ -82,9 +48,7 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
             raise RuntimeError(
                 "Actor batch does not match the synchronized policy version"
             )
-        batch = super().compute_advantages_and_returns(
-            estimator_batch(batch, self.cfg.algorithm)
-        )
+        batch = super().compute_advantages_and_returns(batch)
         self.online_dispatch.append(
             {
                 "policy_versions": versions,
@@ -171,29 +135,37 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
         self.logprob_checks.append(check)
         return probabilities, reference
 
-    def build_optimizer(self, model, enable_critic_warmup=False):
-        if enable_critic_warmup:
-            raise NotImplementedError("critic warmup is unsupported")
-        return torch.optim.SGD(
-            model.parameters(),
-            lr=self.cfg.actor.optim.lr,
-            momentum=0.0,
-            weight_decay=0.0,
-        )
-
     def optimizer_step(self):
-        def local(value):
-            return value.to_local() if hasattr(value, "to_local") else value
-
-        before = [local(p.detach()).clone() for p in self.model.parameters()]
-        grads = [local(p.grad) for p in self.model.parameters() if p.grad is not None]
+        canary = None
+        before = None
+        grads = []
+        for parameter in self.model.parameters():
+            if parameter.grad is None:
+                continue
+            local_parameter = (
+                parameter.detach().to_local()
+                if hasattr(parameter, "to_local")
+                else parameter.detach()
+            )
+            local_gradient = (
+                parameter.grad.to_local()
+                if hasattr(parameter.grad, "to_local")
+                else parameter.grad
+            )
+            grads.append(local_gradient)
+            if canary is None:
+                nonzero = local_gradient.reshape(-1).nonzero().flatten()
+                if nonzero.numel():
+                    indices = nonzero[:16]
+                    canary = (local_parameter, indices)
+                    before = local_parameter.reshape(-1)[indices].clone()
         if not grads or not all(bool(torch.isfinite(g).all()) for g in grads):
             raise RuntimeError("online gradients are missing or nonfinite")
+        if canary is None:
+            raise RuntimeError("online gradients contain no nonzero parameter canary")
         result = super().optimizer_step()
-        delta = max(
-            float((local(p.detach()) - old).abs().max())
-            for p, old in zip(self.model.parameters(), before)
-        )
+        parameter, indices = canary
+        delta = float((parameter.detach().reshape(-1)[indices] - before).abs().max())
         if self._alignment_tokens:
             self.logprob_checks.append(
                 {
@@ -211,7 +183,7 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
         self.online_steps.append(
             {
                 "gradient_norm": float(result[0]),
-                "max_parameter_delta": delta,
+                "sampled_parameter_delta": delta,
                 "finite_gradients": True,
                 "gradient_devices": sorted({g.device.type for g in grads}),
                 "gradient_dtypes": sorted({str(g.dtype) for g in grads}),
@@ -244,5 +216,16 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
             "attention_backend": self.model.config._attn_implementation,
             "model_parameter_dtypes": parameter_dtypes,
             "optimizer_parameter_dtypes": optimizer_dtypes,
+            "optimizer": {
+                "name": type(self.optimizer).__name__,
+                "param_groups": [
+                    {
+                        "lr": float(group["lr"]),
+                        "momentum": float(group.get("momentum", 0.0)),
+                        "weight_decay": float(group.get("weight_decay", 0.0)),
+                    }
+                    for group in self.optimizer.param_groups
+                ],
+            },
             "native_training_module": self.run_training.__func__.__module__,
         }

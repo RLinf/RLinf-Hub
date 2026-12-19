@@ -4,7 +4,7 @@
 
 import unittest
 
-from gigpo_math import GiGPOBatch, GiGPOConfig, compute_gigpo, validate_batch
+from gigpo.math import GiGPOBatch, GiGPOConfig, compute_gigpo, validate_batch
 
 
 class PackageImportTests(unittest.TestCase):

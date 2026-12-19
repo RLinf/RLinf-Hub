@@ -4,10 +4,10 @@
 
 import pytest
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime.adapter import compute_gigpo_advantages
-from gigpo_runtime.alfworld import build_alfworld_batch
-from gigpo_runtime.production import merge_rollout_results, to_rollout_result
+from gigpo.math import ContractError
+from gigpo.runtime.adapter import compute_gigpo_advantages
+from gigpo.runtime.alfworld import build_alfworld_batch
+from gigpo.runtime.production import merge_rollout_results, to_rollout_result
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.utils.data_iter_utils import get_iterator_k_split
 
@@ -76,6 +76,8 @@ def test_caps_fail_closed(fault):
 def test_native_multigroup_transport():
     rows, manifest = bounded()
     b, _, cat = build_alfworld_batch(rows, manifest, rollout_step_cap=2)
+    # The production Rollout worker stamps every generated row with the frozen version.
+    b["extra:policy_version"] = torch.zeros(len(b["input_ids"]), dtype=torch.int64)
     a = to_rollout_result(b, cat, 2)
     c = to_rollout_result(b, cat, 2)
     merged = merge_rollout_results([a, c], 2)
@@ -99,7 +101,7 @@ def test_reject_missing_support():
 
 
 def test_real_actor_class_import_and_native_methods():
-    from gigpo_runtime.worker import GiGPOMAFSDPActor
+    from gigpo.runtime.worker import GiGPOMAFSDPActor
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
@@ -108,6 +110,14 @@ def test_real_actor_class_import_and_native_methods():
     assert GiGPOMAFSDPActor.forward_backward_batch is MAFSDPActor.forward_backward_batch
     assert GiGPOMAFSDPActor.training_step is FSDPActor.training_step
     assert GiGPOMAFSDPActor.init_worker is FSDPActor.init_worker
+
+
+def test_native_alfworld_reward_worker_records_compute_rewards_timer():
+    from gigpo.runtime.native_runner import AlfworldRewardWorker
+
+    wrapped = AlfworldRewardWorker.compute_rewards
+    assert wrapped.__name__ == "compute_rewards"
+    assert wrapped.__wrapped__.__name__ == "compute_rewards"
 
 
 def test_selected_production_config_is_resolved_and_policy_only(monkeypatch, tmp_path):
@@ -120,7 +130,7 @@ def test_selected_production_config_is_resolved_and_policy_only(monkeypatch, tmp
     if selected:
         cfg = OmegaConf.load(Path(selected))
     else:
-        from gigpo_runtime.train import load_config
+        from gigpo.scripts.online_alfworld import load_config
 
         # Config contract only: this does not instantiate a model or simulator.
         for name in (

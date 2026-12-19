@@ -5,7 +5,7 @@
 import unittest
 
 import torch
-from gigpo_math import GiGPOConfig, compute_gigpo
+from gigpo.math import GiGPOConfig, compute_gigpo
 
 from .fixtures import golden_batch
 

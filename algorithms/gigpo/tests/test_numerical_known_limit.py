@@ -3,16 +3,15 @@
 """Traceable diagnostic for the accepted source-compatible float32 limit."""
 
 import math
-import os
 import unittest
 
 import torch
-from gigpo_math import GiGPOConfig
-from gigpo_math.core import compute_gigpo
+from gigpo.math import GiGPOConfig
+from gigpo.math.core import compute_gigpo
 
 from .differential_support import independent_result_for_batch
 from .fixtures import make_batch
-from .reference_oracle import CORE_PATH, run_official_reference
+from .reference_oracle import reference_source_available, run_official_reference
 
 
 def extreme_outcome_batch():
@@ -68,9 +67,15 @@ class NumericalKnownLimitTests(unittest.TestCase):
         self.assertTrue(math.isinf(source_std))
         self.assertEqual(hub.episode_advantage.tolist(), [0.0, -0.0])
 
-        if os.path.isfile(CORE_PATH):
-            official, _ = run_official_reference(batch, config)
-            self.assertEqual(official.episode_advantage.tolist(), [0.0, -0.0])
+    def test_official_extreme_finite_source_limit(self):
+        if not reference_source_available():
+            raise unittest.SkipTest("optional pinned GiGPO reference unavailable")
+        batch = extreme_outcome_batch()
+        config = GiGPOConfig(
+            normalization_mode="mean_std_norm", epsilon=1e-6, step_advantage_weight=0.0
+        )
+        official, _ = run_official_reference(batch, config)
+        self.assertEqual(official.episode_advantage.tolist(), [0.0, -0.0])
 
 
 if __name__ == "__main__":

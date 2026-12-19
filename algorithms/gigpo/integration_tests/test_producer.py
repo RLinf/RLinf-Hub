@@ -4,10 +4,10 @@
 
 import pytest
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime import register
-from gigpo_runtime.adapter import compute_gigpo_advantages
-from gigpo_runtime.producer import MetadataProducer, export_core_batch
+from gigpo.math import ContractError
+from gigpo.runtime import register
+from gigpo.runtime.adapter import compute_gigpo_advantages
+from gigpo.runtime.producer import MetadataProducer, export_core_batch
 from rlinf.algorithms.registry import calculate_adv_and_returns
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 
@@ -142,7 +142,7 @@ def test_lifecycle_rejects_invalid_events(kind):
 
 @pytest.mark.parametrize("unequal", [False, True])
 def test_producer_math_oracle_and_alignment(unequal):
-    from gigpo_math import GiGPOConfig, compute_gigpo
+    from gigpo.math import GiGPOConfig, compute_gigpo
     from tests.differential_support import independent_result_for_batch
     from tests.fixtures import make_batch
 

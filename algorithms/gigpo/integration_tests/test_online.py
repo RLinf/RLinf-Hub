@@ -4,9 +4,9 @@
 
 import pytest
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime.adapter import compute_gigpo_advantages
-from gigpo_runtime.alfworld import build_alfworld_batch
+from gigpo.math import ContractError
+from gigpo.runtime.adapter import compute_gigpo_advantages
+from gigpo.runtime.alfworld import build_alfworld_batch
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 
 
@@ -172,7 +172,7 @@ def test_mixed_success_and_failed_action_batch_preserves_policy_evidence():
     assert batch["rollout_logprobs"][0].tolist() == [0.0, 0.0, -0.5, 0.0]
     assert not batch["extra:response_format_valid"][0]
     assert catalog["projected_actions"][0] == projected[0]
-    from gigpo_runtime.production import to_rollout_result
+    from gigpo.runtime.production import to_rollout_result
 
     result = to_rollout_result(batch, catalog, 2)
     transported = result.to_actor_batch()
@@ -187,7 +187,7 @@ def test_mixed_success_and_failed_action_batch_preserves_policy_evidence():
 
 def test_explicit_empty_projection_is_distinct_from_legacy_action_string():
     from agent_system.environments.env_package.alfworld import alfworld_projection
-    from gigpo_runtime.producer import MetadataProducer, ObservedAction
+    from gigpo.runtime.producer import MetadataProducer, ObservedAction
 
     projected, valid = alfworld_projection(
         ["<think>reason</think><action></action>"], [[]]
@@ -233,7 +233,7 @@ def test_invalid_response_tokens_receive_native_policy_gradient():
 
 
 def test_worker_failure_is_observed_before_channel_receive():
-    from gigpo_runtime.train import wait_worker_result
+    from gigpo.scripts.online_alfworld import wait_worker_result
 
     class Failed:
         def done(self):
@@ -247,7 +247,7 @@ def test_worker_failure_is_observed_before_channel_receive():
 
 
 def test_worker_wait_is_bounded():
-    from gigpo_runtime.train import wait_worker_result
+    from gigpo.scripts.online_alfworld import wait_worker_result
 
     class Hung:
         def done(self):
@@ -258,7 +258,7 @@ def test_worker_wait_is_bounded():
 
 
 def test_serialized_worker_failure_is_raised_with_original_traceback():
-    from gigpo_runtime.train import raise_worker_failure
+    from gigpo.scripts.online_alfworld import raise_worker_failure
 
     envelope = {
         "__gigpo_worker_error__": True,
@@ -272,7 +272,7 @@ def test_serialized_worker_failure_is_raised_with_original_traceback():
 
 
 def test_actor_phase_failure_is_raised_without_dashboard_dependency():
-    from gigpo_runtime.train import wait_phase
+    from gigpo.scripts.online_alfworld import wait_phase
 
     class Failed:
         def wait(self):
@@ -303,7 +303,7 @@ def test_online_config_selects_supported_torch_logprob_path():
 
 
 def test_bounded_natural_failure_preserves_lost_evidence_through_dispatch():
-    from gigpo_runtime import register
+    from gigpo.runtime import register
     from rlinf.algorithms.registry import calculate_adv_and_returns
 
     rows, manifest = bounded()

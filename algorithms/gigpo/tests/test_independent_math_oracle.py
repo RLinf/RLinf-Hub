@@ -4,8 +4,8 @@
 
 import unittest
 
-from gigpo_math import GiGPOConfig
-from gigpo_math.core import compute_gigpo
+from gigpo.math import GiGPOConfig
+from gigpo.math.core import compute_gigpo
 
 from .differential_support import assert_outputs_close, independent_result_for_batch
 from .fixtures import golden_batch

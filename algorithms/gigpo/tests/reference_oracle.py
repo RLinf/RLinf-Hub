@@ -8,6 +8,7 @@ NumPy/PyTorch. No source extraction or formula reimplementation occurs here.
 """
 
 import hashlib
+import importlib
 import importlib.util
 import io
 import os
@@ -18,10 +19,51 @@ from dataclasses import dataclass
 
 import torch
 
-WORKSPACE = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
-GIGPO_REPO = os.path.join(WORKSPACE, "repos", "GiGPO")
-CORE_PATH = os.path.join(GIGPO_REPO, "gigpo", "core_gigpo.py")
+
+def reference_core_path(reference_root=None):
+    """Resolve the pinned source from an explicit root or portable checkout."""
+    from pathlib import Path
+
+    configured = reference_root or os.environ.get("GIGPO_REFERENCE_ROOT")
+    if configured:
+        return str(Path(configured).expanduser().resolve() / "gigpo/core_gigpo.py")
+    path = Path(__file__).resolve()
+    for parent in path.parents:
+        candidate = parent / "repos/GiGPO/gigpo/core_gigpo.py"
+        if candidate.is_file():
+            return str(candidate)
+    project_root = path.parents[5] if len(path.parents) > 5 else path.parents[-1]
+    return str(project_root / "repos/GiGPO/gigpo/core_gigpo.py")
+
+
+CORE_PATH = reference_core_path()
 EXPECTED_SHA256 = "fa709b91baf2331c4857fee32a249c4ca8d8d69e864d1e71f08730cc8c5cc456"
+
+
+def reference_source_available(
+    path=CORE_PATH, required=None, dependencies=("numpy", "torch")
+):
+    """Check optional parity availability, failing when explicitly required."""
+    if required is None:
+        required = os.environ.get("GIGPO_REQUIRE_REFERENCE_PARITY") == "1"
+    problem = None
+    if not os.path.isfile(path):
+        problem = (
+            f"pinned GiGPO source is absent at {path}; "
+            "set GIGPO_REFERENCE_ROOT to the checkout root"
+        )
+    else:
+        for dependency in dependencies:
+            try:
+                importlib.import_module(dependency)
+            except ImportError as exc:
+                problem = f"reference dependency {dependency} is unavailable: {exc}"
+                break
+    if problem is None:
+        return True
+    if required:
+        raise RuntimeError("reference parity was explicitly enabled, but " + problem)
+    return False
 
 
 @dataclass(frozen=True)
@@ -45,8 +87,6 @@ def verify_source_sha256():
 
 def _load_official_module():
     verify_source_sha256()
-    # Disable bytecode output into the upstream checkout.
-    sys.dont_write_bytecode = True
     module_name = "phase_1_5_pinned_gigpo_core"
     existing = sys.modules.get(module_name)
     if existing is not None:
@@ -55,6 +95,8 @@ def _load_official_module():
     # This shim replaces only a type import. The source functions do not use
     # DataProto at runtime; the return helper accepts the documented fields on
     # a batch-like object. Preserve any caller's existing `verl` module.
+    previous_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     previous_verl = sys.modules.get("verl")
     verl_stub = types.ModuleType("verl")
     verl_stub.DataProto = type("DataProto", (), {})
@@ -68,6 +110,7 @@ def _load_official_module():
         sys.modules.pop(module_name, None)
         raise
     finally:
+        sys.dont_write_bytecode = previous_bytecode
         if previous_verl is None:
             sys.modules.pop("verl", None)
         else:

@@ -7,14 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime.adapter import build_math_batch
-from gigpo_runtime.estimator import (
-    advantage_evidence,
+from gigpo.math import ContractError
+from gigpo.runtime.adapter import build_math_batch
+from gigpo.runtime.estimator import (
     configure_estimator,
     estimator_batch,
-    step_evidence,
 )
+from gigpo.scripts.estimator_evidence import advantage_evidence, step_evidence
 from omegaconf import OmegaConf
 from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
@@ -124,7 +123,7 @@ def test_missing_rank_step_and_shrinking_history_are_rejected():
 def test_grpo_comparison_config_composes_the_same_training_recipe():
     from pathlib import Path
 
-    from gigpo_runtime.train import load_config
+    from gigpo.scripts.online_alfworld import load_config
 
     root = Path(__file__).parents[1] / "configs"
     gigpo = load_config(str(root / "online_alfworld.yaml"))
@@ -138,3 +137,75 @@ def test_grpo_comparison_config_composes_the_same_training_recipe():
     for key in gigpo.algorithm:
         if key != "adv_type":
             assert gigpo.algorithm[key] == grpo.algorithm[key]
+
+
+@pytest.mark.parametrize("coefficient", [0.0, 0.1, 0.7])
+@pytest.mark.parametrize("counts", [(1, 0, 0, 0, 0, 0, 0, 0), (2, 1, 0, 3, 1, 0, 2, 0)])
+def test_online_actor_shapes_grpo_once(coefficient, counts):
+    """Real subclass chain; independent expected returns and sample std."""
+    import copy
+    import math
+
+    from gigpo.scripts.online_actor import GiGPOOnlineActor
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "grpo_dynamic",
+                "advantage_mode": "trajectory",
+                "group_size": 4,
+            }
+        }
+    )
+    raw = [10.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0]
+    trajectory_ids = list(range(8)) * 3
+    penalties = [
+        coefficient if turn < counts[trajectory] else 0.0
+        for turn in range(3)
+        for trajectory in range(8)
+    ]
+    batch = {
+        "rewards": torch.tensor(raw * 3),
+        "idx_to_traj": trajectory_ids,
+        "response_mask": [torch.tensor([False, True])] * 24,
+        "extra:invalid_action_penalty": torch.tensor(penalties),
+        "extra:policy_version": torch.zeros(24, dtype=torch.int64),
+        "is_end": torch.tensor([False] * 16 + [True] * 8),
+    }
+    original = copy.deepcopy(batch)
+    actor = object.__new__(GiGPOOnlineActor)
+    actor.cfg = cfg
+    actor.optimizer_steps = 0
+    actor.online_dispatch = []
+    actor.task_type = "reasoning"
+    actor.reinpp_kl_beta = 0.0
+    actor.kl_penalty_type = "low_var_kl"
+    actor._timer_metrics = {}
+    actor.torch_platform = torch.get_device_module("cpu")
+    result = actor.compute_advantages_and_returns(batch)
+    shaped = [reward - coefficient * count for reward, count in zip(raw, counts)]
+    expected = []
+    for start in (0, 4):
+        group = shaped[start : start + 4]
+        mean = sum(group) / 4
+        std = math.sqrt(sum((value - mean) ** 2 for value in group) / 3)
+        expected.extend((value - mean) / (std + 1e-6) for value in group)
+    assert result["rewards"].tolist() == pytest.approx(shaped * 3, abs=1e-6)
+    actual = [float(row[1]) for row in result["advantages"]]
+    assert actual == pytest.approx(expected * 3, abs=1e-6)
+    assert actor.online_dispatch[0]["joint_advantage"] == pytest.approx(
+        expected * 3, abs=1e-6
+    )
+    assert torch.equal(batch["rewards"], original["rewards"])
+    assert torch.equal(result["is_end"], original["is_end"])
+    if coefficient == 0.1 and counts[0] == 1:
+        assert result["rewards"][0].item() == pytest.approx(9.9)
+        assert actual[0] == pytest.approx(0.8572998046875, abs=1e-6)
+
+
+def test_gigpo_shaping_remains_owned_by_math_adapter():
+    batch = {
+        "rewards": torch.tensor([10.0]),
+        "extra:invalid_action_penalty": torch.tensor([0.1]),
+    }
+    assert estimator_batch(batch, {"adv_type": "gigpo"}) is batch

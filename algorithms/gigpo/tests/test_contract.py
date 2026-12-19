@@ -6,7 +6,7 @@ import unittest
 from dataclasses import replace
 
 import torch
-from gigpo_math.contract import (
+from gigpo.math.contract import (
     ContractError,
     GiGPOConfig,
     validate_batch,
@@ -56,7 +56,7 @@ class ContractValidationTests(unittest.TestCase):
             "masks": tuple(mask.clone() for mask in batch.response_masks),
         }
         self.assertTrue(validate_batch(batch, config))
-        from gigpo_math.core import compute_gigpo
+        from gigpo.math.core import compute_gigpo
 
         compute_gigpo(batch, config)
         self.assertTrue(torch.equal(batch.episode_outcome, before["outcome"]))

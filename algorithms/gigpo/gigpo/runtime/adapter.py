@@ -2,11 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validated pre-pack TokenRows bridge to the unchanged CPU mathematical core."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from rlinf.data.schema.actor_batch import TokenRows
+
 from collections.abc import Mapping
 from typing import Any
 
 import torch
-from gigpo_math import (
+
+from gigpo.math import (
     ContractError,
     EpisodeManifest,
     GiGPOBatch,
@@ -16,11 +26,7 @@ from gigpo_math import (
     validate_batch,
 )
 
-
-def require(condition: bool, message: str) -> None:
-    """Reject invalid integration inputs before mathematical computation."""
-    if not condition:
-        raise ContractError(message)
+from .validation import require
 
 
 def vector(value: Any, dtype: torch.dtype, n: int, name: str) -> torch.Tensor:
@@ -28,23 +34,23 @@ def vector(value: Any, dtype: torch.dtype, n: int, name: str) -> torch.Tensor:
     require(isinstance(value, torch.Tensor), name + " must be a tensor")
     require(
         value.dtype == dtype and value.ndim == 1 and value.numel() == n,
-        name + " has invalid dtype or row alignment",
+        f"{name} expected {dtype} vector of length {n}; got dtype={value.dtype}, shape={tuple(value.shape)}",
     )
     return value.detach().to("cpu").clone()
 
 
 def build_math_batch(
-    rewards,
-    loss_mask,
-    group_size,
-    idx_to_traj,
-    extra_fields,
-    prompt_lengths,
-    is_end,
-    gamma,
-    algorithm_cfg,
-    **kwargs,
-):
+    rewards: torch.Tensor,
+    loss_mask: TokenRows,
+    group_size: int,
+    idx_to_traj: Sequence[int],
+    extra_fields: Mapping[str, torch.Tensor],
+    prompt_lengths: torch.Tensor,
+    is_end: torch.Tensor,
+    gamma: float,
+    algorithm_cfg: Mapping[str, Any],
+    **kwargs: Any,
+) -> tuple[GiGPOBatch, GiGPOConfig]:
     """Build a checked batch using an independently owned, full manifest table.
 
     Manifest v1 is int64 [N,E,3]; opt-in v2 is [N,E,4] with declared cap. Both are identical on every row.
@@ -56,7 +62,10 @@ def build_math_batch(
     """
     require(isinstance(algorithm_cfg, Mapping), "algorithm_cfg must be a mapping")
     require(isinstance(extra_fields, Mapping), "extra_fields must be a mapping")
-    require(type(group_size) is int and group_size > 1, "group_size must exceed one")
+    require(
+        type(group_size) is int and group_size > 1,
+        f"group_size must exceed one; got {group_size!r}",
+    )
     require(
         isinstance(loss_mask, list) and len(loss_mask) > 0,
         "loss_mask must be nonempty TokenRows",
@@ -138,14 +147,11 @@ def build_math_batch(
     # Match pinned GiGPO while retaining the core contract that every turn in
     # one episode carries one identical episode outcome. Aggregate the final-
     # token penalties per episode; keep the step penalty row-local.
-    episode_penalty = torch.zeros(n, dtype=torch.float32)
-    for i, trajectory in enumerate(idx_to_traj):
-        episode_penalty[i] = penalty[
-            torch.tensor(
-                [j for j, other in enumerate(idx_to_traj) if other == trajectory],
-                dtype=torch.long,
-            )
-        ].sum()
+    trajectory_ids = torch.as_tensor(idx_to_traj, dtype=torch.int64)
+    _, inverse = torch.unique(trajectory_ids, sorted=True, return_inverse=True)
+    episode_totals = torch.zeros(int(inverse.max()) + 1, dtype=torch.float32)
+    episode_totals.index_add_(0, inverse, penalty)
+    episode_penalty = episode_totals[inverse]
     outcome = raw_outcome - episode_penalty
     step = raw_step - penalty
     turn = vector(extra_fields.get("turn_index"), torch.int64, n, "turn_index")
@@ -160,15 +166,23 @@ def build_math_batch(
         extra_fields.get("termination_code"), torch.int64, n, "termination_code"
     )
     table = extra_fields.get("gigpo_manifest")
-    require(
+    expected_width = 3 if version == 1 else 4
+    actual_shape = tuple(table.shape) if isinstance(table, torch.Tensor) else None
+    actual_dtype = (
+        str(table.dtype) if isinstance(table, torch.Tensor) else type(table).__name__
+    )
+    if not (
         isinstance(table, torch.Tensor)
         and table.dtype == torch.int64
         and table.ndim == 3
         and table.shape[0] == n
-        and table.shape[2] == (3 if version == 1 else 4)
-        and table.shape[1] > 0,
-        "gigpo_manifest must be int64 [N,E,3]",
-    )
+        and table.shape[2] == expected_width
+        and table.shape[1] > 0
+    ):
+        raise ContractError(
+            f"gigpo_manifest expected int64 [N,E,{expected_width}] with N={n}; "
+            f"got dtype={actual_dtype}, shape={actual_shape}"
+        )
     table = table.detach().to("cpu").clone()
     require(
         torch.equal(table, table[0].unsqueeze(0).expand_as(table)),
@@ -283,17 +297,17 @@ def build_math_batch(
 
 
 def compute_gigpo_advantages(
-    rewards,
-    loss_mask,
-    group_size,
-    idx_to_traj,
-    extra_fields,
-    prompt_lengths,
-    is_end,
-    gamma,
-    algorithm_cfg,
-    **kwargs,
-):
+    rewards: torch.Tensor,
+    loss_mask: TokenRows,
+    group_size: int,
+    idx_to_traj: Sequence[int],
+    extra_fields: Mapping[str, torch.Tensor],
+    prompt_lengths: torch.Tensor,
+    is_end: torch.Tensor,
+    gamma: float,
+    algorithm_cfg: Mapping[str, Any],
+    **kwargs: Any,
+) -> tuple[TokenRows, None]:
     """Return CPU float32 TokenRows and None for the critic-free FSDP caller.
 
     No loss-mask positions are shifted. Core FSDP accepts CPU output and calls

@@ -2,27 +2,202 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scheduler-managed HF/ALFWorld rollout owner for the FSDP integration."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from typing import Any
+
+    from rlinf.scheduler import Channel
+
 import json
-import os
 import threading
 import time
 import traceback
 from pathlib import Path
 
 from rlinf.scheduler import Worker
+from rlinf.utils.utils import clear_memory
+
+from .seeds import derive_environment_seed
+from .sync_diagnostics import emit_sync_event as _emit_sync_event
+from .sync_diagnostics import install_collective_observers, summarize_tensors
+
+
+def _sync_event(stage: str, **fields) -> None:
+    """Emit best-effort JSON diagnostics without changing sync behavior."""
+    _emit_sync_event("rollout", stage, **fields)
 
 
 class GiGPOAlfworldRolloutWorker(Worker):
     def __init__(self, cfg):
-        from .production import require_sampling_temperature
+        from .production import require_sampling_distribution
 
-        require_sampling_temperature(cfg.algorithm)
+        require_sampling_distribution(cfg.algorithm)
         super().__init__()
         self.cfg = cfg
         self._policy_lock = threading.RLock()
         self._policy_model = None
         self._tokenizer = None
         self.policy_version = 0
+        self._pending_policy_version = None
+        self._policy_ready = True
+        self._last_sync_receipt = None
+
+    def init_worker(self) -> None:
+        """Initialize the HF sampler before native Runner starts the Actor."""
+        _sync_event(
+            "rollout_init_begin", worker=str(getattr(self, "worker_address", None))
+        )
+        self._ensure_policy()
+        _sync_event(
+            "rollout_init_complete",
+            worker=str(getattr(self, "worker_address", None)),
+            rank=getattr(self, "_rank", None),
+            world_size=getattr(self, "_world_size", None),
+        )
+
+    def prepare_policy_version(self, version: int) -> None:
+        """Bind the next native transfer to the Actor's completed update count."""
+        if type(version) is not int or version < self.policy_version:
+            raise ValueError(
+                f"expected policy version >= {self.policy_version}, got {version!r}"
+            )
+        self._pending_policy_version = version
+
+    def sync_model_from_actor(self) -> dict:
+        """Receive the pinned Actor's buckets without a driver state-dict copy."""
+        from .weight_sync import apply_actor_buckets
+
+        with self._policy_lock:
+            if self._pending_policy_version is None:
+                raise RuntimeError("prepare_policy_version must precede weight sync")
+            self._policy_ready = False
+            self._ensure_policy()
+
+            def buckets() -> Iterator[dict[str, Any]]:
+                group = self.cfg.actor.group_name
+                worker = str(getattr(self, "worker_address", None))
+                install_collective_observers(self, "rollout")
+                _sync_event(
+                    "recv_begin",
+                    group=group,
+                    src_rank=0,
+                    worker=worker,
+                    rank=getattr(self, "_rank", None),
+                    world_size=getattr(self, "_world_size", None),
+                )
+                try:
+                    first = self.recv(group, 0)
+                except BaseException as exc:
+                    _sync_event(
+                        "recv_error",
+                        group=group,
+                        src_rank=0,
+                        error=repr(exc),
+                        traceback=traceback.format_exc(),
+                    )
+                    raise
+                _sync_event("recv_return", group=group, src_rank=0)
+                length = first.get("bucket_length", 1)
+                count = int(length.item()) if hasattr(length, "item") else length
+                _sync_event(
+                    "bucket_received",
+                    index=0,
+                    bucket_count=count,
+                    **summarize_tensors(first),
+                )
+                yield first
+                if type(count) is not int or count < 1:
+                    raise ValueError(f"expected positive bucket count, got {count!r}")
+                for _ in range(count - 1):
+                    index = _ + 1
+                    _sync_event(
+                        "recv_begin",
+                        group=group,
+                        src_rank=0,
+                        bucket_index=index,
+                        worker=worker,
+                    )
+                    try:
+                        bucket = self.recv(group, 0)
+                    except BaseException as exc:
+                        _sync_event(
+                            "recv_error",
+                            group=group,
+                            src_rank=0,
+                            bucket_index=index,
+                            error=repr(exc),
+                            traceback=traceback.format_exc(),
+                        )
+                        raise
+                    _sync_event(
+                        "recv_return", group=group, src_rank=0, bucket_index=index
+                    )
+                    _sync_event(
+                        "bucket_received", index=index, **summarize_tensors(bucket)
+                    )
+                    yield bucket
+
+            _sync_event(
+                "model_load_begin", target_tensors=len(self._policy_model.state_dict())
+            )
+            receipt = apply_actor_buckets(self._policy_model, buckets())
+            _sync_event("model_load_complete", **receipt)
+            self.policy_version = self._pending_policy_version
+            self._pending_policy_version = None
+            self._policy_ready = True
+            self._last_sync_receipt = {
+                "status": "PASS",
+                "policy_version": self.policy_version,
+                "rollout_precision": self._precision,
+                "transport": "native FSDP Actor buckets",
+                **receipt,
+            }
+            return self._last_sync_receipt
+
+    def sync_evidence(self) -> dict:
+        """Return the most recent completed native weight-transfer receipt."""
+        if self._last_sync_receipt is None:
+            raise RuntimeError("expected a completed native weight transfer")
+        return dict(self._last_sync_receipt)
+
+    def onload_kv_cudagraph(self) -> None:
+        """HF creates per-call KV caches; keep only the synchronized weights."""
+        self._ensure_policy()
+
+    def stop(self) -> None:
+        """Release the sampler at native Runner completion."""
+        self.release_policy()
+
+    @Worker.timer("rollout")
+    def rollout(self, input_channel: Channel, output_channel: Channel) -> dict:
+        """Collect complete ALFWorld groups for the native ReasoningRunner."""
+        from .native_runner import AlfworldGroupRequest
+
+        summaries = []
+        for _ in range(int(self.cfg.data.rollout_batch_size)):
+            request = input_channel.get()
+            if not isinstance(request, AlfworldGroupRequest):
+                raise TypeError(
+                    f"expected AlfworldGroupRequest, got {type(request).__name__}"
+                )
+            if request.gamefile != self.cfg.gigpo.gamefile:
+                raise ValueError(
+                    f"expected gamefile {self.cfg.gigpo.gamefile}, got {request.gamefile}"
+                )
+            if request.policy_version != self.policy_version:
+                raise RuntimeError(
+                    f"expected synchronized policy version {request.policy_version}, got {self.policy_version}"
+                )
+            summaries.append(
+                self.collect(
+                    output_channel, request.output_dir, request.step_cap, request.seed
+                )
+            )
+        return {"groups": len(summaries), "rows": sum(s["rows"] for s in summaries)}
 
     def _ensure_policy(self):
         if self._policy_model is None:
@@ -32,7 +207,6 @@ class GiGPOAlfworldRolloutWorker(Worker):
 
             from .production import resolve_rollout_precision
 
-            torch.set_num_threads(self.cfg.gigpo.get("cpu_threads", 1))
             path = self.cfg.actor.model.model_path
             self._precision = resolve_rollout_precision(self.cfg)
             dtype = torch.float32 if self._precision == "fp32" else torch.bfloat16
@@ -44,79 +218,56 @@ class GiGPOAlfworldRolloutWorker(Worker):
                 attn_implementation=resolve_attn_implementation(),
                 torch_dtype=dtype,
             ).eval()
-            self._policy_model.to(
-                torch.device(self.cfg.gigpo.get("rollout_device", "cpu"))
+            requested_device = self.cfg.gigpo.get("rollout_device", "cpu")
+            device = (
+                self.torch_platform.current_device()
+                if requested_device == "auto"
+                else torch.device(requested_device)
             )
+            self._policy_model.to(device)
 
-    def precision(self):
+    def precision(self) -> str:
         """Report the sampling dtype that produced the recorded behavior logprobs."""
         self._ensure_policy()
         return self._precision
 
-    def release_policy(self):
+    def release_policy(self) -> None:
         """Release rollout weights before starting a colocated training Actor."""
-        import gc
-
         with self._policy_lock:
             self._policy_model = None
-            gc.collect()
-            if self.torch_platform.is_available():
-                self.torch_platform.empty_cache()
+            if self.policy_version > 0:
+                self._policy_ready = False
+            clear_memory(sync=False)
 
-    def load_policy(self, state_dict, version):
-        import torch
-
-        try:
-            if type(version) is not int or version < 0:
-                raise ValueError("explicit policy version required")
-            with self._policy_lock:
-                self._ensure_policy()
-                self._policy_model.load_state_dict(state_dict, strict=True)
-                actual = self._policy_model.state_dict()
-                # The transfer is exact in its own dtype; storage may be narrower.
-                if set(actual) != set(state_dict) or any(
-                    not torch.equal(actual[k].cpu(), v.to(actual[k].dtype).cpu())
-                    for k, v in state_dict.items()
-                ):
-                    raise RuntimeError("rollout weight transfer mismatch")
-                self.policy_version = version
-                return {
-                    "status": "PASS",
-                    "policy_version": version,
-                    "state_tensors": len(actual),
-                    "rollout_precision": self._precision,
-                    "max_weight_error": 0.0,
-                }
-        # Preserve arbitrary remote failures in the diagnostic envelope.
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "__gigpo_phase_error__": True,
-                "stage": "policy_sync",
-                "exception_type": type(exc).__name__,
-                "message": str(exc),
-                "traceback": traceback.format_exc(),
-            }
-
-    def collect(self, channel, output_dir, step_cap=None, seed_offset=0):
+    def collect(
+        self,
+        channel: Channel,
+        output_dir: str | Path,
+        step_cap: int | None = None,
+        seed_offset: int = 0,
+    ) -> dict[str, Any]:
         with self._policy_lock:
+            if not self._policy_ready:
+                raise RuntimeError(
+                    "sampling requires a complete successful weight transfer"
+                )
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=False)
             try:
                 return self._collect(channel, output_dir, step_cap, seed_offset)
             # Preserve arbitrary remote failures in the diagnostic envelope.
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
+                out = Path(output_dir)
                 error = {
-                    "type": "GiGPOWorkerFailure",
                     "exception_type": type(exc).__name__,
                     "message": str(exc),
                     "traceback": traceback.format_exc(),
-                    "output_dir": str(output_dir),
+                    "output_dir": str(out),
                 }
-                out = Path(output_dir)
-                out.mkdir(parents=True, exist_ok=True)
                 (out / "worker_error.json").write_text(
                     json.dumps(error, indent=2) + "\n"
                 )
-                channel.put({"__gigpo_worker_error__": True, **error})
-                return {"status": "FAILED", "worker_error": True, "output": str(out)}
+                raise
 
     def _collect(self, channel, output_dir, step_cap, seed_offset):
         import torch
@@ -136,9 +287,7 @@ class GiGPOAlfworldRolloutWorker(Worker):
         )
         from .production import to_rollout_result
 
-        torch.set_num_threads(self.cfg.gigpo.get("cpu_threads", 1))
         out = Path(output_dir)
-        out.mkdir(parents=True, exist_ok=False)
         root = Path(self.cfg.gigpo.root)
         self._ensure_policy()
         tokenizer, model = self._tokenizer, self._policy_model
@@ -162,9 +311,10 @@ class GiGPOAlfworldRolloutWorker(Worker):
         config = out / "environment.yaml"
         config.write_text(yaml.safe_dump(ecfg))
         group_size = int(self.cfg.algorithm.group_size)
+        environment_seed = derive_environment_seed(seed_offset, "environment")
         envs = build_alfworld_envs(
             str(config),
-            seed=0,
+            seed=environment_seed,
             env_num=1,
             group_n=group_size,
             resources_per_worker={"num_cpus": 0.1, "num_gpus": 0},
@@ -205,6 +355,9 @@ class GiGPOAlfworldRolloutWorker(Worker):
             )
             try:
                 rows, manifest = owner.collect()
+                for entry in manifest:
+                    entry["environment_seed"] = environment_seed
+                    entry["group_seed"] = seed_offset
             except Exception as exc:
                 rows = list(owner.records)
                 raw_path = out / "raw_trajectories.jsonl"
@@ -290,6 +443,7 @@ class GiGPOAlfworldRolloutWorker(Worker):
                 "rows": len(rows),
                 "policy_version": self.policy_version,
                 "seed_offset": seed_offset,
+                "environment_seed": environment_seed,
                 "rollout_step_cap": cap,
                 "elapsed_seconds": time.perf_counter() - started,
                 "generation_mode": mode,
@@ -303,7 +457,6 @@ class GiGPOAlfworldRolloutWorker(Worker):
                 "manifest": manifest,
                 "real_model_generated": all(x["model_generated"] for x in rows),
                 "output": str(out),
-                "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
                 "transport": "actual RLinf Channel; native DynamicRolloutResult",
             }
             (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

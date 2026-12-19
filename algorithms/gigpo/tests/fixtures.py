@@ -5,7 +5,7 @@
 import random
 
 import torch
-from gigpo_math.contract import EpisodeManifest, GiGPOBatch, PromptGroupManifest
+from gigpo.math.contract import EpisodeManifest, GiGPOBatch, PromptGroupManifest
 
 
 def make_batch(group_specs, row_order=None):

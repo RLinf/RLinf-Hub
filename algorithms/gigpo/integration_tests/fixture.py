@@ -3,7 +3,7 @@
 """Deterministic navigation producer and independent expected math inputs."""
 
 import torch
-from gigpo_math import EpisodeManifest, GiGPOBatch, GiGPOConfig, PromptGroupManifest
+from gigpo.math import EpisodeManifest, GiGPOBatch, GiGPOConfig, PromptGroupManifest
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
 

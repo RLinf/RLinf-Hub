@@ -3,6 +3,7 @@
 """Actual Core dispatch/loader integration and boundary tests; no Core mocks."""
 
 import copy
+import signal
 import subprocess
 import sys
 from dataclasses import replace
@@ -10,13 +11,27 @@ from pathlib import Path
 
 import pytest
 import torch
-from gigpo_math import ContractError, compute_gigpo
-from gigpo_runtime import register
-from gigpo_runtime.adapter import compute_gigpo_advantages
+from gigpo.math import ContractError, compute_gigpo
+from gigpo.runtime import register
+from gigpo.runtime.adapter import compute_gigpo_advantages
 from rlinf.algorithms.registry import calculate_adv_and_returns, get_advantage_spec
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 
 from .fixture import fixture
+
+
+def test_sigusr1_before_stage_is_recorded_as_startup():
+    from gigpo.scripts.online_alfworld import _raise_worker_failure_signal
+
+    evidence = {}
+    with pytest.raises(RuntimeError, match="stage startup"):
+        _raise_worker_failure_signal(signal.SIGUSR1, evidence, None)
+    assert evidence["worker_signal"] == {
+        "signal": int(signal.SIGUSR1),
+        "stage": "startup",
+        "remote_error_type": None,
+        "remote_error": None,
+    }
 
 
 def invoke(batch, cfg):
@@ -76,7 +91,7 @@ def test_group_locality():
 def test_real_registration_dispatch_and_fresh_process(monkeypatch):
     from rlinf.scheduler.cluster.utils import load_user_extension_module
 
-    monkeypatch.setenv("RLINF_EXT_MODULE", "gigpo_runtime")
+    monkeypatch.setenv("RLINF_EXT_MODULE", "gigpo.runtime")
     load_user_extension_module()
     spec = get_advantage_spec("gigpo")
     assert spec.dynamic and not spec.requires_critic and spec.requires_group_baseline
@@ -104,14 +119,13 @@ def test_real_registration_dispatch_and_fresh_process(monkeypatch):
 
 def test_provenance():
     import rlinf
+    from gigpo.runtime.provenance import verify_rlinf_provenance
     from rlinf.algorithms import registry
 
-    root = Path(__file__).resolve().parents[4]
-    accepted = root / "RLinf-accepted-main"
-    candidate = root / "RLinf-integration-1977"
-    for mod in (rlinf, registry):
-        path = Path(mod.__file__).resolve()
-        assert path.is_relative_to(accepted) or path.is_relative_to(candidate)
+    receipt = verify_rlinf_provenance(rlinf, registry)
+    assert Path(receipt["package_module"]).is_file()
+    assert Path(receipt["worker_module"]).is_file()
+    assert receipt["actual_sha"] is None or len(receipt["actual_sha"]) == 40
 
 
 @pytest.mark.parametrize(

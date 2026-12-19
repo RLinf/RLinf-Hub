@@ -7,7 +7,7 @@ import random
 from dataclasses import replace
 
 import torch
-from gigpo_math import GiGPOConfig
+from gigpo.math import GiGPOConfig
 
 from .fixtures import seeded_batch
 from .independent_math_oracle import compute_independent_gigpo

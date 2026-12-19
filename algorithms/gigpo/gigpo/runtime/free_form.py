@@ -5,16 +5,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 from typing import Any
 
 import torch
-from gigpo_math import ContractError
 
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ContractError(message)
+from .config import DEFAULT_MAX_NEW_TOKENS
+from .seeds import isolated_torch_rng
+from .validation import require as _require
 
 
 class FreeFormCausalPolicy:
@@ -26,7 +23,11 @@ class FreeFormCausalPolicy:
         self.use_chat_template = use_chat_template
 
     def respond(
-        self, prompt: str, *, seed: int = 0, max_new_tokens: int = 128
+        self,
+        prompt: str,
+        *,
+        seed: int = 0,
+        max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     ) -> dict[str, Any]:
         _require(isinstance(prompt, str), "prompt must be text")
         _require(
@@ -50,9 +51,8 @@ class FreeFormCausalPolicy:
             )
         _require(prompt_ids, "prompt tokenization is empty")
         device = next(self.model.parameters()).device
-        torch.manual_seed(seed)
         inputs = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-        with torch.inference_mode():
+        with isolated_torch_rng(seed, device), torch.inference_mode():
             generated = self.model.generate(
                 input_ids=inputs,
                 attention_mask=torch.ones_like(inputs),
@@ -94,62 +94,3 @@ class FreeFormCausalPolicy:
             "model_generated": True,
             "generation_mode": "free_form",
         }
-
-
-def token_rows(records: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Validate generic producer records without inspecting action semantics."""
-    _require(isinstance(records, list) and records, "records must be nonempty")
-    rows = []
-    for record in records:
-        _require(isinstance(record, Mapping), "trajectory record must be a mapping")
-        required = (
-            "prompt_token_ids",
-            "response_token_ids",
-            "response_mask",
-            "prompt_group_id",
-            "episode_id",
-            "turn_id",
-            "anchor",
-            "reward",
-        )
-        _require(
-            all(key in record for key in required),
-            "incomplete generic trajectory record",
-        )
-        prompt = tuple(record["prompt_token_ids"])
-        response = tuple(record["response_token_ids"])
-        mask = tuple(record["response_mask"])
-        _require(
-            prompt and response and len(mask) == len(response),
-            "token boundaries and response mask are inconsistent",
-        )
-        _require(
-            all(type(x) is int and x >= 0 for x in prompt + response),
-            "token ids must be nonnegative integers",
-        )
-        _require(all(type(x) is bool for x in mask), "response mask must be boolean")
-        _require(
-            type(record["turn_id"]) is int and type(record["episode_id"]) in (str, int),
-            "episode and turn identities are required",
-        )
-        rows.append(
-            dict(
-                record,
-                prompt_token_ids=prompt,
-                response_token_ids=response,
-                response_mask=mask,
-            )
-        )
-    return rows
-
-
-def make_policy(mode: str | None, model: Any, tokenizer: Any, **kwargs: Any) -> Any:
-    """Select rollout strategy explicitly; free-form is the default reference mode."""
-    selected = mode or "free_form"
-    if selected == "free_form":
-        return FreeFormCausalPolicy(model, tokenizer, **kwargs)
-    if selected == "constrained":
-        from .online import ConstrainedCausalPolicy
-
-        return ConstrainedCausalPolicy(model, tokenizer, **kwargs)
-    raise ContractError("unknown GiGPO rollout mode: " + str(selected))

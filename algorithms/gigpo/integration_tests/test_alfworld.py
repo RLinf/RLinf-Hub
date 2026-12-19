@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from gigpo_math import ContractError
-from gigpo_runtime.alfworld import build_alfworld_batch, canonical_observation
+from gigpo.math import ContractError
+from gigpo.runtime.alfworld import build_alfworld_batch, canonical_observation
 from rlinf.algorithms.registry import calculate_adv_and_returns
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.scheduler.cluster.utils import load_user_extension_module
@@ -75,10 +75,19 @@ def dispatch(batch, config):
 
 def official_reference(batch, config, catalog=None):
     """Actual DataProto and unchanged pinned reference, chronology restored."""
-    from gigpo.core_gigpo import (
-        compute_gigpo_outcome_advantage,
-        compute_step_discounted_returns,
+    from algorithms.gigpo.tests.reference_oracle import (
+        _load_official_module,
+        reference_source_available,
     )
+
+    if not reference_source_available(dependencies=("tensordict", "verl")):
+        pytest.skip(
+            "optional reference source or TensorDict/DataProto dependency unavailable"
+        )
+
+    reference = _load_official_module()
+    compute_gigpo_outcome_advantage = reference.compute_gigpo_outcome_advantage
+    compute_step_discounted_returns = reference.compute_step_discounted_returns
     from tensordict import TensorDict
     from verl import DataProto
 

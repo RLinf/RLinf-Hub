@@ -6,8 +6,8 @@ import unittest
 from dataclasses import replace
 
 import torch
-from gigpo_math import GiGPOConfig
-from gigpo_math.core import compute_gigpo
+from gigpo.math import GiGPOConfig
+from gigpo.math.core import compute_gigpo
 
 from .fixtures import golden_batch
 

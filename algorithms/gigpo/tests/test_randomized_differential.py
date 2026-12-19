@@ -4,7 +4,7 @@
 
 import unittest
 
-from gigpo_math.core import compute_gigpo
+from gigpo.math.core import compute_gigpo
 
 from .differential_support import (
     RANDOM_CASES,

@@ -6,8 +6,8 @@ import math
 import unittest
 
 import torch
-from gigpo_math.contract import GiGPOConfig
-from gigpo_math.core import compute_gigpo
+from gigpo.math.contract import GiGPOConfig
+from gigpo.math.core import compute_gigpo
 
 from .fixtures import golden_batch, make_batch
 

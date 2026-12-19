@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Three-way comparison against the pinned fixed source when available."""
 
-import os
 import unittest
 
-from gigpo_math.core import compute_gigpo
+from gigpo.math.core import compute_gigpo
 
 from .differential_support import (
     RANDOM_CASES,
@@ -13,13 +12,17 @@ from .differential_support import (
     independent_result_for_batch,
     randomized_cases,
 )
-from .reference_oracle import CORE_PATH, run_official_reference, verify_source_sha256
+from .reference_oracle import (
+    reference_source_available,
+    run_official_reference,
+    verify_source_sha256,
+)
 
 
 class OfficialThreeWayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not os.path.isfile(CORE_PATH):
+        if not reference_source_available():
             raise unittest.SkipTest(
                 "requires neighboring repos/GiGPO at the pinned source revision"
             )

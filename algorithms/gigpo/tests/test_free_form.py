@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 import torch
-from gigpo_runtime.free_form import FreeFormCausalPolicy, make_policy, token_rows
+from gigpo.runtime.free_form import FreeFormCausalPolicy
 
 
 class Tokenizer:
@@ -46,32 +46,6 @@ class FreeFormTests(unittest.TestCase):
         self.assertEqual(
             (model.called["temperature"], model.called["top_k"], model.called["top_p"]),
             (1.0, 0, 1.0),
-        )
-
-    def test_generic_rows_do_not_require_action_metadata(self):
-        rows = token_rows(
-            [
-                {
-                    "prompt_token_ids": [1],
-                    "response_token_ids": [2, 9],
-                    "response_mask": [True, True],
-                    "prompt_group_id": "g",
-                    "episode_id": "e",
-                    "turn_id": 0,
-                    "anchor": "raw observation",
-                    "reward": 0.0,
-                }
-            ]
-        )
-        self.assertEqual(rows[0]["anchor"], "raw observation")
-
-    def test_default_factory_is_free_form_and_constrained_is_opt_in(self):
-        model = Model()
-        self.assertIsInstance(
-            make_policy(None, model, Tokenizer()), FreeFormCausalPolicy
-        )
-        self.assertEqual(
-            make_policy("free_form", model, Tokenizer()).__class__, FreeFormCausalPolicy
         )
 
 

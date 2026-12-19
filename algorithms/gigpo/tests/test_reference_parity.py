@@ -7,12 +7,16 @@ import os
 import random
 import unittest
 
-from gigpo_math.contract import GiGPOConfig
-from gigpo_math.core import compute_gigpo
+from gigpo.math.contract import GiGPOConfig
+from gigpo.math.core import compute_gigpo
 
 from .fixtures import golden_batch, make_batch, seeded_batch
 from .parity_utils import components, measure
-from .reference_oracle import CORE_PATH, run_official_reference, verify_source_sha256
+from .reference_oracle import (
+    reference_source_available,
+    run_official_reference,
+    verify_source_sha256,
+)
 
 PARITY_ROWS = []
 PARITY_CASE_NAMES = []
@@ -295,7 +299,7 @@ def deterministic_cases():
 class ReferenceParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not os.path.isfile(CORE_PATH):
+        if not reference_source_available():
             raise unittest.SkipTest(
                 "requires neighboring repos/GiGPO at the pinned source revision"
             )
