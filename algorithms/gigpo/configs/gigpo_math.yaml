@@ -1,0 +1,5 @@
+# Source-first math defaults from the Phase 1.5 validated prototype.
+gamma: 1.0
+normalization_mode: mean_norm
+epsilon: 1.0e-6
+step_advantage_weight: 1.0
