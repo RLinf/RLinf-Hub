@@ -19,6 +19,27 @@ On Windows WHPX with Android 13 AOSP, `test_device_replay` passed with Python 3.
 
 Prepare a Pixel 6 AVD named `AndroidWorldAvd` with the Android 13 (API 33) Google APIs image, not Google Play. AndroidWorld needs root access inside the emulator. Set `ANDROID_HOME` or put `adb` and `emulator` on `PATH`. Use a dedicated AVD: setup changes device time, app data and Wi-Fi settings. Run only one session per device.
 
+### Disable input retries before single-step sampling
+
+The standard install does not apply this patch. Stock android-env 1.2.3 can repeat a tap after a lost response. Install `wheel==0.45.1` in the dedicated environment and run these Bash commands from the repository root. The patch limits tokenized `shell input` commands to one controller attempt and keeps read retries.
+
+```bash
+patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
+(
+  set -e
+  cd "$(mktemp -d)"
+  python -m pip download --no-deps --only-binary=:all: android-env==1.2.3
+  echo '10607529ec73edc9d66fe131b895a3040a4b684fd14486d74fa97f370b5c9110  android_env-1.2.3-py3-none-any.whl' | sha256sum -c -
+  python -m wheel unpack android_env-1.2.3-py3-none-any.whl
+  git -C android_env-1.2.3 -c core.autocrlf=false apply "$patch_file"
+  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.1}.dist-info
+  python -m wheel pack android_env-1.2.3
+  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.1-py3-none-any.whl
+)
+```
+
+Restart sampling processes and verify `1.2.3+rlinf.1` with `python -m pip show android-env`. This build has only passed offline fault injection. To roll back, run `python -m pip install --no-deps --force-reinstall android-env===1.2.3` and restart the processes.
+
 ## Run
 
 Start the prepared AVD headlessly, replay one action and stop the emulator on exit:
@@ -54,7 +75,11 @@ python -m android_world_adapter.vlm_step \
 
 Set `--adb` to the ADB executable, `--console-port` and `--grpc-port` to the emulator ports, `--endpoint` to the full chat completions URL and `--model` to the served model ID. Choose a new `--output` directory for each run. The command saves `before.png`, the model text in `reply.txt` and `after.png` as each stage completes.
 
-The service must accept task text and a PNG data URL in `image_url` (temperature 0, 32 tokens, newline stop). Return HTTP 2xx and a single line of JSON in `choices[0].message.content`: `[x,y]` in integer pixels from the original screenshot's top left. If present, `finish_reason` must be `stop`.
+The service accepts task text and a PNG data URL in `image_url`. The request uses temperature 0 and up to 32 tokens; it does not configure a newline stop. Return HTTP 2xx with one click in `choices[0].message.content`. Bare `[x,y]` is preferred; the decoder also accepts `[[x,y]]`, `[{"x":x,"y":y}]` and `{"type":"click","x":x,"y":y}`. If present, `finish_reason` must be `stop`. By default, coordinates are integer pixels from the screenshot's top left. Pass `--normalized` to request and decode integers from 0 to 999 independently on each axis. The decoder rejects incomplete generations and multiple actions.
+
+The CLI prints the native score after the session closes successfully. `execute_sample` is a separate rollout interface: it returns `SampleResult`, and by default only an independently confirmed miss can receive reward 0. The external driver prepares each task, matches the screenshot to that task state, and filters incomplete or uncertain groups before training.
+
+For single-step training, use `execute_sample(..., accept_native_zero=True)` to keep a native zero after successful execution and evaluation. Zero means the task was incomplete at evaluation time. If you supply `confirm_miss`, it must still confirm the miss. android-env 1.2.3 can silently retry a tap after a timeout. Before collecting training data, prevent retries or reliably detect and exclude affected samples. Discard uncertain results and samples with cleanup failures even if they score 1.
 
 A click alone does not establish success. A Windows Python 3.12 AOSP run with remote Qwen3-Omni executed a click and scored 0. Remote inference over an SSH tunnel is only a development check. Final integration requires the model and Android environment on the same host and remains unverified.
 

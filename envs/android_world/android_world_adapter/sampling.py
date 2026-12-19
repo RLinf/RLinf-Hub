@@ -19,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+import grpc
+from android_env.components.errors import SimulatorError
 from android_world.env.json_action import JSONAction
 
 from android_world_adapter import AndroidWorldSession, Transition
@@ -124,7 +126,12 @@ def decode_action(
 
 def _validate(state, size):
     if (
-        not state.forest.ByteSize()
+        state.forest is None
+        or not state.forest.ByteSize()
+        or state.pixels is None
+        or state.pixels.ndim != 3
+        or state.pixels.shape[2] != 3
+        or state.ui_elements is None
         or state.pixels.shape[1::-1] != size
         or any(
             marker in (element.text or "").lower().replace("’", "'")
@@ -142,15 +149,18 @@ def execute_sample(
     *,
     normalized: bool = False,
     confirm_miss: Callable[[Transition, Transition], bool] | None = None,
+    accept_native_zero: bool = False,
 ) -> SampleResult:
     """Score a prepared, initially unsolved episode matching the inference frame.
 
-    Only task-specific independent evidence of delivery and a stable miss can
-    authorize zero. Never redispatch on uncertainty. Discard on cleanup failure.
+    By default, zero requires independent confirmation. For single-step training,
+    accept_native_zero allows a healthy miss unless a supplied confirm_miss vetoes it.
+    Discard the result on external uncertainty or cleanup failure.
     """
     if output.finish_reason != "stop" or not isinstance(output.text, str):
         return SampleResult("inference_error", output, detail=str(output.finish_reason))
     action = None
+    stage = "precheck"
     try:
         size = tuple(session.env.logical_screen_size)
         state = session.reset()
@@ -161,21 +171,50 @@ def execute_sample(
             action, _ = decode_action(output, size, normalized=normalized)
         except ValueError as exc:
             return SampleResult("model_format_error", output, detail=str(exc))
+        validate_dispatch_state(session, size)
+        stage = "click"
         click = session.step(action.to_android_world())
         if click.action_error:
             return SampleResult(
-                "execution_error", output, action, detail=click.action_error
+                "execution_error", output, action, detail=f"click: {click.action_error}"
             )
         _validate(click.next_observation, size)
+        stage = "wait"
         settled = session.step(JSONAction(action_type="wait"))
         if settled.action_error:
             return SampleResult(
-                "execution_error", output, action, detail=settled.action_error
+                "execution_error",
+                output,
+                action,
+                detail=f"wait: {settled.action_error}",
             )
         _validate(settled.next_observation, size)
+        stage = "evaluate"
         score = session.evaluate()
-        if score == 0 and not (confirm_miss and confirm_miss(click, settled) is True):
-            return SampleResult("unverified_action_outcome", output, action, score)
+        stage = "confirm"
+        if score == 0:
+            if confirm_miss is not None:
+                accept_native_zero = confirm_miss(click, settled) is True
+            if not accept_native_zero:
+                return SampleResult("unverified_action_outcome", output, action, score)
         return SampleResult("scored", output, action, score, score)
     except (OSError, RuntimeError, ValueError) as exc:
-        return SampleResult("environment_error", output, action, detail=str(exc))
+        return SampleResult(
+            "environment_error", output, action, detail=f"{stage}: {exc}"
+        )
+
+
+def validate_dispatch_state(
+    session: AndroidWorldSession, size: tuple[int, int]
+) -> None:
+    """Read and validate the live UI immediately before a pixel click."""
+    current_size = tuple(session.env.logical_screen_size)
+    if current_size != size:
+        raise ValueError("Screen size changed before dispatch")
+    try:
+        state = session.env.get_state(wait_to_stabilize=False)
+    except (SimulatorError, grpc.RpcError) as exc:
+        raise RuntimeError(
+            f"Live Android observation failed ({type(exc).__name__}): {exc}"
+        ) from exc
+    _validate(state, current_size)

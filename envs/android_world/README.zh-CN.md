@@ -19,6 +19,27 @@ export PYTHONPATH="$PWD/envs/android_world"
 
 创建名为 `AndroidWorldAvd` 的 Pixel 6 虚拟设备，选择 Android 13（API 33）的 Google APIs 镜像。AndroidWorld 需要模拟器内的 root 权限，请避开 Google Play 镜像。设置 `ANDROID_HOME`，或将 `adb` 和 `emulator` 加入 `PATH`。任务初始化会更改设备时间、应用数据和 Wi-Fi 状态，请使用专用设备，同一时间只运行一个会话。
 
+### 单步采样前关闭输入重发
+
+普通安装不会应用补丁。原版 android-env 1.2.3 会在响应丢失后重发点击。在专用环境安装 `wheel==0.45.1` 后，从仓库根目录用 Bash 执行以下命令。补丁只让控制器对分词形式的 `shell input` 命令尝试一次，保留只读查询的恢复行为。
+
+```bash
+patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
+(
+  set -e
+  cd "$(mktemp -d)"
+  python -m pip download --no-deps --only-binary=:all: android-env==1.2.3
+  echo '10607529ec73edc9d66fe131b895a3040a4b684fd14486d74fa97f370b5c9110  android_env-1.2.3-py3-none-any.whl' | sha256sum -c -
+  python -m wheel unpack android_env-1.2.3-py3-none-any.whl
+  git -C android_env-1.2.3 -c core.autocrlf=false apply "$patch_file"
+  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.1}.dist-info
+  python -m wheel pack android_env-1.2.3
+  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.1-py3-none-any.whl
+)
+```
+
+重启采样进程，用 `python -m pip show android-env` 确认版本为 `1.2.3+rlinf.1`。此版本仅通过离线通信故障验证。要回滚，请运行 `python -m pip install --no-deps --force-reinstall android-env===1.2.3` 并重启进程。
+
 ## 运行
 
 以下命令无窗口启动已创建的 AVD，回放一个动作，退出时关闭模拟器：
@@ -54,7 +75,11 @@ python -m android_world_adapter.vlm_step \
 
 `--adb` 指向 ADB 可执行文件，`--console-port` 和 `--grpc-port` 指定模拟器端口，`--endpoint` 是完整的聊天补全地址，`--model` 是服务提供的模型 ID。每次为 `--output` 指定不存在的目录。程序按阶段保存点击前截图 `before.png`、模型原文 `reply.txt` 和点击后截图 `after.png`。
 
-服务需接受任务文本和 `image_url` 中的 PNG data URL（温度 0，最多 32 个 token，换行停止）。响应须为 HTTP 2xx，`choices[0].message.content` 须为单行 JSON `[x,y]`，坐标为以原图左上角为原点的整数像素。若提供 `finish_reason`，其值须为 `stop`。
+服务需接受任务文本和 `image_url` 中的 PNG data URL。请求使用温度 0，最多生成 32 个 token，不设置换行停止符。响应需为 HTTP 2xx，`choices[0].message.content` 包含一个点击动作。首选裸数组 `[x,y]`，解码器也接受 `[[x,y]]`、`[{"x":x,"y":y}]` 和 `{"type":"click","x":x,"y":y}`。若响应包含 `finish_reason`，其值必须为 `stop`。默认坐标是原图左上角为原点的整数像素；传入 `--normalized` 后，提示和解码均使用每轴 0 到 999 的整数坐标。解码器会拒绝未完成的生成和多个动作。
+
+CLI 会在会话成功关闭后输出原生分数。`execute_sample` 是独立的 rollout 接口，返回 `SampleResult`；默认只有经过独立证据确认的失败才会获得 0 奖励。外部驱动负责准备每条任务、确认截图对应当前任务状态，并在训练前筛除不完整或结果不确定的组。
+
+单步训练可用 `execute_sample(..., accept_native_zero=True)` 保留正常执行并完成评估后的原生零分。零分表示评估时任务未完成。若传入 `confirm_miss`，仍须通过确认。android-env 1.2.3 可能在超时后静默重发点击。正式采集前须阻止重发或可靠识别并排除受影响的样本。若执行结果不确定或清理失败，即使得分为 1 也要丢弃。
 
 执行点击不代表任务成功。此前 Windows Python 3.12 AOSP 与远端 Qwen3-Omni 联调执行了点击，奖励为 0。SSH 隧道连接远端推理仅用于临时开发验证。正式集成要求模型与 Android 环境同机部署，尚未完成验收。
 

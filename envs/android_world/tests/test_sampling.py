@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import grpc
 import pytest
-
+from android_env.components.simulators.emulator.emulator_simulator import (
+    EmulatorBootError,
+)
 from android_world_adapter import AndroidWorldSession
 from android_world_adapter.sampling import (
     Action,
@@ -21,19 +24,24 @@ from android_world_adapter.sampling import (
     decode_action,
     execute_sample,
 )
+
 from tests.test_session import WifiDevice, WifiTask
 
 
 def test_shared_action_contract_and_legacy_wrappers():
     cases = [
-        ('{"type":"click","x":875,"y":551}', "action_object"),
-        ("[[875,551]]", "nested_pair"),
-        ('[{"x":875,"y":551}]', "xy_object_list"),
-        ("[875,551]", "click"),
+        ('{"type":"click","x":875,"y":551}', "action_object", (420, 470)),
+        ("```json\n[\n  [875, 551]\n]\n```", "fenced_nested_pair", (420, 470)),
+        (
+            '```json\n[\n  {"x": 862, "y": 551}\n]\n```',
+            "fenced_xy_object_list",
+            (413, 470),
+        ),
+        ("[875,551]", "click", (420, 470)),
     ]
-    for raw, encoding in cases:
+    for raw, encoding, point in cases:
         action, actual = decode_action(ModelOutput(raw), (480, 854), normalized=True)
-        assert action == Action("click", 420, 470)
+        assert action == Action("click", *point)
         assert actual == encoding
 
 
@@ -70,10 +78,12 @@ def test_incomplete_generation_is_not_an_action():
     [
         ("normal", "scored", 1),
         ("miss", "unverified_action_outcome", None),
+        ("native_miss", "scored", 0),
         ("verified", "scored", 0),
         ("anr", "environment_error", None),
         ("late_anr", "environment_error", None),
         ("disconnect", "environment_error", None),
+        ("disconnect_wait", "environment_error", None),
         ("truncated", "inference_error", None),
         ("invalid", "model_format_error", None),
     ],
@@ -82,9 +92,11 @@ def test_attribution(phase, status, reward):
     class Device(WifiDevice):
         def execute_action(self, action):
             super().execute_action(action)
-            if phase == "disconnect":
+            if phase == "disconnect" and action.action_type == "click":
                 raise ConnectionError("lost after dispatch")
-            if phase in ("miss", "verified"):
+            if phase == "disconnect_wait" and action.action_type == "wait":
+                raise ConnectionError("lost after dispatch")
+            if phase in ("miss", "native_miss", "verified"):
                 self.wifi = False
             if phase == "anr" or (phase == "late_anr" and action.action_type == "wait"):
                 self.target = "Settings isn’t responding"
@@ -101,9 +113,77 @@ def test_attribution(phase, status, reward):
 
     with AndroidWorldSession(device, WifiTask()) as session:
         result = execute_sample(
-            session, output, confirm_miss=evidence if phase == "verified" else None
+            session,
+            output,
+            confirm_miss=evidence if phase == "verified" else None,
+            accept_native_zero=phase not in ("miss", "verified"),
         )
     assert (result.status, result.reward) == (status, reward)
     assert device.taps == ([] if phase in ("invalid", "truncated") else [(12, 3)])
+    if phase in ("disconnect", "disconnect_wait"):
+        assert result.detail.startswith("click:" if phase == "disconnect" else "wait:")
+    if phase == "native_miss":
+        assert result.native_score == 0 and result.trainable
     if phase == "miss":
         assert result.native_score == 0 and not result.trainable
+
+
+def test_anr_after_cached_reset_stops_before_dispatch():
+    device = WifiDevice()
+    device.logical_screen_size = (16, 8)
+    with AndroidWorldSession(device, WifiTask()) as session:
+        session.reset()
+        device.target = "Settings isn’t responding"
+        result = execute_sample(session, ModelOutput("[12,3]"))
+
+    assert result.status == "environment_error"
+    assert result.reward is None
+    assert result.action == Action("click", 12, 3)
+    assert "precheck" in result.detail
+    assert device.taps == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        EmulatorBootError("emulator reconnection timed out"),
+        grpc.RpcError("screenshot RPC failed after reconnect"),
+    ],
+    ids=["emulator-reconnect-timeout", "screenshot-rpc-retry-failed"],
+)
+def test_precheck_screenshot_failures_return_unscored_sample(failure):
+    class Device(WifiDevice):
+        def __init__(self):
+            super().__init__()
+            self.fail_next_state_read = False
+            self.executed_actions = []
+
+        def get_state(self, wait_to_stabilize=False):
+            if self.fail_next_state_read:
+                self.fail_next_state_read = False
+                raise failure
+            return super().get_state(wait_to_stabilize=wait_to_stabilize)
+
+        def execute_action(self, action):
+            self.executed_actions.append(action.action_type)
+            super().execute_action(action)
+
+    device = Device()
+    device.logical_screen_size = (16, 8)
+    output = ModelOutput("[12,3]")
+
+    with AndroidWorldSession(device, WifiTask()) as session:
+        session.reset()
+        device.fail_next_state_read = True
+        result = execute_sample(session, output)
+
+    assert result.status == "environment_error"
+    assert result.detail.startswith("precheck:")
+    assert type(failure).__name__ in result.detail
+    assert result.output is output
+    assert result.action == Action("click", 12, 3)
+    assert result.native_score is None
+    assert result.reward is None
+    assert not result.trainable
+    assert device.taps == []
+    assert device.executed_actions == []

@@ -26,7 +26,12 @@ from android_world.env.json_action import JSONAction
 from PIL import Image
 
 from android_world_adapter import AndroidWorldSession, Transition
-from android_world_adapter.sampling import InferenceBackend, ModelOutput, decode_action
+from android_world_adapter.sampling import (
+    InferenceBackend,
+    ModelOutput,
+    decode_action,
+    validate_dispatch_state,
+)
 
 
 def parse_click(
@@ -141,6 +146,7 @@ def run_visual_step(
         raise ValueError(f"Unexpected finish_reason: {reason}")
     action, _ = decode_action(model_output, image.size, normalized=normalized)
     action = action.to_android_world()
+    validate_dispatch_state(session, image.size)
     transition = session.step(action)
     Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
     if transition.action_error:

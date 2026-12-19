@@ -19,9 +19,9 @@ import sys
 
 import pytest
 import requests
-
 from android_world_adapter import AndroidWorldSession, SessionFailure, vlm_step
 from android_world_adapter.vlm_step import parse_click
+
 from tests.test_session import WifiDevice, WifiTask
 
 
@@ -180,6 +180,7 @@ def test_normalized_dispatch(monkeypatch, tmp_path, reply, expected):
 
     monkeypatch.setattr(requests, "post", post)
     device = WifiDevice()
+    device.logical_screen_size = (16, 8)
     with AndroidWorldSession(device, WifiTask()) as session:
         state = session.reset()
 
@@ -212,6 +213,7 @@ def test_incomplete_or_multiple_clicks_are_rejected(reply):
 def test_backend_result_controls_dispatch(tmp_path, reason):
     output = tmp_path / "run"
     device = WifiDevice()
+    device.logical_screen_size = (16, 8)
 
     def infer(png, prompt):
         assert png == (output / "before.png").read_bytes()
@@ -251,3 +253,21 @@ def test_sglang_sampling(monkeypatch):
     monkeypatch.setattr(requests, "post", post)
     infer = vlm_step.SGLangBackend("served-model", temperature=0.8, top_p=0.95)
     assert infer(b"image", "tap") == vlm_step.ModelOutput("[867,548]", "length")
+
+
+def test_anr_during_inference_stops_before_dispatch(tmp_path):
+    device = WifiDevice()
+    device.logical_screen_size = (16, 8)
+
+    def infer(png, prompt):
+        device.target = "Settings isn’t responding"
+        return vlm_step.ModelOutput("[15, 0]")
+
+    with AndroidWorldSession(device, WifiTask()) as session:
+        state = session.reset()
+        with pytest.raises(ValueError, match="application error dialog"):
+            vlm_step.run_visual_step(
+                session, state.pixels, "wifi", infer, tmp_path / "run"
+            )
+
+    assert device.taps == []
