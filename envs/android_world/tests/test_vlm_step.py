@@ -145,3 +145,92 @@ def test_close_failure_suppresses_score(monkeypatch, tmp_path, capsys, finish):
     assert isinstance(exc.value.__cause__, OSError)
     assert str(exc.value.__cause__) == "close failed"
     assert "score" not in capsys.readouterr().out
+
+
+def test_coordinate_units_are_explicit():
+    pixels = parse_click("[400, 500]", (480, 854))
+    scaled = parse_click("[400, 500]", (480, 854), normalized=True)
+    assert (pixels.x, pixels.y) == (400, 500)
+    assert (scaled.x, scaled.y) == (192, 427)
+    with pytest.raises(ValueError):
+        parse_click("[856,551]", (480, 854))
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        ("[856,551]", [(13, 4)]),
+        ("```json\n[856,551]\n```", [(13, 4)]),
+        ("```json\n[1000,551]\n```", []),
+        ("[1000,551]", []),
+        ("[-1,551]", []),
+        ("[true,551]", []),
+    ],
+)
+def test_normalized_dispatch(monkeypatch, tmp_path, reply, expected):
+    def post(url, **kwargs):
+        assert "\n" not in kwargs["json"].get("stop", [])
+        assert "0 to 999" in kwargs["json"]["messages"][0]["content"][1]["text"]
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {"choices": [{"message": {"content": reply}}]}
+        ).encode()
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    device = WifiDevice()
+    with AndroidWorldSession(device, WifiTask()) as session:
+        state = session.reset()
+
+        def run():
+            return vlm_step.run_step(
+                session,
+                state.pixels,
+                "wifi",
+                "url",
+                "model",
+                tmp_path / "run",
+                normalized=True,
+            )
+
+        if expected:
+            run()
+        else:
+            with pytest.raises(ValueError, match="Invalid click coordinate"):
+                run()
+        assert device.taps == expected
+
+
+@pytest.mark.parametrize("reply", ["```json\n", "```json\n[1,2]\n[3,4]\n```"])
+def test_incomplete_or_multiple_clicks_are_rejected(reply):
+    with pytest.raises(json.JSONDecodeError):
+        parse_click(reply, (16, 8), normalized=True)
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_backend_result_controls_dispatch(tmp_path, reason):
+    output = tmp_path / "run"
+    device = WifiDevice()
+
+    def infer(png, prompt):
+        assert png == (output / "before.png").read_bytes()
+        assert "wifi" in prompt and "0 to 999" in prompt
+        return "[856,551]", reason
+
+    with AndroidWorldSession(device, WifiTask()) as session:
+        state = session.reset()
+
+        def run():
+            vlm_step.run_visual_step(
+                session, state.pixels, "wifi", infer, output, normalized=True
+            )
+
+        if reason == "stop":
+            run()
+            assert device.taps == [(13, 4)]
+        else:
+            with pytest.raises(ValueError, match="length"):
+                run()
+            assert device.taps == []
+        assert (output / "reply.txt").read_text() == "[856,551]"
