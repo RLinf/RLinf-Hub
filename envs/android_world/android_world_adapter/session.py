@@ -93,10 +93,13 @@ class AndroidWorldSession:
                     and not response.generic.output.strip()
                 ):
                     raise RuntimeError("Empty settings response")
-                if (
-                    list(args) == ["shell", "settings", "get", "global", "wifi_on"]
-                    and response.generic.output.strip() not in (b"0", b"1", b"2", b"3")
-                ):
+                if list(args) == [
+                    "shell",
+                    "settings",
+                    "get",
+                    "global",
+                    "wifi_on",
+                ] and response.generic.output.strip() not in (b"0", b"1", b"2", b"3"):
                     raise RuntimeError("Invalid Wi-Fi state")
                 return response
 

@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from android_world.env.json_action import JSONAction
-
 from android_world_adapter import AndroidWorldSession, SessionFailure
 
 
@@ -236,13 +235,16 @@ def test_scroll_zero_does_not_dispatch():
 
     with AndroidWorldSession(Device(), WifiTask()) as session:
         session.reset()
-        result = session.step(JSONAction(action_type="scroll", index=0, direction="down"))
+        result = session.step(
+            JSONAction(action_type="scroll", index=0, direction="down")
+        )
         assert "index=0" in result.action_error
         assert session.evaluate() == 0.0
 
 
 @pytest.mark.parametrize(
-    "phase", ["reset", "step", "evaluation", "empty", "normal", "ignored", "null", "airplane"]
+    "phase",
+    ["reset", "step", "evaluation", "empty", "normal", "ignored", "null", "airplane"],
 )
 def test_native_wifi_adb_results(phase):
     from android_world.task_evals.single.system import SystemWifiTurnOn

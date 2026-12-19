@@ -21,7 +21,6 @@ from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
 import pytest
-
 from android_world_adapter import launcher
 
 
@@ -180,7 +179,6 @@ def test_device_replay():
     from android_world import registry
     from android_world.env import env_launcher
     from android_world.env.json_action import JSONAction
-
     from android_world_adapter import AndroidWorldSession
 
     tasks = registry.TaskRegistry()
