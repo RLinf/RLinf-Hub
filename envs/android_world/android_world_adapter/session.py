@@ -85,6 +85,10 @@ class AndroidWorldSession:
             execute = controller.execute_adb_call
 
             def checked(adb_call):
+                # AndroidWorld allows only five seconds for a cold app launch.
+                # Wait for the original request instead of repeating it.
+                if name == "step" and adb_call.HasField("start_activity"):
+                    adb_call.timeout_sec = max(adb_call.timeout_sec, 30)
                 response = execute(adb_call)
                 adb_utils.check_ok(response)
                 args = adb_call.generic.args
@@ -131,12 +135,15 @@ class AndroidWorldSession:
             raise ValueError("Missing accessibility forest windows")
         return state
 
-    def reset(self) -> "State":
-        """Initialize once. Later calls return the current observation."""
+    def reset(self, *, require_fresh: bool = False) -> "State":
+        """Initialize once. Optionally reject a previously started episode."""
+        if require_fresh and self._started:
+            raise RuntimeError("Sampling requires a fresh session")
         with self._operation("reset", requires_reset=False):
             if not self._started:
                 self.env.reset(go_home=self.task.start_on_home_screen)
                 self._started = True
+                self.env.hide_automation_ui()
                 from android_world.task_evals.single.system import SystemWifiTurnOn
 
                 self.task.initialize_task(self.env)
@@ -145,6 +152,12 @@ class AndroidWorldSession:
                 ):
                     raise RuntimeError("Wi-Fi still enabled after initialization")
                 self._state = self._observe()
+            return self._state
+
+    def refresh(self) -> "State":
+        """Refresh the cached observation without executing a device action."""
+        with self._operation("observation"):
+            self._state = self._observe()
             return self._state
 
     def step(self, action: "JSONAction") -> Transition:

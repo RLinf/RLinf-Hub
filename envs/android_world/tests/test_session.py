@@ -27,6 +27,7 @@ class WifiDevice:
         self.wifi = True
         self.screen = "Home"
         self.closed = False
+        self.pointer_visible = True
         self.controller = self
         self.logical_screen_size = (100, 100)
         self.target = "Wi-Fi"
@@ -35,6 +36,9 @@ class WifiDevice:
         self.empty = False
         self.ignore_disable = False
         self.wifi_output = None
+
+    def hide_automation_ui(self):
+        self.pointer_visible = False
 
     def reset(self, go_home):
         if go_home:
@@ -123,6 +127,7 @@ def test_wifi_turn_on():
     device = WifiDevice()
     with AndroidWorldSession(device, WifiTask()) as session:
         initial = session.reset()
+        assert not device.pointer_visible
         assert initial.ui_elements[0].text == "Wi-Fi False"
         wait = session.step(SimpleNamespace(action_type="wait"))
         assert wait.observation is initial

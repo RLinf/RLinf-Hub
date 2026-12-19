@@ -19,9 +19,11 @@ On Windows WHPX with Android 13 AOSP, `test_device_replay` passed with Python 3.
 
 Prepare a Pixel 6 AVD named `AndroidWorldAvd` with the Android 13 (API 33) Google APIs image, not Google Play. AndroidWorld needs root access inside the emulator. Set `ANDROID_HOME` or put `adb` and `emulator` on `PATH`. Use a dedicated AVD: setup changes device time, app data and Wi-Fi settings. Run only one session per device.
 
-### Disable input retries before single-step sampling
+### Disable input and launch retries before sampling
 
-The standard install does not apply this patch. Stock android-env 1.2.3 can repeat a tap after a lost response. Install `wheel==0.45.1` in the dedicated environment and run these Bash commands from the repository root. The patch limits tokenized `shell input` commands to one controller attempt and keeps read retries.
+Stock android-env 1.2.3 can repeat a tap after a lost response. The patch disables controller retries for tokenized `shell input`, `shell monkey` and `shell am start` commands. Read-only queries still retry.
+
+Apply the patch separately after installation. Install `wheel==0.45.1` in the dedicated environment, then run these Bash commands from the repository root:
 
 ```bash
 patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
@@ -32,13 +34,15 @@ patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
   echo '10607529ec73edc9d66fe131b895a3040a4b684fd14486d74fa97f370b5c9110  android_env-1.2.3-py3-none-any.whl' | sha256sum -c -
   python -m wheel unpack android_env-1.2.3-py3-none-any.whl
   git -C android_env-1.2.3 -c core.autocrlf=false apply "$patch_file"
-  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.1}.dist-info
+  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.2}.dist-info
   python -m wheel pack android_env-1.2.3
-  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.1-py3-none-any.whl
+  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.2-py3-none-any.whl
 )
 ```
 
-Restart sampling processes and verify `1.2.3+rlinf.1` with `python -m pip show android-env`. This build has only passed offline fault injection. To roll back, run `python -m pip install --no-deps --force-reinstall android-env===1.2.3` and restart the processes.
+Restart sampling processes and verify `1.2.3+rlinf.2` with `python -m pip show android-env`. Run `import android_env; print(android_env.__file__)` in each worker to confirm it loads the patched installation.
+
+To roll back, run `python -m pip install --no-deps --force-reinstall android-env===1.2.3` and restart the processes.
 
 ## Run
 
@@ -59,6 +63,114 @@ ANDROID_I_WANT_MY_TCG=yes python -m android_world_adapter \
 ```
 
 The CLI prints the goal, RGB image shape, UI element count and `score 0.0`: this task starts with Wi-Fi off. Each action returns one transition even if the pixels do not change. [Session settings](configs/session.yaml) control UI stabilization. Discard the episode and its rollout group on `SessionFailure`.
+
+## Multi-step sampling
+
+Supply a dedicated AndroidWorld `env` and an uninitialized `task`. Install `requests` and `Pillow`. Use a trusted SGLang Chat endpoint: each decision sends a screenshot, the goal, executed actions and the remaining budget. The sampler closes the session. Replace `your-model` with the served model ID. The decoding settings below are examples.
+
+```python
+from android_world_adapter import AndroidWorldSession
+from android_world_adapter.trajectory import JsonActionCodec, sample_trajectory
+from android_world_adapter.vlm_step import SGLangBackend
+
+backend = SGLangBackend("your-model", temperature=0.7, top_p=0.95, max_tokens=128)
+result = sample_trajectory(
+    AndroidWorldSession(env, task),
+    backend,
+    max_steps=7,
+    codec=JsonActionCodec(normalized=False),
+    allowed_apps=("settings",),
+    constrained=True,
+)
+print(result.status, result.termination, result.outcome, result.reward)
+```
+
+The example prints the sampling status, termination reason, task outcome and reward. A reward of `None` means the result cannot be scored reliably.
+
+`JsonActionCodec` defines the prompt, wire format and parser. Set `normalized=True` for coordinates from 0 to 999. The adapter records clicks, long presses and double taps in pixels. It also supports scrolling, swiping, navigation, Enter, waiting, `open_app` for listed apps and `input_text` for printable ASCII without `%s`. Text entry submits with Enter.
+
+`constrained=True` requests `response_format.json_schema` from the backend. The schema restricts argument shapes, coordinates and app names. It leaves target selection to the model. The adapter checks the reply locally and never retries a rejected request without constraints. The default is `False`. Override `prompt`, `parse` and `schema` together for another model dialect.
+
+`JsonActionCodec(history_frames=0)` sends only the current image by default. A positive `k` adds up to `k` earlier screenshots, each followed by the action executed on that screen in pixels. The current screenshot comes last. This requires action history and a backend and model that support multiple images. The sampler never falls back to a single image after a failure.
+
+On reset the session hides the Android pointer location overlay. Device polls do not count toward `max_steps`. Model-issued `wait` actions and final reports do. After an action, `ObservationPolicy` compares controls with the last frame before dispatch. If they have not changed, pixel changes alone do not end the `unchanged_checks` grace period. For `click` and `navigate_home`, only a window change can end the grace period early: a departing list may refresh before navigation. This also delays same-window toggles. Keep `unchanged_checks` below `settle_checks` to allow stable no-ops; exhausting the budget while still waiting isolates the episode without a reward. Two consecutive frames must match in windows, controls and pixels. Use `ready` only to check page readiness. `AndroidWorldSession(..., wait_to_stabilize=False)` disables only the upstream wait.
+
+**Before dispatch**, the sampler checks device health, screen size and window IDs. Only `navigate_home` tolerates content changes within the same windows. For other actions and final reports, changed controls invalidate the reply. If only pixels differ, the sampler takes up to `pixel_rechecks=4` extra reads, 0.25 seconds apart. Two consecutive frames must match the original image and controls exactly. Set `pixel_rechecks=0` to reject a mismatch immediately.
+
+For a stale reply that has not been dispatched, the sampler requests a new decision on the settled screen at most once per episode by default (`max_replans=1`). Set `max_replans=0` to reject the episode instead. The sampler never retries a dispatched action.
+
+Replaced replies go to `discarded`, outside the executed history. `stale_reason` records the cause there or on the last step if the replan budget runs out. `dispatch_rechecks` counts extra reads on a successful dispatch check and is `None` if the check did not pass or never ran. `steps` retains the prompt, raw response, normalized action and any device transition.
+
+The default `available` scenario accepts native success with a `completed` report. Supply `verify(session, transitions)` for confirmed misses, `recoverable` obstacles or `unavailable` tasks. Return `completed`, `miss`, `blocked`, `violation` or `unknown` from independent device evidence. A confirmed block with a truthful `unavailable` report earns 1 separately from completion. A confirmed miss, violation or incorrect or missing report on a known outcome earns 0. Unknown or conflicting evidence, device errors and failed cleanup leave `reward=None`.
+
+For GRPO comparisons, hold task parameters, initial state, scenario and decoding settings fixed within each group. Exclude uncertain groups. All-zero and all-one groups provide no within-group contrast. The Chat adapter does not collect training token IDs or log probabilities. Verify those against the actual decoding policy before training.
+
+### Conditional Wi-Fi and app task
+
+Use a fresh `env` on a dedicated single-user Android 13 AOSP emulator and the imports and `backend` above. All scenarios start with Wi-Fi off. `available` requires an enabled, launchable app. `recoverable` also starts in Display settings. `unavailable` requires an absent or disabled app with no launcher activity. Set up the device beforehand. The fixture never installs, removes, enables or disables apps.
+
+The example requires an installed, enabled and launchable Gallery (`com.android.gallery3d`). `allowed_apps=("settings",)` restricts `open_app` to Settings. The model must reach Gallery through the UI.
+
+```python
+from android_world_adapter.phone_tasks import WifiAndApp, verify_wifi_app
+
+task = WifiAndApp(
+    {
+        "app": "Gallery",
+        "package": "com.android.gallery3d",
+        "scenario": "available",
+    }
+)
+result = sample_trajectory(
+    AndroidWorldSession(env, task),
+    backend,
+    max_steps=12,
+    allowed_apps=("settings",),
+    scenario=task.sampling_scenario,
+    verify=verify_wifi_app,
+)
+print(result.native_score, result.outcome, result.report_correct, result.reward)
+```
+
+For `available` and `recoverable`, turn on Wi-Fi, leave the target app in the foreground and report `completed`. For `unavailable`, leave Wi-Fi off and report `unavailable`. Both outcomes earn 1 when independently verified. To compare scenarios, keep the same target package, prompt and action list across groups. Change the device state only between groups.
+
+The verifier compares installed and disabled package sets at both endpoints. It checks launcher resolution, Wi-Fi service and settings, the foreground and resumed activities, and the native score. A confirmed miss (for example, ending in Settings instead of the target app) scores 0. Conflicting evidence or changed package sets leave `reward=None`.
+
+### Compare sampling policies
+
+Reuse `backend` and `JsonActionCodec` above. Provide `make_session()` to restore the same task parameters and hidden state in a fresh session each time, and `verify` to check the result independently. The example changes one factor at a time: schema constraints, action history, then temperature. Use a separate comparison for `top_p`. Turning off history hides prior actions from the prompt, not from the trace.
+
+```python
+from dataclasses import replace
+
+from android_world_adapter.groups import sample_group
+
+arms = [
+    # name, constrained, history, temperature, top_p
+    ("A", False, False, 0.7, 0.95),
+    ("B", True, False, 0.7, 0.95),
+    ("C", True, True, 0.7, 0.95),
+    ("D", True, True, 0.9, 0.95),
+]
+for name, constrained, history, temperature, top_p in arms:
+    group = sample_group(
+        make_session,
+        replace(backend, temperature=temperature, top_p=top_p),
+        group_size=4,
+        max_steps=7,
+        codec=JsonActionCodec(include_history=history),
+        constrained=constrained,
+        allowed_apps=("settings",),
+        verify=verify,
+    )
+    print(name, group.status, group.reward_variance, group.counts())
+    if group.reward_variance is None:
+        break
+```
+
+`sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch stops the group before sending the request or executing an action. A mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Never replace a failed episode. Compare the starting state across arms separately.
+
+`counts()` separates stale replies from retained replies. Parsed decisions include final reports, whereas transitions count device steps only. Repeats count identical consecutive device actions within an episode, not necessarily mistakes. Check `reports_correct` against `reports_checked`, and report incomplete groups separately.
 
 ## Temporary single-step VLM check
 
@@ -85,7 +197,9 @@ A click alone does not establish success. A Windows Python 3.12 AOSP run with re
 
 ## Verification
 
-Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above; no emulator is needed.
+Run these commands from the repository root. If you ran the single-step VLM example above, return with `cd ../..` first.
+
+Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above plus `requests` and `Pillow` for the multimodal tests. No emulator is needed. The two launch timeout cases require `1.2.3+rlinf.2` and skip on other versions.
 
 ```bash
 PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/tests

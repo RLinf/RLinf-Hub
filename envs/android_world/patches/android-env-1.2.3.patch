@@ -1,12 +1,16 @@
 --- a/android_env/components/adb_controller.py
 +++ b/android_env/components/adb_controller.py
-@@ -115,3 +115,4 @@
+@@ -115,3 +115,8 @@
 
 -    n_retries = 2
-+    # A lost response does not mean the device ignored the input.
-+    n_retries = 1 if args[:2] == ['shell', 'input'] else 2
++    # A lost response does not mean the device ignored the action.
++    single_attempt = (
++        args[:2] in (['shell', 'input'], ['shell', 'monkey'])
++        or args[:3] == ['shell', 'am', 'start']
++    )
++    n_retries = 1 if single_attempt else 2
      n_tries = 1
-@@ -131,4 +132,4 @@
+@@ -131,4 +136,4 @@
          logging.exception(
 -            'Failed to execute ADB command (try %r of 3): [%s]',
 -            n_tries, command_str)
@@ -18,5 +22,5 @@
 @@ -2,3 +2,3 @@
  Name: android-env
 -Version: 1.2.3
-+Version: 1.2.3+rlinf.1
++Version: 1.2.3+rlinf.2
  Summary: AndroidEnv environment and library for training agents.

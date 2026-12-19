@@ -16,8 +16,9 @@
 
 import argparse
 import base64
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ from PIL import Image
 
 from android_world_adapter import AndroidWorldSession, Transition
 from android_world_adapter.sampling import (
+    Action,
     InferenceBackend,
     ModelOutput,
     decode_action,
@@ -45,33 +47,69 @@ def parse_click(
 
 @dataclass(frozen=True)
 class SGLangBackend:
-    """Call a running SGLang Chat server with one PNG and a task prompt."""
+    """Call a running SGLang Chat server with a current PNG and optional visual history."""
 
     model: str
     endpoint: str = "http://127.0.0.1:30000/v1/chat/completions"
     temperature: float = 0.0
     top_p: float = 1.0
+    max_tokens: int = 32
+    allow_missing_finish_reason: bool = False
+    response_schema: dict | None = None
+
+    def with_schema(self, schema: dict) -> "SGLangBackend":
+        """Keep the shared client unchanged across devices and task groups."""
+        return replace(self, response_schema=schema, allow_missing_finish_reason=False)
 
     def __call__(self, png: bytes, prompt: str) -> ModelOutput:
-        encoded = base64.b64encode(png).decode("ascii")
-        content = [
-            {
+        return self.infer_with_history(png, prompt, ())
+
+    def infer_with_history(
+        self, png: bytes, prompt: str, history: tuple[tuple[bytes, Action], ...]
+    ) -> ModelOutput:
+        """Interleave past screenshots and executed actions, oldest first."""
+
+        def image(data: bytes) -> dict:
+            encoded = base64.b64encode(data).decode("ascii")
+            return {
                 "type": "image_url",
                 "image_url": {"url": f"data:image/png;base64,{encoded}"},
-            },
-            {"type": "text", "text": prompt},
-        ]
+            }
+
+        content = []
+        for frame, action in history:
+            content.append(image(frame))
+            content.append(
+                {
+                    "type": "text",
+                    "text": "Action taken on the preceding screen (pixels): "
+                    + json.dumps(action.as_dict()),
+                }
+            )
+        content.append(image(png))
+        content.append(
+            {"type": "text", "text": "Current screen. " + prompt if history else prompt}
+        )
         key = os.getenv("ANDROID_WORLD_VLM_KEY")
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens,
+        }
+        if self.response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "android_action",
+                    "schema": self.response_schema,
+                },
+            }
         response = requests.post(
             self.endpoint,
             headers={"Authorization": f"Bearer {key}"} if key else {},
-            json={
-                "model": self.model,
-                "messages": [{"role": "user", "content": content}],
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "max_tokens": 32,
-            },
+            json=payload,
             timeout=(10, 120),
             allow_redirects=False,
         )
@@ -80,11 +118,12 @@ class SGLangBackend:
                 f"Unexpected HTTP {response.status_code}", response=response
             )
         body = response.json()
-        choice = body["choices"][0]
-        # Some single-shot servers omit finish_reason.
+        (choice,) = body["choices"]
+        # Only the legacy single-step CLI accepts an omitted finish reason.
+        default_reason = "stop" if self.allow_missing_finish_reason else None
         return ModelOutput(
             choice["message"]["content"],
-            choice.get("finish_reason", "stop"),
+            choice.get("finish_reason", default_reason),
             body.get("id"),
         )
 
@@ -100,7 +139,9 @@ def run_step(
     output_created: bool = False,
     normalized: bool = False,
 ) -> Transition:
-    infer = SGLangBackend(model=model, endpoint=endpoint)
+    infer = SGLangBackend(
+        model=model, endpoint=endpoint, allow_missing_finish_reason=True
+    )
     return run_visual_step(
         session,
         pixels,
@@ -123,6 +164,9 @@ def run_visual_step(
     normalized: bool = False,
 ) -> Transition:
     """Ask a backend for one decision and dispatch only a complete, valid click."""
+    state = session.reset()
+    if not np.array_equal(state.pixels, pixels):
+        raise ValueError("Inference image does not match the session observation")
     image = Image.fromarray(pixels)
     if not output_created:
         output.mkdir(parents=True)
@@ -146,7 +190,7 @@ def run_visual_step(
         raise ValueError(f"Unexpected finish_reason: {reason}")
     action, _ = decode_action(model_output, image.size, normalized=normalized)
     action = action.to_android_world()
-    validate_dispatch_state(session, image.size)
+    validate_dispatch_state(session, image.size, expected=state)
     transition = session.step(action)
     Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
     if transition.action_error:

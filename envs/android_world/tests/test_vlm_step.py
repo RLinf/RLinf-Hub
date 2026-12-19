@@ -271,3 +271,20 @@ def test_anr_during_inference_stops_before_dispatch(tmp_path):
             )
 
     assert device.taps == []
+
+
+def test_single_step_does_not_tap_a_changed_page(tmp_path):
+    device = WifiDevice()
+    device.logical_screen_size = (16, 8)
+
+    def infer(png, prompt):
+        device.target = "Network details"
+        return vlm_step.ModelOutput("[12, 3]")
+
+    with AndroidWorldSession(device, WifiTask()) as session:
+        state = session.reset()
+        with pytest.raises(ValueError, match="Observation changed"):
+            vlm_step.run_visual_step(
+                session, state.pixels, "wifi", infer, tmp_path / "run"
+            )
+    assert not device.taps
