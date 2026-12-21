@@ -20,11 +20,30 @@ minus lambda times the inconsistencies its world-state verifier flags.
 """
 
 import math
+import numbers
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from omegaconf import DictConfig
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, numbers.Real) and not isinstance(value, bool)
+
+
+def _state_index(answer) -> int:
+    # RLinf's VLM dataset passes each answer as str(answer).
+    if isinstance(answer, str) and answer.isascii() and answer.isdigit():
+        return int(answer)
+    if (
+        isinstance(answer, numbers.Integral)
+        and not isinstance(answer, bool)
+        and answer >= 0
+    ):
+        return int(answer)
+    raise ValueError(f"Expected a buffer state index >= 0 as answer, got {answer!r}")
 
 
 class InsyncReward:
@@ -66,16 +85,17 @@ class InsyncReward:
                 if isinstance(out, dict) and "error" in out:
                     last_error = out["error"]
                     continue
-                resp.raise_for_status()
-                if not isinstance(out, dict) or "reward" not in out:
+                if not 200 <= resp.status_code < 300:
+                    raise ValueError(f"HTTP {resp.status_code} from /score: {out!r}")
+                if not isinstance(out, dict) or not _is_number(out.get("reward")):
                     raise ValueError(
-                        f"expected {{'reward': ...}} from /score, got {out!r}"
+                        f"expected {{'reward': <number>}} from /score, got {out!r}"
                     )
                 reward = float(out["reward"])
                 if not math.isfinite(reward):
                     raise ValueError(f"expected a finite reward, got {reward}")
                 return reward
-            except (requests.RequestException, ValueError, TypeError) as e:
+            except (requests.RequestException, ValueError, OverflowError) as e:
                 last_error = e
         raise RuntimeError(
             f"InSync pool {self.pool_url} did not score state {state_idx} "
@@ -85,18 +105,16 @@ class InsyncReward:
     def get_reward(
         self, completions: list[str], answers: list, **kwargs
     ) -> list[float]:
-        if answers is None or len(answers) != len(completions):
-            got = None if answers is None else len(answers)
+        if isinstance(answers, (str, bytes)) or not isinstance(answers, Sequence):
+            raise TypeError(
+                f"Expected a list of buffer state indices as answers, got {answers!r}"
+            )
+        if len(answers) != len(completions):
             raise ValueError(
                 f"Expected {len(completions)} answers (one buffer state index per "
-                f"completion), got {got}"
+                f"completion), got {len(answers)}"
             )
-        try:
-            states = [int(a) for a in answers]
-        except (TypeError, ValueError) as e:
-            raise ValueError(
-                f"Expected buffer state indices as answers, got {answers!r}"
-            ) from e
+        states = [_state_index(a) for a in answers]
         workers = min(self.max_workers, max(1, len(completions)))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             return list(ex.map(self._score, states, completions))

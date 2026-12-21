@@ -98,7 +98,7 @@ python "$RLINF_PATH/examples/reasoning/main_grpo.py" \
 | 配置项 | 取值 | 说明 |
 |---|---|---|
 | `reward.reward_type` | `insync` | `register()` 注册的奖励。 |
-| `reward.pool_url` / `reward.max_workers` | `http://localhost:18765` / `64` | 环境池地址和 `/score` 并发请求数。请求失败后退避重试（`reward.retries` 默认 8 次，`reward.timeout` 默认 1800 s）。0 也是有效奖励，所以全部重试都失败时，该步报错停止。 |
+| `reward.pool_url` / `reward.max_workers` | `http://localhost:18765` / `64` | 环境池地址和 `/score` 并发请求数。请求失败后退避重试（`reward.retries` 默认 8 次，`reward.timeout` 默认 1800 s）。0 也是有效奖励，所以只要有一个请求用完重试仍失败，该步就报错停止。 |
 | `data.dataset_name` | `insync` | 在 RLinf 基础 VLM 数据集上，把 `data.apply_chat_template_kwargs` 传给 chat template。 |
 | `data.apply_chat_template_kwargs.enable_thinking` | `False` | SFT 规划器训练时关闭了 thinking。 |
 | `data.rollout_batch_size` | `8` | 每步的提示词数。基础配置的 `algorithm.group_size` 为 8，所以每步向环境池发送 64 份计划。 |
@@ -117,7 +117,7 @@ python "$RLINF_PATH/examples/reasoning/main_grpo.py" \
 PYTHONPATH="$PWD/algorithms/insync:$RLINF_PATH" python -m pytest -q algorithms/insync/tests
 ```
 
-测试用本地 HTTP 服务模拟环境池，覆盖以下情况：直接打分；环境池报错或返回 503 后重试；全部重试失败、环境池不可达、返回非 2xx 状态、返回结果缺少奖励或奖励不是有限值时报错。测试还检查：非法奖励配置项和与回复数量不符的 `answers` 会被拒绝；经 `RLINF_EXT_MODULE` 注册以及重复调用 `register()`；数据集把 `apply_chat_template_kwargs` 传给 chat template，并拒绝无法传入的参数；训练配置能在 RLinf 的配置树上组合。在 RLinf `2596b45` 上用 CPU 版 PyTorch 运行：`25 passed`。
+测试用本地 HTTP 服务模拟环境池，覆盖以下情况：直接打分；环境池报错或返回 503 后重试；重试用完、环境池不可达、返回非 2xx 状态、返回结果缺少数值奖励或奖励不是有限浮点数时报错。测试还检查：非法奖励配置项会被拒绝，`answers` 必须与回复一一对应且都是非负状态序号；经 `RLINF_EXT_MODULE` 注册以及重复调用 `register()`；数据集把 `apply_chat_template_kwargs` 传给 chat template，并拒绝无法传入的参数；`prepare_data.py` 把失败的请求和不是图片的画面计入 5% 上限；训练配置能在 RLinf 的配置树上组合。在 RLinf `2596b45` 上用 CPU 版 PyTorch 运行：`38 passed`。
 
 下面的训练结果来自 RLinf#2034，迁移时没有重跑。在 4 × AMD Instinct MI325X（ROCm 7.0）上从 SFT checkpoint 训练 10 步，每步 8 个提示词、每个采样 8 条，RLinf 版本为 `836948e4`。640 个样本全部打分成功，没有环境池错误；99.8% 能解析成计划，校验器对其中 218 个扣了分；80 组中有 54 组奖励不全相同。每步抽取新的 buffer 状态，所以每步平均奖励随这批状态的难度起伏。10 步只用来检查流程，看不出学习趋势。
 
@@ -125,4 +125,4 @@ PYTHONPATH="$PWD/algorithms/insync:$RLINF_PATH" python -m pytest -q algorithms/i
 |---|---|---|---|---|---|---|---|---|---|---|
 | 平均奖励 | 0.45 | 0.31 | −0.08 | −0.13 | −0.14 | 0.36 | 0.13 | 0.54 | 0.63 | 0.74 |
 
-那次运行开启了序列打包，每个 micro-batch 中除第一条外，其余序列重算的 log-probability 都有偏差（[RLinf#2045](https://github.com/RLinf/RLinf/issues/2045)；奖励不受影响）。当时环境池请求失败也按 0 计分。本目录的训练配置关闭了打包，请求全部失败时让该步报错；这套配置还没有在 GPU 上运行过。
+那次运行开启了序列打包，每个 micro-batch 中除第一条外，其余序列重算的 log-probability 都有偏差（[RLinf#2045](https://github.com/RLinf/RLinf/issues/2045)；奖励不受影响）。当时环境池请求失败也按 0 计分。本目录的训练配置关闭了打包，有请求用完重试仍失败时让该步报错；这套配置还没有在 GPU 上运行过。

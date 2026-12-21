@@ -22,6 +22,7 @@ the ``insync`` reward sends to ``/score``).
 """
 
 import argparse
+import io
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import requests
 from insync_eb.prompt import harness_prompt
+from PIL import Image
 
 
 def main():
@@ -51,26 +53,38 @@ def main():
     requested = range(args.start, min(end, len(states)))
     if not requested:
         parser.error(f"--start {args.start} is past the {len(states)} buffer states")
-    todo, paths, errors = list(requested), {}, {}
+    todo, images, errors = list(requested), {}, {}
 
     def frame(i):
         try:
-            return i, requests.post(
+            resp = requests.post(
                 f"{pool_url}/frame", json={"state_idx": i}, timeout=1800
-            ).json()
-        except (requests.RequestException, ValueError) as e:
-            return i, {"error": str(e)}
+            )
+            out = resp.json()
+            if not 200 <= resp.status_code < 300 or not isinstance(out, dict):
+                return i, None, f"HTTP {resp.status_code}: {out!r}"
+            if "error" in out:
+                return i, None, out["error"]
+            path = out.get("path")
+            if not isinstance(path, str) or not os.path.isfile(path):
+                return i, None, f"no frame file at {path!r}"
+            with open(path, "rb") as f:
+                image = f.read()
+            with Image.open(io.BytesIO(image)) as im:
+                im.verify()
+            return i, image, None
+        except (requests.RequestException, OSError, ValueError, SyntaxError) as e:
+            return i, None, repr(e)
 
     # Retry missing frames with fewer requests in flight, as InSync's rl_dataset.py does.
     for inflight in (16, 8, 4):
         with ThreadPoolExecutor(max_workers=inflight) as ex:
-            for i, r in ex.map(frame, todo):
-                path = r.get("path") if isinstance(r, dict) else None
-                if isinstance(path, str) and os.path.exists(path):
-                    paths[i] = path
+            for i, image, error in ex.map(frame, todo):
+                if image is None:
+                    errors[i] = error
                 else:
-                    errors[i] = r.get("error") if isinstance(r, dict) else r
-        todo = [i for i in todo if i not in paths]
+                    images[i] = image
+        todo = [i for i in todo if i not in images]
         if not todo:
             break
 
@@ -82,16 +96,14 @@ def main():
             f"{args.out} left unchanged"
         )
     rows = []
-    for i in sorted(paths):
+    for i in sorted(images):
         st = states[i]
         hist = [(h["action_id"], h.get("feedback")) for h in st["hist"]]
-        with open(paths[i], "rb") as f:
-            image = f.read()
         rows.append(
             {
                 "prompt": "<image>"
                 + harness_prompt(st["skills"], st["instruction"], hist),
-                "images": [{"bytes": image}],
+                "images": [{"bytes": images[i]}],
                 "answer": i,
             }
         )

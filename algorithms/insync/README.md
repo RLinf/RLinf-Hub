@@ -98,7 +98,7 @@ The recipe inherits RLinf's `vqa/qwen3-vl-2b-grpo-fsdp-geo3k` config. Its main o
 | Key | Value | Purpose |
 |---|---|---|
 | `reward.reward_type` | `insync` | The reward that `register()` adds. |
-| `reward.pool_url` / `reward.max_workers` | `http://localhost:18765` / `64` | Pool address and concurrent `/score` requests. A failed request is retried with back-off (`reward.retries`, default 8; `reward.timeout`, default 1800 s); if every attempt fails, the step stops with an error, because 0 is also a real reward. |
+| `reward.pool_url` / `reward.max_workers` | `http://localhost:18765` / `64` | Pool address and concurrent `/score` requests. A failed request is retried with back-off (`reward.retries`, default 8; `reward.timeout`, default 1800 s); if any request still fails after its retries, the step stops with an error, because 0 is also a real reward. |
 | `data.dataset_name` | `insync` | RLinf's base VLM dataset that also passes `data.apply_chat_template_kwargs` to the chat template. |
 | `data.apply_chat_template_kwargs.enable_thinking` | `False` | The SFT planner was trained with thinking off. |
 | `data.rollout_batch_size` | `8` | Prompts per step; with the base `algorithm.group_size: 8`, each step sends 64 plans to the pool. |
@@ -117,7 +117,7 @@ Run the offline CPU tests from the RLinf-Hub root, with `RLINF_PATH` exported as
 PYTHONPATH="$PWD/algorithms/insync:$RLINF_PATH" python -m pytest -q algorithms/insync/tests
 ```
 
-They check the reward against a fake pool (a direct score, a retry after a pool error or a 503, an error when every retry fails, the pool is unreachable, or it answers with a non-2xx status, a payload without a reward, or a non-finite reward), the rejection of invalid reward settings and of answers that are not one state index per completion, registration through `RLINF_EXT_MODULE` and a repeated `register()`, that the dataset passes `apply_chat_template_kwargs` to the chat template and rejects kwargs it cannot pass, and that the recipe composes on RLinf's config tree. Result on RLinf `2596b45` with CPU PyTorch: `25 passed`.
+They check the reward against a fake pool (a direct score, a retry after a pool error or a 503, an error when retries run out, the pool is unreachable, or it answers with a non-2xx status, a payload without a numeric reward, or a reward that is not a finite float), the rejection of invalid reward settings and of answers that are not one non-negative state index per completion, registration through `RLINF_EXT_MODULE` and a repeated `register()`, that the dataset passes `apply_chat_template_kwargs` to the chat template and rejects kwargs it cannot pass, that `prepare_data.py` counts failed or non-image frames toward its 5% limit, and that the recipe composes on RLinf's config tree. Result on RLinf `2596b45` with CPU PyTorch: `38 passed`.
 
 Training results from RLinf#2034, not re-run for this move: 10 steps on 4 × AMD Instinct MI325X (ROCm 7.0) from the SFT checkpoint, 8 prompts × 8 samples per step, on RLinf `836948e4`. All 640 samples were scored with no pool error, 99.8% parsed as plans, the verifier penalized 218, and 54 of 80 groups had non-identical rewards. Each step draws new buffer states, so the step mean follows the batch's difficulty; 10 steps check the pipeline and show no learning trend.
 
@@ -125,4 +125,4 @@ Training results from RLinf#2034, not re-run for this move: 10 steps on 4 × AMD
 |---|---|---|---|---|---|---|---|---|---|---|
 | Mean reward | 0.45 | 0.31 | −0.08 | −0.13 | −0.14 | 0.36 | 0.13 | 0.54 | 0.63 | 0.74 |
 
-That run had sequence packing on, which biases the recomputed log-probabilities of every sequence that is not first in its micro-batch ([RLinf#2045](https://github.com/RLinf/RLinf/issues/2045); rewards are unaffected), and scored a failed pool request as 0. The recipe here turns packing off and fails the step instead; this configuration has not been run on GPUs.
+That run had sequence packing on, which biases the recomputed log-probabilities of every sequence that is not first in its micro-batch ([RLinf#2045](https://github.com/RLinf/RLinf/issues/2045); rewards are unaffected), and scored a failed pool request as 0. The recipe here turns packing off and fails the step when a request runs out of retries; this configuration has not been run on GPUs.
