@@ -16,6 +16,7 @@
 
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -278,6 +279,54 @@ def test_a_reward_model_config_for_another_scorer_is_rejected(
 
     with pytest.raises(ValueError, match=message):
         backend_module.WanTopRewardBackend.load_reward_model(cfg)
+
+
+@pytest.mark.parametrize("suite", ["spatial", "object"])
+def test_the_shipped_config_composes_on_the_rlinf_wan_recipe(
+    backend_module, monkeypatch, suite
+):
+    import rlinf
+    from hydra import compose, initialize_config_dir
+
+    embodied = Path(rlinf.__file__).resolve().parents[1] / "examples" / "embodiment"
+    monkeypatch.setenv("EMBODIED_PATH", str(embodied))
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    experiment = f"wan_libero_{suite}_topreward_grpo_openvlaoft"
+    # The overrides of the README's launch command.
+    with initialize_config_dir(config_dir=str(embodied / "config"), version_base="1.1"):
+        cfg = compose(
+            config_name=f"wan_libero_{suite}_grpo_openvlaoft",
+            overrides=[
+                f"hydra.searchpath=[file://{configs}]",
+                "+reward_model@env.train.reward_model=topreward",
+                "env.train.backend=wan_topreward",
+                f"runner.logger.experiment_name={experiment}",
+                f"actor.model.model_path=/sft-{suite}",
+                "env.train.reward_model.from_pretrained=/vlm",
+                f"env.train.wan_wm_hf_ckpt_path=/wan-{suite}",
+            ],
+        )
+
+    train = cfg.env.train
+    assert train.backend == "wan_topreward"
+    assert OmegaConf.to_container(train.reward_model) == {
+        "type": "TOPRewardModel",
+        "from_pretrained": "/vlm",
+        "success_prob_threshold": 0.46,
+        "window_frames": 16,
+        "fps": 2.0,
+    }
+    assert cfg.runner.logger.experiment_name == experiment
+    assert (cfg.actor.model.model_path, train.wan_wm_hf_ckpt_path) == (
+        f"/sft-{suite}",
+        f"/wan-{suite}",
+    )
+    built = {}
+    monkeypatch.setattr(
+        backend_module, "TOPRewardModel", lambda **kwargs: built.update(kwargs)
+    )
+    backend_module.WanTopRewardBackend.load_reward_model(train)
+    assert built["model_path"] == "/vlm"
 
 
 def test_a_restarted_slot_drops_its_cached_frames(backend_module):
