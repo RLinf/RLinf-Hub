@@ -29,11 +29,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
 
 TASK_NAME = "adjust_bottle"
+
+logger = logging.getLogger(__name__)
+
+
+def seed_range(text: str) -> range:
+    """The inclusive seed range of ``LO-HI``, with ``LO <= HI``."""
+    lo, _, hi = text.partition("-")
+    try:
+        lo, hi = int(lo), int(hi)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected LO-HI such as 1263-1902, got {text!r}"
+        ) from None
+    if lo > hi:
+        raise argparse.ArgumentTypeError(f"start {lo} is greater than end {hi}")
+    return range(lo, hi + 1)
 
 
 def load_args(config_path: str, out_dir: str) -> dict:
@@ -92,14 +109,16 @@ def judge(task, args: dict, seed: int, ep_num: int) -> dict:
         task.play_once()
         rec["accepted"] = bool(task.plan_success) and bool(task.check_success())
         rec["status"] = "accepted" if rec["accepted"] else "expert_fail"
-    except Exception as exc:
+    # RoboTwin's collect_data.py also rejects a seed on any exception.
+    except Exception as exc:  # noqa: BLE001
         rec["accepted"] = False
         rec["status"] = type(exc).__name__
+        rec["error"] = str(exc)
     finally:
         try:
             task.close_env()
         except Exception:
-            pass
+            logger.exception("close_env failed after seed %d", seed)
         rec["seconds"] = round(time.time() - start, 2)
     return rec
 
@@ -139,13 +158,17 @@ def main() -> None:
         "--config", help="RoboTwin task config, e.g. task_config/demo_clean.yml"
     )
     parser.add_argument(
-        "--seeds", help="inclusive seed range to screen, e.g. 1263-1902"
+        "--seeds",
+        type=seed_range,
+        help="inclusive seed range to screen, e.g. 1263-1902",
     )
     parser.add_argument("--write-seeds", help="write the accepted seeds of --out here")
     cli = parser.parse_args()
 
-    records = read_records(cli.out)
     if cli.write_seeds:
+        if not os.path.isfile(cli.out):
+            parser.error(f"--out {cli.out} does not exist")
+        records = read_records(cli.out)
         print(
             f"wrote {write_seeds(records, cli.write_seeds)} seeds to {cli.write_seeds}"
         )
@@ -153,12 +176,18 @@ def main() -> None:
     if not (cli.config and cli.seeds):
         parser.error("--config and --seeds are required to screen")
 
-    lo, hi = (int(x) for x in cli.seeds.split("-"))
+    records = read_records(cli.out)
     args = load_args(cli.config, os.path.dirname(os.path.abspath(cli.out)))
     module = __import__(f"envs.{TASK_NAME}", fromlist=["*"])
     task = getattr(module, TASK_NAME)()
+    with open(cli.out, "a+b") as f:
+        # A run killed mid-write leaves a line without "\n"; end it before appending.
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
     with open(cli.out, "a", encoding="utf-8") as f:
-        for seed in range(lo, hi + 1):
+        for seed in cli.seeds:
             if seed in records:
                 continue
             rec = judge(task, args, seed, len(records))
