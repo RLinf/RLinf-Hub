@@ -1,6 +1,6 @@
 # RLinf's robotwin_adjust_bottle_ppo_openpi_pi05 (2596b45), resetting only from the extra seeds.
 # Copied, not listed in defaults: Hydra rejects hydra.searchpath outside the primary config.
-# Only env.train.seeds_path and runner.logger.experiment_name differ.
+# Only env.train.seeds_path, runner.logger.experiment_name and the placement override differ.
 defaults:
   - env/robotwin_adjust_bottle@env.train
   - env/robotwin_adjust_bottle@env.eval
@@ -19,7 +19,7 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor, env, rollout: 0-7
+    actor, env, rollout: ${oc.env:ROBOTWIN_GPU_PLACEMENT,0-7}
 
 runner:
   task_type: embodied

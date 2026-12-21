@@ -56,11 +56,11 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
     actor.model.model_path=<path-to-pi05-checkpoint>
 ```
 
-`<path-to-RLinf>` is the RLinf checkout, `<path-to-robotwin-assets>` the RoboTwin assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint.
+`<path-to-RLinf>` is the RLinf checkout, `<path-to-robotwin-assets>` the RoboTwin assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint. The recipe places actor, env and rollout on GPUs 0–7; set `ROBOTWIN_GPU_PLACEMENT` (for example `0-3`) to use others.
 
 To use both seed sets, merge the two `success_seeds` lists into one file of the same format.
 
-To rescreen, run the script from a RoboTwin checkout (`<path-to-RoboTwin>`). It appends one JSONL record per seed and resumes after a kill:
+To rescreen, run the script from a RoboTwin checkout (`<path-to-RoboTwin>`); `<path-to-RLinf-Hub>` is the absolute path of the RLinf-Hub root. The script appends one JSONL record per seed and resumes after a kill, skipping seeds already in `--out`, so use one `--out` file per task config:
 
 ```bash
 export RLINF_HUB_PATH=<path-to-RLinf-Hub>
@@ -81,7 +81,11 @@ Run the offline CPU tests from the RLinf-Hub root, with `RLINF_PATH` exported as
 PYTHONPATH="$PWD/envs/robotwin_extra_seeds:$RLINF_PATH" pytest -q envs/robotwin_extra_seeds/tests
 ```
 
-They check the file's format and range, that no seed overlaps RLinf's `train_seeds.json` or `eval_seeds.json`, that the script's `--write-seeds` reproduces the file from screen records, that a screen resumes after a line cut off by a kill, that bad `--seeds` ranges and a missing `--out` fail, that the example config composes with both seed paths resolved, and that RLinf's `RoboTwinEnv` reads the seeds from a `seeds_path` outside the RLinf repo. Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `11 passed`.
+Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `18 passed`. The tests cover:
+
+- the seed file: format, range, and no overlap with RLinf's `train_seeds.json` or `eval_seeds.json`;
+- the screening script: RoboTwin's acceptance rule in `judge`, resuming after a line cut off by a kill, rejecting bad `--seeds` ranges, and `--write-seeds` reproducing the file and refusing a log it cannot export;
+- RLinf: the example config composing with the Usage environment variables, and `RoboTwinEnv` reading the seeds from a `seeds_path` outside the RLinf repo.
 
 Screening results, from RLinf#1951 and not re-run for this move:
 

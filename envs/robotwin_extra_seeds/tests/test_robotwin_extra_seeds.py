@@ -92,7 +92,58 @@ def test_screen_resumes_after_a_line_cut_off_by_a_killed_run(monkeypatch, tmp_pa
         monkeypatch, "--config", "c.yml", "--out", str(out), "--seeds", "1263-1265"
     )
 
-    assert sorted(read_records(str(out))) == [1263, 1264, 1265]
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["seed"] for line in lines] == [1263, 1264, 1265]
+
+
+class _Task:
+    """RoboTwin's task surface that ``judge`` drives."""
+
+    def __init__(self, plan_success=True, check_success=True, fail=None):
+        self.plan_success = plan_success
+        self._check_success = check_success
+        self._fail = fail
+        self.closed = 0
+
+    def setup_demo(self, now_ep_num, seed, **args):
+        pass
+
+    def play_once(self):
+        if self._fail:
+            raise self._fail
+
+    def check_success(self):
+        return self._check_success
+
+    def close_env(self):
+        self.closed += 1
+
+
+@pytest.mark.parametrize(
+    ("task", "accepted", "status"),
+    [
+        (_Task(), True, "accepted"),
+        (_Task(plan_success=False), False, "expert_fail"),
+        (_Task(check_success=False), False, "expert_fail"),
+        (_Task(fail=RuntimeError("unstable")), False, "RuntimeError"),
+    ],
+)
+def test_judge_applies_robotwin_acceptance_rule(task, accepted, status):
+    rec = screen.judge(task, {}, seed=1263, ep_num=0)
+
+    assert (rec["accepted"], rec["status"]) == (accepted, status)
+    assert rec.get("error") == ("unstable" if status == "RuntimeError" else None)
+    assert task.closed == 1
+
+
+def test_judge_logs_a_teardown_failure_and_keeps_the_decision(caplog):
+    task = _Task()
+    task.close_env = lambda: 1 / 0
+
+    rec = screen.judge(task, {}, seed=1263, ep_num=0)
+
+    assert rec["accepted"] is True
+    assert "close_env failed after seed 1263" in caplog.text
 
 
 @pytest.mark.parametrize("seeds", ["1902-1263", "1263", "a-b"])
@@ -107,19 +158,31 @@ def test_screen_rejects_a_bad_seed_range(monkeypatch, tmp_path, seeds):
     assert not out.exists()
 
 
-def test_write_seeds_rejects_a_missing_out_file(monkeypatch, tmp_path):
-    seeds_path = tmp_path / "seeds.json"
+@pytest.mark.parametrize(
+    ("log", "same_path"),
+    [
+        (None, False),
+        ('{"seed": 12', False),
+        ('{"seed": 1263, "accepted": true}\n', True),
+    ],
+    ids=["missing", "no-complete-record", "same-path"],
+)
+def test_write_seeds_refuses_a_log_it_cannot_export(
+    monkeypatch, tmp_path, log, same_path
+):
+    out = tmp_path / "screen.jsonl"
+    if log is not None:
+        out.write_text(log, encoding="utf-8")
+    seeds_path = out if same_path else tmp_path / "seeds.json"
+
     with pytest.raises(SystemExit) as exc:
-        _run_screen(
-            monkeypatch,
-            "--out",
-            str(tmp_path / "missing.jsonl"),
-            "--write-seeds",
-            str(seeds_path),
-        )
+        _run_screen(monkeypatch, "--out", str(out), "--write-seeds", str(seeds_path))
 
     assert exc.value.code == 2
-    assert not seeds_path.exists()
+    if log is not None:
+        assert out.read_text(encoding="utf-8") == log
+    if not same_path:
+        assert not seeds_path.exists()
 
 
 def test_example_config_composes_with_the_readme_env_vars(monkeypatch):

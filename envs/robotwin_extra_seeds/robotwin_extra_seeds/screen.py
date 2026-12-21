@@ -168,7 +168,11 @@ def main() -> None:
     if cli.write_seeds:
         if not os.path.isfile(cli.out):
             parser.error(f"--out {cli.out} does not exist")
+        if os.path.abspath(cli.write_seeds) == os.path.abspath(cli.out):
+            parser.error("--write-seeds must differ from --out, or the log is lost")
         records = read_records(cli.out)
+        if not records:
+            parser.error(f"--out {cli.out} holds no complete record")
         print(
             f"wrote {write_seeds(records, cli.write_seeds)} seeds to {cli.write_seeds}"
         )
@@ -180,12 +184,10 @@ def main() -> None:
     args = load_args(cli.config, os.path.dirname(os.path.abspath(cli.out)))
     module = __import__(f"envs.{TASK_NAME}", fromlist=["*"])
     task = getattr(module, TASK_NAME)()
-    with open(cli.out, "a+b") as f:
-        # A run killed mid-write leaves a line without "\n"; end it before appending.
-        if f.seek(0, os.SEEK_END):
-            f.seek(-1, os.SEEK_END)
-            if f.read(1) != b"\n":
-                f.write(b"\n")
+    if os.path.exists(cli.out):
+        # A run killed mid-write leaves a last line without "\n"; drop it, its seed is redone.
+        with open(cli.out, "r+b") as f:
+            f.truncate(f.read().rfind(b"\n") + 1)
     with open(cli.out, "a", encoding="utf-8") as f:
         for seed in cli.seeds:
             if seed in records:

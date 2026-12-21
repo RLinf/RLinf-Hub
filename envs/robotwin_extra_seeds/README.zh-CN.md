@@ -56,11 +56,11 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
     actor.model.model_path=<path-to-pi05-checkpoint>
 ```
 
-`<path-to-RLinf>` 是 RLinf 仓库，`<path-to-robotwin-assets>` 是 RoboTwin 资产目录，`<path-to-pi05-checkpoint>` 是 `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` 权重。
+`<path-to-RLinf>` 是 RLinf 仓库，`<path-to-robotwin-assets>` 是 RoboTwin 资产目录，`<path-to-pi05-checkpoint>` 是 `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` 权重。示例配置默认把 actor、env 和 rollout 放在 0–7 号 GPU 上，要换卡就设置 `ROBOTWIN_GPU_PLACEMENT`（例如 `0-3`）。
 
 想同时用两组 seed，把两份 `success_seeds` 列表合并进同一格式的文件即可。
 
-重新筛选时，在 RoboTwin 仓库（`<path-to-RoboTwin>`）里运行脚本。脚本每个 seed 追加一行 JSONL 记录，中断后可以接着跑：
+重新筛选时，在 RoboTwin 仓库（`<path-to-RoboTwin>`）里运行脚本，`<path-to-RLinf-Hub>` 填 RLinf-Hub 根目录的绝对路径。脚本每个 seed 追加一行 JSONL 记录，中断后接着跑，并跳过 `--out` 里已有的 seed，所以每份任务配置各用一个 `--out` 文件：
 
 ```bash
 export RLINF_HUB_PATH=<path-to-RLinf-Hub>
@@ -81,7 +81,11 @@ PYTHONPATH="$RLINF_HUB_PATH/envs/robotwin_extra_seeds" python -m robotwin_extra_
 PYTHONPATH="$PWD/envs/robotwin_extra_seeds:$RLINF_PATH" pytest -q envs/robotwin_extra_seeds/tests
 ```
 
-测试检查文件格式和取值范围、与 RLinf 的 `train_seeds.json` 和 `eval_seeds.json` 都没有重叠、脚本的 `--write-seeds` 能从筛选记录还原出该文件、筛选在被中断截断的一行之后能接着跑、错误的 `--seeds` 范围和不存在的 `--out` 会报错退出、示例配置能组合出来且两个 seed 路径都能解析，以及 RLinf 的 `RoboTwinEnv` 能从 RLinf 仓库外的 `seeds_path` 读到这些 seed。在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`11 passed`。
+在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`18 passed`。测试覆盖三部分：
+
+- seed 文件：格式、取值范围，以及与 RLinf 的 `train_seeds.json`、`eval_seeds.json` 都不重叠；
+- 筛选脚本：`judge` 按 RoboTwin 的判据接受或拒绝 seed；中断留下半行记录后能接着筛；错误的 `--seeds` 范围会报错；`--write-seeds` 能还原出 seed 文件，遇到无法导出的记录文件会拒绝；
+- RLinf：按“使用”一节的环境变量能组合出示例配置，`RoboTwinEnv` 能从 RLinf 仓库外的 `seeds_path` 读到这些 seed。
 
 筛选结果来自 RLinf#1951，本次迁移没有重跑：
 
