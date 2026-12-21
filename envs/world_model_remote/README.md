@@ -72,7 +72,7 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
     "env.train.remote.server_urls=[http://127.0.0.1:8010]" \
     env.train.remote.model=<served_model_id> \
     actor.model.model_path=/path/to/robotwin_adjust_bottle_pi05_single_view_sft \
-    actor.model.openpi.norm_stats_path=/path/to/robotwin_adjust_bottle_pi05_single_view_sft/assets/robotwin_clean \
+    actor.model.openpi_data.norm_stats_path=/path/to/robotwin_adjust_bottle_pi05_single_view_sft/assets/robotwin_clean \
     env.train.initial_image_path=/path/to/robotwin_adjust_bottle_init_frames/ \
     env.train.action_bridge.urdf_path=/path/to/RoboTwin/assets/embodiments/aloha-agilex/urdf/arx5_description_isaac.urdf \
     env.train.action_bridge.srdf_path=/path/to/RoboTwin/assets/embodiments/aloha-agilex/srdf/arx5_description_isaac.srdf \
