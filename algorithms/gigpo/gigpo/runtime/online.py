@@ -201,10 +201,12 @@ class AlfworldRolloutOwner:
         for turn in range(self.cap):
             generated = []
             responses = []
+            model_seeds = []
             for i in range(n):
                 if not active[i]:
                     generated.append(None)
                     responses.append("<think></think><action>look</action>")
+                    model_seeds.append(None)
                     continue
                 if obs["anchor"][i] != infos[i]["observation_text"]:
                     raise ContractError("pre-action raw Anchor mismatch")
@@ -217,6 +219,7 @@ class AlfworldRolloutOwner:
                 )
                 generated.append(result)
                 responses.append(result["response_text"])
+                model_seeds.append(model_seed)
             nxt, rewards, dones, next_infos = self.manager.step(responses)
             for i, identity in enumerate(self.episode_ids):
                 if not active[i]:
@@ -265,7 +268,7 @@ class AlfworldRolloutOwner:
                     "environment_action_valid": environment_action_valid,
                     "action_admissible": action_admissible,
                     "environment_action": response["response_text"],
-                    "sampling_seed": model_seed,
+                    "sampling_seed": model_seeds[i],
                     "sampling_seed_identity": ["model", identity, turn],
                     "done": done,
                     "won": won,

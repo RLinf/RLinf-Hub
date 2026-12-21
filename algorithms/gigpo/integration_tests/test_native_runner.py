@@ -195,3 +195,16 @@ def test_native_runner_worker_duration_contracts():
         assert wrapped.__name__ == method
         assert wrapped.__wrapped__.__name__ == method
         assert f'@Worker.timer("{method}")' in inspect.getsource(wrapped)
+
+
+def test_apply_actor_buckets_measures_downcast_precision_error():
+    import torch
+
+    receiver = torch.nn.Linear(2, 2, bias=False).to(dtype=torch.bfloat16)
+    source = torch.full((2, 2), 1.0001, dtype=torch.float32)
+    receipt = apply_actor_buckets(
+        receiver, iter([{"bucket_length": 1, "weight": source}])
+    )
+    expected = float((receiver.weight.detach().float() - source).abs().max())
+    assert expected > 0.0
+    assert receipt["max_weight_error"] == pytest.approx(expected)

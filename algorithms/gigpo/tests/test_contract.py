@@ -389,5 +389,26 @@ class ContractValidationTests(unittest.TestCase):
         )
 
 
+class PackageAndCpuSmokeTests(unittest.TestCase):
+    def test_public_math_api_imports_without_rlinf(self):
+        from gigpo.math import GiGPOBatch, GiGPOConfig, compute_gigpo, validate_batch
+
+        self.assertTrue(GiGPOBatch)
+        self.assertTrue(GiGPOConfig)
+        self.assertTrue(callable(compute_gigpo))
+        self.assertTrue(callable(validate_batch))
+
+    def test_golden_batch_executes_on_cpu(self):
+        from gigpo.math import compute_gigpo
+
+        batch = golden_batch()
+        output = compute_gigpo(batch, GiGPOConfig(gamma=0.5))
+        self.assertEqual(output.discounted_step_return.device.type, "cpu")
+        self.assertEqual(output.joint_advantage.device.type, "cpu")
+        self.assertEqual(len(output.advantages), len(batch.row_ids))
+        self.assertTrue(all(row.device.type == "cpu" for row in output.advantages))
+        self.assertTrue(all(torch.isfinite(row).all() for row in output.advantages))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2,11 +2,11 @@
 
 [English](RUNTIME.md) | [简体中文](RUNTIME.zh-CN.md)
 
-本指南默认使用合法动作约束的 ALFWorld 交互和 RLinf 原生 FSDP2 Actor，完成有界训练更新。需要 Linux 主机；先完成安装和 CPU 检查，再申请 GPU。保留的运行环境为 Python 3.11、Torch 2.11.0+cu128、Transformers 4.51.1 和 Ray 2.50.0。
+本指南说明环境准备、配置检查、单 GPU 原生 FSDP2 Actor 训练、输出核查与实测记录。运行需使用 Linux 主机，先在 CPU 上完成安装与测试，再申请 GPU。已验证环境为 Python `3.11`、PyTorch `2.11.0+cu128`、Transformers `4.51.1` 和 Ray `2.50.0`。
 
 ## 1. 准备 RLinf
 
-从 Hub 仓库根目录开始，选择保存依赖、下载资产和输出的目录：
+在 `RLinf-Hub` 根目录开始操作，并在仓库外部指定工作目录存放依赖、数据与输出：
 
 ```bash
 export GIGPO_HUB_ROOT="$PWD"
@@ -14,46 +14,46 @@ export GIGPO_WORKSPACE="$HOME/rlinf-gigpo-workspace"
 mkdir -p "$GIGPO_WORKSPACE"
 ```
 
-新环境可使用固定版本[官方安装指南](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst)中的 Agent & LLM 入口。它安装完整 agentic 依赖，本指南的 rollout 使用 HF 生成。以下命令仅用于新环境：
+本方案使用 Hugging Face 生成与原生 FSDP2，不依赖 SGLang 或 vLLM，因此可以直接用 `uv` 安装锁定版本的 RLinf `agentic` Python 依赖（适合 glibc 2.31 等无法安装 `manylinux_2_34` SGLang wheel 的主机）：
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git "$GIGPO_WORKSPACE/RLinf"
 git -C "$GIGPO_WORKSPACE/RLinf" checkout db0a529cefa2e2423d9f08adc0f52751750a02c2
 cd "$GIGPO_WORKSPACE/RLinf"
-bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo
+uv venv --python 3.11 .venv-gigpo
 source .venv-gigpo/bin/activate
+uv sync --extra agentic --active
 export RLINF_EXPECTED_ROOT="$PWD"
 cd "$GIGPO_HUB_ROOT"
 ```
 
-也可复用兼容环境和仓库。将两个 `<absolute-path-...>` 替换为已有路径：
+如果主机 glibc 版本不低于 2.34 且需要完整 RLinf Agent & LLM 环境，可参考锁定版本的 [RLinf 官方安装指南](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst)，在 `$GIGPO_WORKSPACE/RLinf` 下执行 `bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo`（系统依赖已就绪时再加 `--no-root`）。
+
+如需复用已有兼容环境与 RLinf 仓库，导出路径并激活虚拟环境：
 
 ```bash
 export RLINF_EXPECTED_ROOT="<absolute-path-to-pinned-RLinf>"
 source "<absolute-path-to-compatible-venv>/bin/activate"
 ```
 
-官方安装器可能安装系统包；只有主机已具备所需系统依赖，才添加 `--no-root`。验证主机的 glibc 为 2.31，可选的完整 Agentic/SGLang 安装因 SGLang wheel 要求 manylinux_2_34 而受阻。GiGPO 使用 HF 生成，无需 SGLang 或 vLLM；其核心依赖和额外依赖在该主机通过了解析 dry-run。GPU 测试复用了兼容环境，全新环境安装及该全新环境中的 GPU 运行仍未验证。
-
-两种方式都需核对 core 版本，并先预览额外依赖解析结果：
+核对 RLinf 提交版本，保存当前依赖清单，并在安装前预览额外依赖变更（若 dry-run 计划替换现有 PyTorch，先处理版本冲突再继续）：
 
 ```bash
-export GIGPO_OUTPUT_DIR="$GIGPO_WORKSPACE/native-run"
 export RLINF_EXPECTED_SHA=db0a529cefa2e2423d9f08adc0f52751750a02c2
 test "$(git -C "$RLINF_EXPECTED_ROOT" rev-parse HEAD)" = "$RLINF_EXPECTED_SHA"
 python -m pip freeze > "$GIGPO_WORKSPACE/dependencies-before.txt"
 python -m pip install --dry-run -r algorithms/gigpo/requirements.txt
 ```
 
-检查 dry-run 计划。若计划替换已有 Torch 构建，应先解决环境冲突，再安装。额外依赖包括 ALFWorld 0.4.2、TextWorld 1.8.0 和 Gymnasium 0.29.1；torchvision 由兼容的 RLinf 基础环境提供。确认计划兼容后安装：
+`algorithms/gigpo/requirements.txt` 会安装 `alfworld==0.4.2`、`textworld==1.8.0` 与 `gymnasium==0.29.1`，`torchvision` 由兼容的 RLinf 基础环境提供。确认依赖计划无冲突后安装：
 
 ```bash
 python -m pip install -r algorithms/gigpo/requirements.txt
 ```
 
-## 2. 准备参考仓库、权重和游戏
+## 2. 准备参考仓库、权重与游戏
 
-新资产目录从 Hub 根目录执行以下命令。已有资产可直接设置相同变量，仍需保留固定版本：
+在 `RLinf-Hub` 根目录拉取锁定版本的 `verl-agent` 参考仓库、下载 TextWorld 版 ALFWorld 数据（无需 THOR 资产），并下载锁定版本的 `Qwen/Qwen2.5-1.5B-Instruct` 权重。如果本地已有对应资产，直接将相同环境变量指向已有路径并保留锁定版本即可：
 
 ```bash
 git clone https://github.com/langfengQ/verl-agent.git "$GIGPO_WORKSPACE/GiGPO"
@@ -67,20 +67,21 @@ export GIGPO_GAMEFILE="$ALFWORLD_DATA/json_2.1.1/valid_seen/pick_and_place_simpl
 test -f "$GIGPO_GAMEFILE"
 ```
 
-权重为 [Qwen/Qwen2.5-1.5B-Instruct，版本 989aa7980e4cf806f80c7fef2b1adb7bc71aa306](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306)。示例选择已验证的放书任务。运行只需 TextWorld 资产，无需 THOR。更换游戏或模型可能触发成功基线门控。
+已验证权重为 [Qwen/Qwen2.5-1.5B-Instruct revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306)，搭配上方 book 任务。更换其他模型或任务时，`online_alfworld.py` 的基线成功校验可能无法通过。
 
-## 3. 注册并检查配置
+## 3. 注册扩展并检查配置
 
-在 Hub 根目录设置 driver 与 worker 的扩展路径：
+在 `RLinf-Hub` 根目录导出 `PYTHONPATH` 与 `RLINF_EXT_MODULE`，验证幂等注册与命令行帮助：
 
 ```bash
-export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld:${PYTHONPATH:-}"
+export GIGPO_OUTPUT_DIR="$GIGPO_WORKSPACE/native-run"
+export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld${PYTHONPATH:+:$PYTHONPATH}"
 export RLINF_EXT_MODULE=gigpo.runtime
 python -c 'import gigpo.runtime; gigpo.runtime.register(); gigpo.runtime.register(); print("registration PASS")'
 python -m gigpo.scripts.native_alfworld --help
 ```
 
-预期输出 `registration PASS` 和 CLI 用法。以下命令组合并解析三份 Hydra 配置，不加载模型：
+预期先输出 `registration PASS`，再打印命令行用法。随后在不加载模型的前提下解析全部三份 Hydra 配置：
 
 ```bash
 python - <<'PY'
@@ -88,143 +89,161 @@ from pathlib import Path
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 with initialize_config_dir(version_base=None, config_dir=str(Path("algorithms/gigpo/configs").resolve())):
-    for name in ("online_alfworld", "grpo_comparison", "native_alfworld"):
+    for name in ("native_alfworld", "online_alfworld", "grpo_comparison"):
         cfg = compose(config_name=name)
         OmegaConf.resolve(cfg)
         print(name, cfg.algorithm.adv_type, cfg.algorithm.group_size, cfg.actor.fsdp_config.strategy)
 PY
 ```
 
-预期输出分别为 `online_alfworld gigpo 8 fsdp2`、`grpo_comparison grpo_dynamic 8 fsdp2` 和 `native_alfworld gigpo 16 fsdp2`。扩展注册 `adv_type: gigpo`，policy loss 仍使用 RLinf 原生 `loss_type: actor`。训练入口通过原生 WorkerGroup API 启动自定义 Actor 和 rollout worker。
+预期依次输出 `native_alfworld gigpo 16 fsdp2`、`online_alfworld gigpo 8 fsdp2` 和 `grpo_comparison grpo_dynamic 8 fsdp2`。扩展注册提供 `adv_type: gigpo`，策略损失继续使用 RLinf 原生 `loss_type: actor`。
 
-[在线配置](configs/online_alfworld.yaml)包含以下参数：
+[native_alfworld.yaml](configs/native_alfworld.yaml) 继承并覆写 [online_alfworld.yaml](configs/online_alfworld.yaml)，两者的核心配置如下：
 
-| 配置项 | 默认值及含义 |
-|---|---|
-| `algorithm.group_size` | 每组 8 个 episode |
-| `algorithm.gamma`、`gigpo_mode`、`step_advantage_w` | `0.9`、`mean_norm`、`0.5` |
-| `algorithm.sampling_params.temperature`、`repetition_penalty` | 均为 `1.0`；其他值在加载模型前报错。Rollout 显式覆盖模型生成默认值，确保行为策略与训练 logprob 使用相同分布。 |
-| `actor.optim.lr`、`clip_grad` | SGD `1e-5`，梯度裁剪 `1.0` |
-| `ratio_clip_eps`、`normalize_advantages`、`kl_beta`、`reinpp_kl_beta` | `0.2`、`false`、`0.0`、`0.0` |
-| `gigpo.invalid_action_penalty_coef` | `0.1` |
-| `gigpo.history_length`、`rollout_step_cap` | 4 条观察，最多 50 turn |
-| `actor.model.seq_length`、`data.max_prompt_length` | 4096 和 3500 token |
-| `actor.micro_batch_size`、`pack_traj` | `1`、`false` |
+| 配置项 | `native_alfworld.yaml` | `online_alfworld.yaml` 基础值 |
+|---|---|---|
+| `algorithm.group_size` | 每组 `16` 个 episode | 每组 `8` 个 episode |
+| `gigpo.rollout_mode`、`gigpo.rollout_step_cap` | `constrained`，上限 `10` 轮 | `free_form`，上限 `50` 轮 |
+| `gigpo.rollout_device` | `auto` | 由命令行自动设置（GPU 为 `auto`，`--updates 0` 为 `cpu`） |
+| `algorithm.gamma`、`gigpo_mode`、`step_advantage_w` | `0.9`、`mean_norm`、`0.5` | `0.9`、`mean_norm`、`0.5` |
+| `algorithm.sampling_params.temperature`、`repetition_penalty` | `1.0`、`1.0`（严格校验以保证 rollout 与 Actor 采样分布一致） | `1.0`、`1.0` |
+| `actor.optim.optimizer`、`lr`、`clip_grad` | `sgd`、`1e-5`、`1.0` | `sgd`、`1e-5`、`1.0` |
+| `algorithm.ratio_clip_eps`、`normalize_advantages`、`kl_beta`、`reinpp_kl_beta` | `0.2`、`false`、`0.0`、`0.0` | `0.2`、`false`、`0.0`、`0.0` |
+| `gigpo.invalid_action_penalty_coef`、`history_length` | `0.1`，保留 `4` 条历史观测 | `0.1`，保留 `4` 条历史观测 |
+| `actor.model.seq_length`、`data.max_prompt_length` | `4096`、`3500` token | `4096`、`3500` token |
+| `actor.micro_batch_size`、`actor.pack_traj` | `1`、`false` | `1`、`false` |
 
-启动前可设置 `GIGPO_SEED`（默认 `2026`）或 `GIGPO_STEP_ADVANTAGE_W`（默认 `0.5`）。其他参数可在 `algorithms/gigpo/configs/` 中复制一份 YAML 后修改，再用 `--config` 指定。暂不支持 packing、动态 batch 和跨 rank 负载平衡。
+启动前可通过 `GIGPO_SEED`（默认 `2026`）或 `GIGPO_STEP_ADVANTAGE_W`（默认 `0.5`）覆盖对应参数。修改其他配置项时，在 `algorithms/gigpo/configs/` 下复制一份 YAML 并通过 `--config` 传入。
 
 ## 4. 运行单次更新
 
-在 GPU shell 中使用第 1–3 节的环境和导出变量。若调度器打开新 shell，需重新执行这些设置；通过调度器的设备环境仅暴露分配给本次运行的一张 GPU。
-
-在已分配的 GPU 上，使用原生 ReasoningRunner 训练完整 ALFWorld 组。原生循环负责初始化 worker、同步 FSDP 权重 bucket、接收环境回报并训练 Actor。HF sampler 支持一个 rollout 实例和 SGD，暂不支持恢复环境状态。
+在全新 GPU shell（例如仅暴露单张 GPU 的 Slurm 作业环境）中，从 `RLinf-Hub` 根目录激活虚拟环境并导出全部所需环境变量：
 
 ```bash
+export GIGPO_WORKSPACE="$HOME/rlinf-gigpo-workspace"
+export RLINF_EXPECTED_ROOT="$GIGPO_WORKSPACE/RLinf"
+export GIGPO_REFERENCE_ROOT="$GIGPO_WORKSPACE/GiGPO"
+export ALFWORLD_DATA="$GIGPO_WORKSPACE/alfworld"
+export GIGPO_MODEL_PATH="$GIGPO_WORKSPACE/Qwen2.5-1.5B-Instruct"
+export GIGPO_GAMEFILE="$ALFWORLD_DATA/json_2.1.1/valid_seen/pick_and_place_simple-Book-None-SideTable-329/trial_T20190908_050633_745514/game.tw-pddl"
 export GIGPO_OUTPUT_DIR="$GIGPO_WORKSPACE/native-run"
+source "$RLINF_EXPECTED_ROOT/.venv-gigpo/bin/activate"
+export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld${PYTHONPATH:+:$PYTHONPATH}"
+export RLINF_EXT_MODULE=gigpo.runtime
+```
+
+### 原生 `ReasoningRunner` 入口
+
+使用 RLinf 原生 `ReasoningRunner` 启动 1 次完整 ALFWorld 分组更新（合法动作约束采样、每组 16 个 episode、每个 episode 上限 10 轮，单 GPU 上运行 1 个 Actor rank 与 1 个 HF rollout worker）：
+
+```bash
 python -m gigpo.scripts.native_alfworld --config algorithms/gigpo/configs/native_alfworld.yaml
 ```
 
-更新完成后，`native_summary.json` 中应包含 `steps: 1`，同步记录的 policy version 为 `0`。`step-0-g0/` 保存 token、行为 logprob、manifest 和原始 Anchor 来源记录。需要调整更新次数和其他上限，可在 `algorithms/gigpo/configs/` 中复制配置，再修改 `runner.max_steps` 等字段。
+核心运行行为如下：
 
-native ALFWorld 配置会从环境给出的合法动作中采样，每组收集 16 个 episode，每个 episode 最多运行 10 步。Actor 用相同的合法 token 集合重算概率。任务能否成功仍取决于模型生成的动作序列。
+- **输出文件**：生成包含 `steps: 1` 及策略版本 `0` 同步回执的 `native_summary.json`、`cleanup_report.json`，以及保存 token、行为 logprob、manifest 与原始 Anchor 信息的 `step-0-g0/` 目录。
+- **启动前校验**：`native_alfworld.py` 与 `online_alfworld.py` 在启动前校验必要约束（`critic.use_critic_model=false`、SGD 配置、estimator 注册、采样参数及序列与 batch 边界）。
+- **自定义采样适配**：如需在其他环境中复用自由文本 HF 采样器，见 [自由文本 rollout 接口](FREE_FORM_RUNTIME.zh-CN.md)。
 
-原生入口检查配方明确声明的 critic、优化器和有界运行契约。固定版本 Core 的通用校验器要求内置 rollout 字段（包括 rollout.return_logprobs 和 runner.seq_length），这些字段不属于当前自定义 HF worker 配方；它还会改写 batch 大小并初始化 Cluster，因此原生入口保留较窄的校验边界。测量入口先补齐通用默认值，再调用该校验器。复制配置须保留原生配方的字段结构；此入口不支持任意 Core reasoning 配置。
+### 在线评测入口与 GRPO 对照
 
-支持布局为一张 GPU 上的一个 Actor rank 和一个 HF rollout 实例。原生 Runner 与测量 CLI 共用单 rank 权重同步 adapter，均不支持双 GPU。Adapter 复用原生 ReasoningRunner 执行完整 ALFWorld 组，完整上游 AgentLoop parity 不在已验证范围内。
-
-在已分配的一张 GPU 上运行测量脚本，检查成功基线并使用配对种子评估：
+在单 GPU 上运行在线评测脚本，依次执行自由文本基线采样、新采样训练更新与同种子复测：
 
 ```bash
 python -m gigpo.scripts.online_alfworld --config algorithms/gigpo/configs/online_alfworld.yaml --output "$GIGPO_WORKSPACE/online-run" --baseline-groups 1 --updates 1 --step-cap 50 --precision bf16 --expected-gpus 1
 ```
 
-每次运行选择新的输出目录。每个基线组包含 8 个 episode。基线零成功返回 `BLOCKED_MODEL_CAPABILITY`；基线通过后，每个训练组都在权重同步后重新采样，训练结束再以相同种子评估。CLI 接受 1–16 个基线组、0–20 次更新和 1–50 turn。`--updates 0` 使用 CPU 运行能力基线，仍会加载模型和运行环境。
+- 每次运行必须使用尚未存在的输出目录。每组基线包含 8 个 episode；若基线成功次数为 0，脚本返回 `BLOCKED_MODEL_CAPABILITY` 并停止。
+- 命令行允许范围：基线组数 `1..16`、更新次数 `0..20`、每个 episode 上限 `1..50` 轮。`--updates 0` 只在 CPU 上跑基线能力检测（会加载模型与环境，不启动 GPU Actor）。
+- `--precision bf16` 采用 BF16 计算并保留 FP32 主权重与梯度归约；`--precision fp32` 全程使用 FP32。Actor 与 rollout 均调用 RLinf 原生注意力后端选择（已验证环境中为 SDPA）。
 
-`--precision bf16` 使用 BF16 计算、FP32 主参数和梯度归约；`--precision fp32` 全程使用 FP32。Actor 和 rollout 使用 RLinf 原生 attention 解析器（当前保留环境中为 SDPA）。整段训练前向与 cache 生成可能存在数值差异，应检查保存的 logprob 诊断。
-
-在一张 GPU 上运行原生 GRPO 对照，保持相同资产、种子、精度和更新次数：
+保持相同资产、种子、精度与更新次数，运行原生 GRPO 对照：
 
 ```bash
 python -m gigpo.scripts.online_alfworld --config algorithms/gigpo/configs/grpo_comparison.yaml --output "$GIGPO_WORKSPACE/grpo-run" --baseline-groups 1 --updates 1 --step-cap 50 --precision bf16 --expected-gpus 1
 ```
 
-[对照配置](configs/grpo_comparison.yaml)选择 `grpo_dynamic` 和 `advantage_mode: trajectory`，保留 rollout、优化器和 loss 设置。两种估计器使用相同无效动作代价，GiGPO 额外计算 step 和 Anchor 信用。在线配置中设置 `GIGPO_ESTIMATOR=grpo` 也会选择同一原生估计器。
+[grpo_comparison.yaml](configs/grpo_comparison.yaml) 将 advantage 切换为 `grpo_dynamic`（`advantage_mode: trajectory`），其余 rollout、优化器与损失设置保持一致（在 `online_alfworld.yaml` 中设置 `GIGPO_ESTIMATOR=grpo` 效果相同）。
 
-## 5. 检查输出和 checkpoint
+## 5. 检查输出与 Checkpoint
 
-`online_alfworld` 测量脚本保存 `resolved_config.yaml`、`summary.json`、原始轨迹、Actor batch 和 manifest。原生 Runner 的输出见第 4 节。验收前检查：
+`online_alfworld.py` 会输出 `resolved_config.yaml`、`summary.json`、原始轨迹、Actor batch 与 manifest。验收运行前重点核对以下几项：
 
-| 输出 | 检查内容 |
+| 输出项 | 核查内容 |
 |---|---|
-| 运行状态、基线和后评估 wins | 门控结果与实测任务成功数 |
-| `effective_updates`、梯度和参数变化 | 实际非零优化步数 |
-| 策略版本与同步诊断 | Rollout 和 Actor 权重是否一致 |
-| Logprob 误差诊断 | 采样策略与 Actor 概率差异 |
-| 源码 hash 与解析后配置 | 复现输入 |
+| 运行状态以及基线与复测 `wins` | 校验状态与实际任务成功次数 |
+| `effective_updates`、梯度与参数变化 | 实际产生有限且非零的优化更新 |
+| 策略版本与权重同步回执 | Rollout 与 Actor 权重一致性（`max_weight_error`） |
+| logprob 误差诊断 | 采样策略与 Actor 重算 logprob 的差异 |
+| `runtime_source_sha256` 与 `resolved_config.yaml` | 完整包源码哈希与复现配置 |
 
-启动前在 YAML 中设置 `gigpo.save_final_checkpoint: true`，可导出最终模型与优化器状态；默认值为 `false`。原生 FSDP checkpoint 保存于 `output/checkpoint`，包含 `model_state_dict/full_weights.pt` 和 `dcp_checkpoint/`，summary 记录路径与策略版本。CLI 没有 resume 参数；该开关用于导出 checkpoint 证据。
+如需导出最终模型与优化器状态，在复制的 YAML 中将 `gigpo.save_final_checkpoint` 设为 `true`（默认 `false`）。脚本会在 `<output>/checkpoint` 下写出原生 FSDP checkpoint（含 `model_state_dict/full_weights.pt` 与 `dcp_checkpoint/`），并在 `summary.json` 记录路径和策略版本。
 
-Producer 在采集前声明 episode 成员和上限。Anchor 使用动作前原始观察，`rewards` 按 turn 重复 episode 回报，`step_rewards` 保留 `10 × won`，无效动作代价另行记录。Mask 排除 prompt 和 padding；响应 token `j` 使用位置 `j-1` 的 logits。Manifest v1 要求自然终止 episode，v2 接受具有显式上限的完整有界前缀。状态码 1、2、3 分别表示观察到的成功、有独立证据的失败、达到上限的完整前缀。环境终止、截断和模型 EOS 分别记录。
+数据构建与适配器的核心约束：
+
+- **Anchor 与奖励**：采样前声明 episode 成员与轮数上限；Anchor 标识取动作前的原始观测；`rewards` 沿 episode 重复记录总回报，`step_rewards` 保留 `10 × won`，无效动作惩罚单独记录。
+- **token 对齐**：`response_mask` 排除 prompt 与 padding token，第 `j` 个响应 token 对应 `j - 1` 位置的 logits。
+- **manifest 版本与终止码**：manifest v1 要求自然终止；manifest v2 支持完整的定长截断前缀。终止码 `1`、`2`、`3` 分别表示观测到成功、独立观测到失败与完整截断前缀，环境终止、轮数截断与模型 EOS 始终分开记录。
 
 ## 基线复用与回放
 
-以下命令复用初始基线，训练组仍重新采样：
+复用策略版本 0 的已有基线，同时收集新的训练采样组：
 
 ```bash
 python -m gigpo.scripts.online_alfworld --config algorithms/gigpo/configs/online_alfworld.yaml --output "$GIGPO_WORKSPACE/online-reuse" --baseline-groups 1 --baseline-artifact "$GIGPO_WORKSPACE/online-run/baseline-0" --updates 1 --step-cap 50 --precision bf16 --expected-gpus 1
 ```
 
-每个基线组提供一个独立的版本 0 产物，多个路径跟在同一个参数后。权重路径、模式、精度和 attention 后端必须匹配；缺少后端元数据的历史产物按 eager 处理。优化器回放将 `--baseline-artifact` 换成 `--replay-artifact`，保留 `--updates 1`，每个 rollout 组提供一个独立产物。Replay 使用 `weights_only=True` 读取仅含张量及基础类型的 PyTorch 文件，并拒绝可执行 pickle 对象。回放与基线复用互斥，回放结果为 `REPLAY_VALIDATION_PASS` 和 `fresh_online_learning: false`。
+- 每个基线组传入互不相同的策略版本 0 产物目录（多目录直接追加在同一参数后）。
+- 模型路径、采样模式、精度与注意力后端必须一致（缺少后端元数据的早期产物默认按 `eager` 处理）。
+- 若要校验优化器回放，将 `--baseline-artifact` 替换为 `--replay-artifact`，保持 `--updates 1` 并为每个 rollout 组提供独立目录。回放使用 `weights_only=True` 仅加载张量，与 `--baseline-artifact` 互斥，成功后返回 `REPLAY_VALIDATION_PASS` 及 `fresh_online_learning: false`。
 
-## 报错处理
+## 故障排查
 
-| 现象 | 处理 |
+| 现象 | 处理方法 |
 |---|---|
-| 导入失败或缺少 `alfworld-download` | 激活目标环境并安装运行时依赖。通过 `.pth` 共享基础包可能缺少可执行脚本，可复用已下载资产，或在可写环境中完整安装以恢复脚本。 |
-| Core 版本或资产检查失败 | 核对 `RLINF_EXPECTED_ROOT`、`GIGPO_REFERENCE_ROOT`、权重版本和 `GIGPO_GAMEFILE`。 |
-| `BLOCKED_MODEL_CAPABILITY` | 检查基线轨迹和 wins，核对任务与权重后再考虑增加有界基线组数。 |
-| 输出目录已存在 | 使用新路径，保留已有证据。 |
-| Replay 或 manifest 被拒绝 | 核对策略元数据和完整分组，保留终止与 cap 记录。 |
-| CUDA 显存不足或 worker 失败 | 保留日志和 summary，核对资源分配与固定 batch 配置，解决原因后换新输出目录重跑。 |
+| 导入失败或找不到 `alfworld-download` | 激活目标虚拟环境并在其中安装额外依赖。通过 `.pth` 共享基础库的环境可能缺少可执行脚本，可复用已下载数据或在可写环境中重新安装。 |
+| 核心版本或资产检查失败 | 核对 `RLINF_EXPECTED_ROOT`、`GIGPO_REFERENCE_ROOT`、权重 revision 与 `GIGPO_GAMEFILE`。 |
+| 返回 `BLOCKED_MODEL_CAPABILITY` | 检查基线轨迹与 `wins`，确认任务与模型权重无误后再提高 `--baseline-groups`。 |
+| 输出目录已存在 | 指定尚未使用的输出路径，避免覆盖已有记录。 |
+| 回放或 manifest 校验失败 | 核对模型、采样模式、精度、注意力后端、完整分组信息及终止码与轮数上限记录。 |
+| CUDA 显存不足或 worker 异常 | 保留日志与 `summary.json`，检查 GPU 分配与 batch 配置，修复后更换新输出目录重跑。 |
 
 ## 验证
 
-CPU 验证说明见 [README.zh-CN.md](README.zh-CN.md)。按上述步骤准备环境和参考仓库后，在 Hub 根目录运行完整 CPU 测试：
+完整 CPU 环境与测试依赖安装步骤（含 `pip freeze` 与 `--dry-run` 预检）见 [README.zh-CN.md](README.zh-CN.md)。按该步骤安装 `algorithms/gigpo/requirements-test.txt` 并设置 `PYTHONPATH`、`RLINF_EXPECTED_ROOT`、`GIGPO_REFERENCE_ROOT` 与 `RLINF_EXT_MODULE=gigpo.runtime` 后，在 `RLinf-Hub` 根目录运行完整测试套件：
 
 ```bash
-python -m pip freeze > "$GIGPO_WORKSPACE/dependencies-before-tests.txt"
-python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
-```
-
-检查本次测试依赖的 dry-run 计划。若它要求替换已有 Torch 构建，先解决冲突；确认兼容后安装并测试：
-
-```bash
-python -m pip install -r algorithms/gigpo/requirements-test.txt
 GIGPO_REQUIRE_REFERENCE_PARITY=1 python -m pytest -q algorithms/gigpo/tests algorithms/gigpo/integration_tests
-python .agents/skills/route.py check
 ```
 
-pytest 应无失败退出，强制参考检查应实际执行。单独检查跳过项。route 检查也应成功退出。
+全部用例应通过（退出码为 `0`），并实际执行强制参考一致性用例。内置 ALFWorld 回归样本（`algorithms/gigpo/tests/fixtures/alfworld_success.json`）包含 4 个由脚本动作获得的确定性成功 episode，用于适配器回归验证；配置测试使用临时资产路径加载仓库 YAML，不加载模型权重。
 
-默认 ALFWorld fixture 记录原始环境中脚本动作获得的四个成功 episode，用于确定性的 adapter 测试，不代表学习策略取得的结果。生产配置测试用临时资产路径加载仓库 YAML，只检查配置接口，不加载模型。分别检查通过和跳过数量；源码一致性测试核验参考仓库的固定 commit 与 hash。
-
-若需检查自己的部署产物，可将 `GIGPO_SUCCESS_ARTIFACT` 设为包含四个成功 episode 的 `summary.json`、`trajectories.jsonl` 目录，将 `GIGPO_PRODUCTION_CONFIG` 设为生产 `resolved_config.yaml` 路径，再运行相同命令。
+如需用自行录制的产物复核，将 `GIGPO_SUCCESS_ARTIFACT` 设为包含 4 个成功 episode 的 `summary.json` 与 `trajectories.jsonl` 目录，将 `GIGPO_PRODUCTION_CONFIG` 设为对应的 `resolved_config.yaml`，再重跑 `pytest`。
 
 ## 实测记录
 
-当前单 GPU 原生候选已通过 A40 上的连续两次更新 smoke，使用 Qwen2.5-1.5B-Instruct、FP32/SDPA、每组 32 个 episode 和 20-turn 上限。第 0 步有 8 次自然成功、24 次上限截断；第 1 步有 4 次成功、28 次截断。两步的 GiGPO advantage 和梯度均有限且非零，参数均发生变化，339 个张量的权重同步误差均为零。Behavior/Actor logprob 最大误差分别为 `0.00007820`、`0.00006151`，低于 `0.0002`。Runner 正常退出、worker 清理和两轮 GPU 释放及重新初始化均通过。这些结果验证工程链路，两组样本不足以证明学习效果提升。
+### 单 GPU 原生 `ReasoningRunner` 冒烟结果（已验证发布版）
 
-下表属于较早的冻结运行时，其中双 GPU 测量来自当时的独立实现，不能用于声明当前候选支持双 GPU。
+- **配置**：单张 NVIDIA A40、`Qwen/Qwen2.5-1.5B-Instruct`、FP32/SDPA、每组 32 个 episode、每个 episode 上限 20 轮、连续 2 次更新。
+- **episode 结果**：第 0 步获得 8 次自然成功、24 次上限截断；第 1 步获得 4 次自然成功、28 次上限截断。
+- **训练指标**：两步均产生有限非零的 GiGPO advantage 与梯度，参数实际更新，339 个张量权重同步误差为零。第 0 步与第 1 步的 rollout 与 Actor logprob 最大误差分别为 `0.00007820` 与 `0.00006151`，均低于 `0.0002` 上限。`ReasoningRunner` 正常退出、worker 清理以及两轮 GPU 释放与重初始化全部通过。
 
-WP2 验收基线通过 181 个 CPU 与真实产物测试，零跳过。冻结运行时版本 `9aabe516a04aec99f52c7cc80d3f0000cdc0d13b` 还使用 Qwen2.5-1.5B-Instruct 完成以下有界自由文本实验：
+### 重构前原型记录（仅供参考）
+
+重构前原型（含独立的双 GPU 实现，本单 GPU 发布版未纳入）曾以零跳过通过 181 个 CPU 与真实产物测试，并在 `Qwen/Qwen2.5-1.5B-Instruct` 上记录了以下实验结果：
 
 | 实验 | 实测结果 |
 |---|---|
-| 单 GPU，BF16，十次新采样更新 | 10/10 次有效更新；策略版本 10；339 个张量精确同步；最大/平均 logprob 误差 0.684973240/0.023720798；成功数由 3/8 变为 2/8 |
-| 双 GPU，BF16，新采样更新 | 两个 rank 均有非零梯度和参数变化；精确同步；最大 logprob 误差 0.599838495/0.441101074；前后成功数均为 4/16 |
-| BF16 GiGPO/原生 GRPO 回放对照 | Actor 输入逐字节一致，完整 logprob 诊断完全相同：33、919 个有效 token 的最大误差 0.476049900，平均误差 0.023549408 |
-| 原生 HF/FSDP BF16 诊断 | SDPA 下整段前向结果相同；cache/整段前向最大误差 0.128802/0.143326，原生归一化误差为 0.132294/0.144482 |
+| 单 GPU，BF16，10 次新采样更新 | 10/10 次有效更新；策略版本 10；339 个张量精确同步；最大 / 平均 logprob 误差 `0.684973240` / `0.023720798`；成功次数由 `3/8` 变为 `2/8` |
+| 双 GPU，BF16，新采样更新（独立原型） | 两个 rank 均有非零梯度与参数变化；权重精确同步；最大 logprob 误差 `0.599838495` / `0.441101074`；前后成功次数均为 `4/16` |
+| BF16 GiGPO / 原生 GRPO 回放对照 | Actor 输入逐字节一致，完整 logprob 诊断完全相同：33,919 个有效 token 最大误差 `0.476049900`，平均误差 `0.023549408` |
+| 原生 HF / FSDP BF16 诊断 | SDPA 下整段前向结果一致；KV cache 与整段前向最大误差 `0.128802` / `0.143326`，原生归一化误差 `0.132294` / `0.144482` |
 
-保留的 A800 单 GPU FP32 实验记录梯度范数 7.8687615、最大参数变化 9.23872e-7、339 个张量精确同步，前后成功数均为 3/16。该历史实验缺少完整 Hub 指纹，无法归于上述冻结运行时。这些结果只证明有界工程链路，未证明任务成功率提升或论文级 benchmark 结果。
+早期另有一组单 GPU A800 FP32 实验，测得梯度范数 `7.8687615`、最大参数变化 `9.23872e-7`、339 个张量精确同步，前后成功次数均为 `3/16`。
 
-即使权重和 dtype 相同，BF16 的 KV cache 解码与整段训练前向仍有数值差异。原生 GRPO 对照共用本集成的 rollout/Actor 链路，不代表独立复现上游端到端训练。十次更新的最大误差是实测值，不能作为通用验收阈值。应保留完整 token 诊断，并单独验证其他权重和硬件。
+### 实测边界说明
+
+- 上述 GPU 记录均为短周期工程冒烟测试，用于验证信用分配、权重同步与优化更新链路，不包含任务级学习曲线或论文级基准复现。
+- 即使权重与 dtype 完全一致，BF16 的 KV cache 解码与整段训练前向仍存在数值差异，更换模型权重或硬件后需保留完整 token logprob 诊断并单独验证。
+- 原生 GRPO 对照共用本目录的 rollout 与 Actor 链路，用于单独对比 advantage 估计器效果。

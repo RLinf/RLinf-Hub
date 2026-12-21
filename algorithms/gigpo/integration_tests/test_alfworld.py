@@ -61,7 +61,12 @@ def cfg(mode="mean_norm", gamma=0.9):
 
 
 def dispatch(batch, config):
-    load_user_extension_module()
+    if os.environ.get("RLINF_EXT_MODULE"):
+        load_user_extension_module()
+    else:
+        from gigpo import register
+
+        register()
     return calculate_adv_and_returns(
         **build_dynamic_advantage_kwargs(
             batch,
@@ -75,7 +80,7 @@ def dispatch(batch, config):
 
 def official_reference(batch, config, catalog=None):
     """Actual DataProto and unchanged pinned reference, chronology restored."""
-    from algorithms.gigpo.tests.reference_oracle import (
+    from tests.reference_oracle import (
         _load_official_module,
         reference_source_available,
     )

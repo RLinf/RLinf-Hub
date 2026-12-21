@@ -43,7 +43,10 @@ def _display_identity(value):
 
 
 def emit_sync_event(role: str, stage: str, **fields: Any) -> None:
-    """Write one JSON event; diagnostic I/O must never affect training."""
+    """Write one JSON event when GIGPO_SYNC_LOG_DIR is set."""
+    log_dir = os.environ.get("GIGPO_SYNC_LOG_DIR")
+    if not log_dir:
+        return
     try:
         actor_id = None
         try:
@@ -72,7 +75,6 @@ def emit_sync_event(role: str, stage: str, **fields: Any) -> None:
             _LOGGER.info("GIGPO_SYNC %s", encoded.rstrip())
         except Exception as exc:  # noqa: BLE001 - logger failure is non-fatal.
             record["logger_error"] = type(exc).__name__
-        log_dir = os.environ.get("GIGPO_SYNC_LOG_DIR")
         if log_dir:
             path = Path(log_dir)
             path.mkdir(parents=True, exist_ok=True)
@@ -91,7 +93,9 @@ def emit_sync_event(role: str, stage: str, **fields: Any) -> None:
 
 
 def install_collective_observers(worker: Worker, role: str) -> None:
-    """Observe existing public Worker/Collective seams without core patches."""
+    """Observe RLinf collective seams only when GIGPO_SYNC_LOG_DIR is enabled."""
+    if not os.environ.get("GIGPO_SYNC_LOG_DIR"):
+        return
     original_get_group = getattr(worker, "_get_collective_group", None)
     if original_get_group is None or getattr(
         original_get_group, "_gigpo_observed", False

@@ -1,10 +1,8 @@
 # Copyright 2026 The RLinf Authors.
 # SPDX-License-Identifier: Apache-2.0
-
-from __future__ import annotations
-
 """Stable, domain-separated seeds for environment and model sampling."""
 
+from __future__ import annotations
 
 from typing import TYPE_CHECKING
 

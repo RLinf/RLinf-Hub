@@ -133,3 +133,35 @@ def test_cleanup_helper_is_idempotent(tmp_path):
     assert logger_calls == ["finish"]
     assert second["worker_groups"][0]["status"] == "ALREADY_CLOSED"
     assert second["metric_logger"] == "ALREADY_FINISHED"
+
+
+def test_online_native_group_close_is_repeatable():
+    from gigpo.scripts.online_alfworld import close_worker_groups
+
+    group = _empty_group()
+    assert close_worker_groups((("actor", group),)) == []
+    assert close_worker_groups((("actor", group),)) == []
+    assert group.worker_info_list == []
+    assert group._cluster is None
+
+
+def test_online_cleanup_one_failure_does_not_skip_other_group():
+    from gigpo.scripts.online_alfworld import close_worker_groups
+
+    rollout = _empty_group()
+    actor = _empty_group()
+    with (
+        patch.object(rollout, "_close", side_effect=RuntimeError("cleanup failed")),
+        patch.object(actor, "_close", wraps=actor._close) as close_actor,
+    ):
+        errors = close_worker_groups(
+            (("rollout", rollout), ("actor", actor), ("absent", None))
+        )
+    close_actor.assert_called_once_with()
+    assert errors == [
+        {
+            "worker_group": "rollout",
+            "exception_type": "RuntimeError",
+            "message": "cleanup failed",
+        }
+    ]

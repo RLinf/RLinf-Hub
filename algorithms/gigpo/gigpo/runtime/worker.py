@@ -1,6 +1,6 @@
 # Copyright 2026 The RLinf Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Native RLinf FSDP2 legal-command backend; experiment controls live in tools."""
+"""Native RLinf FSDP2 Actor backend for GiGPO multi-turn ALFWorld training."""
 
 from __future__ import annotations
 
@@ -130,7 +130,11 @@ class GiGPOMAFSDPActor(MAFSDPActor):
     ) -> TokenRows | tuple[TokenRows, TokenRows]:
         if self.cfg.gigpo.get("rollout_mode", "free_form") == "free_form":
             return super().forward_batch(m_batch, calculate_entropy)
-        device = self.torch_platform.current_device()
+        device = (
+            torch.device(self.torch_device_type, self.torch_platform.current_device())
+            if self.torch_platform is not None and self.torch_device_type
+            else torch.device("cpu")
+        )
         width = max(map(len, m_batch["input_ids"]))
         keys = (
             "input_ids",

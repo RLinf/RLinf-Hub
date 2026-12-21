@@ -87,7 +87,7 @@ def verify_source_sha256():
 
 def _load_official_module():
     verify_source_sha256()
-    module_name = "phase_1_5_pinned_gigpo_core"
+    module_name = "gigpo_pinned_reference_core"
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing

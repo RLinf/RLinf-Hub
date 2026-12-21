@@ -207,3 +207,24 @@ def test_worker_address_logging_uses_canonical_name():
 
     assert _display_identity(Address()) == "GiGPORollout:0"
     assert _display_identity((Address(), 0)) == ["GiGPORollout:0", 0]
+
+
+def test_collective_observer_and_emit_are_noops_without_sync_log_dir(monkeypatch):
+    monkeypatch.delenv("GIGPO_SYNC_LOG_DIR", raising=False)
+    logged = []
+    monkeypatch.setattr(
+        "gigpo.runtime.sync_diagnostics._LOGGER.info",
+        lambda *args: logged.append(args),
+    )
+
+    class Worker:
+        def _get_collective_group(self, peer):
+            return peer
+
+    worker = Worker()
+    original = worker._get_collective_group
+    install_collective_observers(worker, "rollout")
+    assert worker._get_collective_group == original
+    assert not getattr(worker._get_collective_group, "_gigpo_observed", False)
+    emit_sync_event("rollout", "recv_begin", group="ActorGroup")
+    assert logged == []

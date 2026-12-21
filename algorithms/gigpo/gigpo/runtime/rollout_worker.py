@@ -21,6 +21,7 @@ from pathlib import Path
 from rlinf.scheduler import Worker
 from rlinf.utils.utils import clear_memory
 
+from .config import resolve_reference_root
 from .seeds import derive_environment_seed
 from .sync_diagnostics import emit_sync_event as _emit_sync_event
 from .sync_diagnostics import install_collective_observers, summarize_tensors
@@ -29,6 +30,21 @@ from .sync_diagnostics import install_collective_observers, summarize_tensors
 def _sync_event(stage: str, **fields) -> None:
     """Emit best-effort JSON diagnostics without changing sync behavior."""
     _emit_sync_event("rollout", stage, **fields)
+
+
+def resolve_worker_device(
+    requested_device: str,
+    torch_device_type: str | None,
+    torch_platform: Any,
+):
+    """Resolve 'auto' to the active accelerator or CPU on accelerator-free hosts."""
+    import torch
+
+    if requested_device == "auto":
+        if torch_platform is not None and torch_device_type:
+            return torch.device(torch_device_type, torch_platform.current_device())
+        return torch.device("cpu")
+    return torch.device(requested_device)
 
 
 class GiGPOAlfworldRolloutWorker(Worker):
@@ -219,10 +235,8 @@ class GiGPOAlfworldRolloutWorker(Worker):
                 torch_dtype=dtype,
             ).eval()
             requested_device = self.cfg.gigpo.get("rollout_device", "cpu")
-            device = (
-                self.torch_platform.current_device()
-                if requested_device == "auto"
-                else torch.device(requested_device)
+            device = resolve_worker_device(
+                requested_device, self.torch_device_type, self.torch_platform
             )
             self._policy_model.to(device)
 
@@ -288,7 +302,6 @@ class GiGPOAlfworldRolloutWorker(Worker):
         from .production import to_rollout_result
 
         out = Path(output_dir)
-        root = Path(self.cfg.gigpo.root)
         self._ensure_policy()
         tokenizer, model = self._tokenizer, self._policy_model
         cap = self.cfg.gigpo.rollout_step_cap if step_cap is None else step_cap
@@ -296,9 +309,10 @@ class GiGPOAlfworldRolloutWorker(Worker):
             raise ValueError("positive explicit rollout cap required")
         started = time.perf_counter()
         game = self.cfg.gigpo.gamefile
+        reference_root = resolve_reference_root(self.cfg.gigpo)
         ecfg = yaml.safe_load(
             (
-                Path(self.cfg.gigpo.get("reference_root", str(root / "repos/GiGPO")))
+                reference_root
                 / "agent_system/environments/env_package/alfworld/configs/config_tw.yaml"
             ).read_text()
         )

@@ -247,5 +247,47 @@ class MathPropertyTests(unittest.TestCase):
         )
 
 
+class DifferentialOracleTests(unittest.TestCase):
+    def test_oracle_agrees_with_hand_checked_source_first_fixture(self):
+        from .differential_support import (
+            assert_outputs_close,
+            independent_result_for_batch,
+        )
+
+        batch = golden_batch()
+        config = GiGPOConfig(gamma=0.5, step_advantage_weight=0.5)
+        actual = compute_gigpo(batch, config)
+        expected = independent_result_for_batch(batch, config)
+
+        self.assertEqual(expected.row_ids, batch.row_ids)
+        self.assertEqual(expected.discounted_step_return, (1.0, 2.0, 3.0, 9.0))
+        for actual_value, hand_value in zip(
+            expected.episode_advantage, (1.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0, 7.0)
+        ):
+            self.assertAlmostEqual(actual_value, hand_value, delta=1e-15)
+        self.assertEqual(expected.step_advantage, (-1.0, 0.0, 1.0, 0.0))
+        self.assertEqual(expected.returns, expected.advantages)
+        assert_outputs_close(self, actual, expected, "Hub vs independent oracle")
+
+    def test_fixed_seed_cases_match_independent_oracle(self):
+        from .differential_support import (
+            RANDOM_CASES,
+            assert_outputs_close,
+            independent_result_for_batch,
+            randomized_cases,
+        )
+
+        case_count = 0
+        for name, batch, config in randomized_cases():
+            with self.subTest(case=name):
+                actual = compute_gigpo(batch, config)
+                expected = independent_result_for_batch(batch, config)
+                assert_outputs_close(
+                    self, actual, expected, f"{name} Hub vs float64 oracle"
+                )
+                case_count += 1
+        self.assertEqual(case_count, RANDOM_CASES)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

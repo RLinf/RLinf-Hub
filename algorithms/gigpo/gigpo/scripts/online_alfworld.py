@@ -120,6 +120,110 @@ def load_config(path: str):
     return cfg
 
 
+def collect_package_source_hashes() -> dict[str, str]:
+    """Hash every Python module in the gigpo package by POSIX relative path."""
+    package_root = Path(__file__).resolve().parents[1]
+    return {
+        path.relative_to(package_root).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for path in sorted(package_root.rglob("*.py"))
+    }
+
+
+def resolve_rollout_device(
+    updates: int,
+    expected_gpus: int,
+    device_type: str | None,
+    torch_platform,
+) -> str:
+    """Validate available accelerators and select a portable rollout device."""
+    device_count = torch_platform.device_count() if torch_platform is not None else 0
+    if updates and (
+        not device_type or device_type == "cpu" or device_count != expected_gpus
+    ):
+        raise RuntimeError(
+            f"expected {expected_gpus} accelerator devices of type {device_type}, "
+            f"found {device_count}"
+        )
+    return "auto" if updates else "cpu"
+
+
+def prepare_online_config(
+    cfg,
+    *,
+    updates: int,
+    expected_gpus: int,
+    precision: str | None = None,
+    rollout_groups: int | None = None,
+    device_type: str | None = None,
+    torch_platform=None,
+) -> dict[str, float]:
+    """Apply explicit narrow validation and CLI overrides before cluster launch."""
+    from rlinf.algorithms.registry import ADV_REGISTRY
+    from rlinf.scheduler.cluster.utils import load_user_extension_module
+
+    from gigpo import register
+    from gigpo.runtime.config import validate_online_config
+    from gigpo.runtime.estimator import configure_estimator
+    from gigpo.runtime.production import (
+        require_group_split,
+        require_sampling_distribution,
+    )
+
+    previous_extension = os.environ.get("RLINF_EXT_MODULE")
+    if previous_extension not in (None, "gigpo", "gigpo.runtime"):
+        raise RuntimeError(
+            f"RLINF_EXT_MODULE is {previous_extension!r}; expected 'gigpo' or 'gigpo.runtime'"
+        )
+    os.environ.setdefault("RLINF_EXT_MODULE", "gigpo")
+    try:
+        register()
+        load_user_extension_module()
+        if rollout_groups is not None:
+            if type(rollout_groups) is not int or rollout_groups < 1:
+                raise ValueError("rollout_groups must be a positive integer")
+            cfg.data.rollout_batch_size = rollout_groups
+        if expected_gpus not in (1, 2):
+            raise ValueError("bounded acceptance supports one or two Actor GPUs")
+        if precision is not None:
+            if precision not in ("fp32", "bf16"):
+                raise ValueError("precision must be fp32 or bf16")
+            cfg.actor.model.precision = "fp32"
+            cfg.actor.fsdp_config.mixed_precision.param_dtype = (
+                "bf16" if precision == "bf16" else "fp32"
+            )
+            cfg.actor.fsdp_config.mixed_precision.reduce_dtype = "fp32"
+            cfg.actor.fsdp_config.mixed_precision.buffer_dtype = (
+                "bf16" if precision == "bf16" else "fp32"
+            )
+            cfg.actor.fsdp_config.amp_autocast.enabled = precision == "bf16"
+            cfg.actor.fsdp_config.amp_autocast.precision = precision
+        optimizer_config = validate_online_config(cfg)
+        adv_type = str(cfg.algorithm.adv_type)
+        if adv_type not in ADV_REGISTRY:
+            raise ValueError(
+                f"unregistered algorithm.adv_type {adv_type!r}; "
+                f"registered: {sorted(ADV_REGISTRY)}"
+            )
+        configure_estimator(cfg.algorithm)
+        require_sampling_distribution(cfg.algorithm)
+        cfg.gigpo.rollout_device = resolve_rollout_device(
+            updates, expected_gpus, device_type, torch_platform
+        )
+        if updates == 0:
+            cfg.gigpo.cpu_threads = 4
+        cfg.actor.optim.total_training_steps = max(1, updates)
+        require_group_split(int(cfg.data.rollout_batch_size), expected_gpus)
+        return optimizer_config
+    except Exception:
+        if previous_extension is None:
+            os.environ.pop("RLINF_EXT_MODULE", None)
+        else:
+            os.environ["RLINF_EXT_MODULE"] = previous_extension
+        raise
+
+
 @contextmanager
 def preserve_process_state():
     """Restore RLinf and Python process globals after a bounded run."""
@@ -191,18 +295,14 @@ def _run_impl(
     import torch
     from omegaconf import OmegaConf
     from rlinf.scheduler import Channel, Cluster, NodePlacementStrategy, Worker
-    from rlinf.scheduler.cluster.utils import load_user_extension_module
     from rlinf.utils.attention import resolve_attn_implementation
+    from rlinf.utils.logging import get_logger
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
-    from gigpo.runtime.config import validate_supported_optimizer
-    from gigpo.runtime.estimator import configure_estimator
     from gigpo.runtime.production import (
         merge_rollout_results,
-        require_group_split,
         require_matching_attention,
         require_matching_precision,
-        require_sampling_distribution,
         resolve_rollout_precision,
         to_rollout_result,
     )
@@ -219,70 +319,20 @@ def _run_impl(
         )
     output.mkdir(parents=True, exist_ok=False)
     cfg = load_config(config)
-    previous_extension = os.environ.get("RLINF_EXT_MODULE")
-    if previous_extension not in (None, "gigpo", "gigpo.runtime"):
-        raise RuntimeError(
-            f"RLINF_EXT_MODULE is {previous_extension!r}; expected 'gigpo' or 'gigpo.runtime'"
-        )
-    os.environ.setdefault("RLINF_EXT_MODULE", "gigpo")
-    from gigpo import register
-
-    register()
-    from rlinf.config import validate_cfg
-    from rlinf.utils.logging import get_logger
-
     logger = get_logger()
-    try:
-        cfg = validate_cfg(cfg)
-    except Exception:
-        if previous_extension is None:
-            os.environ.pop("RLINF_EXT_MODULE", None)
-        else:
-            os.environ["RLINF_EXT_MODULE"] = previous_extension
-        raise
-    optimizer_config = validate_supported_optimizer(cfg.actor.optim)
-    configure_estimator(cfg.algorithm)
-    require_sampling_distribution(cfg.algorithm)
-    if rollout_groups is not None:
-        if type(rollout_groups) is not int or rollout_groups < 1:
-            raise ValueError("rollout_groups must be a positive integer")
-        cfg.data.rollout_batch_size = rollout_groups
-    if expected_gpus not in (1, 2):
-        raise ValueError("bounded acceptance supports one or two Actor GPUs")
-    if precision is not None:
-        if precision not in ("fp32", "bf16"):
-            raise ValueError("precision must be fp32 or bf16")
-        cfg.actor.model.precision = "fp32"
-        cfg.actor.fsdp_config.mixed_precision.param_dtype = (
-            "bf16" if precision == "bf16" else "fp32"
-        )
-        cfg.actor.fsdp_config.mixed_precision.reduce_dtype = "fp32"
-        cfg.actor.fsdp_config.mixed_precision.buffer_dtype = (
-            "bf16" if precision == "bf16" else "fp32"
-        )
-        cfg.actor.fsdp_config.amp_autocast.enabled = precision == "bf16"
-        cfg.actor.fsdp_config.amp_autocast.precision = precision
-    device_type = Worker.torch_device_type
-    device_count = Worker.torch_platform.device_count()
-    if updates and (device_type == "cpu" or device_count != expected_gpus):
-        raise RuntimeError(
-            f"expected {expected_gpus} accelerator devices of type {device_type}, "
-            f"found {device_count}"
-        )
-    cfg.gigpo.rollout_device = (
-        str(Worker.torch_platform.current_device()) if updates else "cpu"
+    optimizer_config = prepare_online_config(
+        cfg,
+        updates=updates,
+        expected_gpus=expected_gpus,
+        precision=precision,
+        rollout_groups=rollout_groups,
+        device_type=Worker.torch_device_type,
+        torch_platform=Worker.torch_platform,
     )
-    if updates == 0:
-        cfg.gigpo.cpu_threads = 4
-    if cfg.actor.model.precision not in ("fp32", "bf16"):
-        raise NotImplementedError("online acceptance supports fp32 or bf16")
-    cfg.actor.optim.total_training_steps = max(1, updates)
     rollout_precision = resolve_rollout_precision(cfg)
     attention_backend = resolve_attn_implementation()
     recompute_logprobs = bool(cfg.algorithm.get("recompute_logprobs", False))
     groups_per_step = int(cfg.data.rollout_batch_size)
-    require_group_split(groups_per_step, expected_gpus)
-    load_user_extension_module()
     expected_root = os.environ.get("RLINF_EXPECTED_ROOT") or None
     expected_sha = os.environ.get("RLINF_EXPECTED_SHA") or None
     rlinf_provenance = verify_rlinf_provenance(
@@ -304,13 +354,14 @@ def _run_impl(
         "post_eval": [],
         "advantage_estimator": cfg.algorithm.adv_type,
         "requested_updates": updates,
-        "runtime_source_sha256": {
-            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in sorted(Path(__file__).parent.glob("*.py"))
-        },
+        "runtime_source_sha256": collect_package_source_hashes(),
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
-        "device": Worker.torch_platform.get_device_name() if updates else "cpu",
+        "device": (
+            Worker.torch_platform.get_device_name()
+            if updates and Worker.torch_platform is not None
+            else "cpu"
+        ),
         "model_path": cfg.actor.model.model_path,
         "history_length": cfg.gigpo.history_length,
         "precision": precision or str(cfg.actor.model.precision),

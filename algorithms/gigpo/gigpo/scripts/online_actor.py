@@ -138,6 +138,7 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
     def optimizer_step(self):
         canary = None
         before = None
+        best_grad_abs = 0.0
         grads = []
         for parameter in self.model.parameters():
             if parameter.grad is None:
@@ -153,10 +154,13 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
                 else parameter.grad
             )
             grads.append(local_gradient)
-            if canary is None:
-                nonzero = local_gradient.reshape(-1).nonzero().flatten()
-                if nonzero.numel():
-                    indices = nonzero[:16]
+            flat_abs = local_gradient.detach().abs().reshape(-1)
+            if flat_abs.numel():
+                grad_max = float(flat_abs.max())
+                if grad_max > best_grad_abs:
+                    best_grad_abs = grad_max
+                    k = min(16, flat_abs.numel())
+                    indices = torch.topk(flat_abs, k=k).indices
                     canary = (local_parameter, indices)
                     before = local_parameter.reshape(-1)[indices].clone()
         if not grads or not all(bool(torch.isfinite(g).all()) for g in grads):

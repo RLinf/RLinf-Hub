@@ -1,19 +1,19 @@
-# Free-form rollout interface
+# Free-Form Rollout Interface
 
 [English](FREE_FORM_RUNTIME.md) | [简体中文](FREE_FORM_RUNTIME.zh-CN.md)
 
-This page documents the HF sampler used by the ALFWorld rollout adapter. It is a sampling primitive for custom environment adapters; it does not provide an end-to-end trainer. Setup, registration, launch commands, and verification results are in [RUNTIME.md](RUNTIME.md).
+This page documents the Hugging Face sampling primitive used by the ALFWorld rollout adapter. Use `FreeFormCausalPolicy` inside custom environment adapters; full ALFWorld training setup, launch commands, and verification results live in [RUNTIME.md](RUNTIME.md).
 
-Create `FreeFormCausalPolicy(model, tokenizer, use_chat_template=False)` and call `respond(prompt, seed=..., max_new_tokens=...)`. The returned row contains:
+Import `FreeFormCausalPolicy` from `gigpo.runtime.free_form`, instantiate `FreeFormCausalPolicy(model, tokenizer, use_chat_template=False)`, and call `respond(prompt, seed=..., max_new_tokens=...)`. Each returned dictionary contains:
 
-| Fields | Meaning |
+| Field | Meaning |
 |---|---|
-| `prompt_text`, `prompt_token_ids` | Formatted prompt and its actual token IDs |
-| `response_text`, `response_token_ids` | Generated response and its actual token IDs |
-| `response_mask` | Boolean mask for generated response tokens |
-| `rollout_logprobs` | Behavior logprobs for the generated tokens |
-| `sequence_end`, `generation_mode` | EOS observation and sampling mode |
+| `prompt_text`, `prompt_token_ids` | Formatted prompt text and exact prompt token IDs |
+| `response_text`, `response_token_ids` | Generated text and exact response token IDs |
+| `response_mask` | Boolean mask marking generated response tokens |
+| `rollout_logprobs` | Behavior logprobs for each generated token under the sampling distribution |
+| `sequence_end`, `generation_mode` | Model EOS flag and generation mode |
 
-The environment adapter owns group and episode IDs, the raw pre-action Anchor, reward events, the episode manifest, and policy-version metadata. It must transport the GiGPO numeric fields through RLinf's `extra_fields_train` path. Recompute Actor probabilities under the same sampling distribution.
+Custom environment adapters supply group and episode IDs, raw pre-action Anchor observations, reward events, episode manifests, and policy-version metadata. Place GiGPO numeric fields on RLinf's `extra_fields_train` path so they stay aligned across batch splits, and recompute Actor probabilities under the same sampling distribution.
 
-The ALFWorld recipe wraps this sampler in `AlfworldFreeFormPolicy`; the constrained-action control uses a separate sampling distribution and matching Actor statistics. See the supported entry points and limits in [RUNTIME.md](RUNTIME.md).
+The ALFWorld recipe wraps this primitive in `gigpo.runtime.online.AlfworldFreeFormPolicy`, while constrained-action runs use `gigpo.runtime.online.ConstrainedCausalPolicy` with matching Actor token-support statistics.

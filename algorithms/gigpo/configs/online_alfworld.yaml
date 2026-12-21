@@ -107,7 +107,7 @@ gigpo:
   root: ${oc.env:GIGPO_WORKSPACE}
   rollout_step_cap: 50
   gamefile: ${oc.env:GIGPO_GAMEFILE}
-  reference_root: ${oc.env:GIGPO_REFERENCE_ROOT,}
+  reference_root: ${oc.env:GIGPO_REFERENCE_ROOT,${gigpo.root}/GiGPO}
   history_length: 4
   use_chat_template: true
 

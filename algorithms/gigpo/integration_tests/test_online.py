@@ -336,3 +336,165 @@ def test_bounded_natural_failure_preserves_lost_evidence_through_dispatch():
     del rows[1]["lost"]
     with pytest.raises(ContractError, match="independent lost evidence"):
         build_alfworld_batch(rows, manifest, rollout_step_cap=2)
+
+
+def test_online_preflight_accepts_shipped_configs_on_cpu_and_gpu(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gigpo.scripts.online_alfworld import load_config, prepare_online_config
+
+    monkeypatch.setenv("GIGPO_WORKSPACE", "/tmp/gigpo-ws")
+    monkeypatch.setenv("GIGPO_MODEL_PATH", "/tmp/gigpo-model")
+    monkeypatch.setenv("GIGPO_GAMEFILE", "/tmp/game.tw-pddl")
+    monkeypatch.delenv("RLINF_EXT_MODULE", raising=False)
+
+    configs_dir = Path(__file__).parents[1] / "configs"
+    for name in ("online_alfworld.yaml", "grpo_comparison.yaml"):
+        cfg_cpu = load_config(str(configs_dir / name))
+        optim_cpu = prepare_online_config(
+            cfg_cpu,
+            updates=0,
+            expected_gpus=1,
+            device_type=None,
+            torch_platform=None,
+        )
+        assert optim_cpu["lr"] > 0
+        assert cfg_cpu.gigpo.rollout_device == "cpu"
+        assert cfg_cpu.gigpo.cpu_threads == 4
+
+        fake_cuda = SimpleNamespace(
+            device_count=lambda: 1,
+            current_device=lambda: 0,
+        )
+        cfg_gpu = load_config(str(configs_dir / name))
+        optim_gpu = prepare_online_config(
+            cfg_gpu,
+            updates=1,
+            expected_gpus=1,
+            precision="bf16",
+            device_type="cuda",
+            torch_platform=fake_cuda,
+        )
+        assert optim_gpu["lr"] > 0
+        assert cfg_gpu.gigpo.rollout_device == "auto"
+
+    cfg_fail = load_config(str(configs_dir / "online_alfworld.yaml"))
+    with pytest.raises(RuntimeError, match="expected 1 accelerator devices"):
+        prepare_online_config(
+            cfg_fail,
+            updates=1,
+            expected_gpus=1,
+            device_type=None,
+            torch_platform=None,
+        )
+
+
+def test_resolve_worker_device_handles_cuda_auto_and_cpu_only():
+    from types import SimpleNamespace
+
+    from gigpo.runtime.rollout_worker import resolve_worker_device
+
+    fake_cuda = SimpleNamespace(current_device=lambda: 0)
+    assert resolve_worker_device("auto", "cuda", fake_cuda) == torch.device("cuda", 0)
+    assert resolve_worker_device("auto", None, None) == torch.device("cpu")
+    assert resolve_worker_device("cpu", None, None) == torch.device("cpu")
+
+
+def test_rollout_owner_records_distinct_sampling_seed_per_episode():
+    from types import SimpleNamespace
+
+    from gigpo.runtime.online import AlfworldRolloutOwner
+    from gigpo.runtime.seeds import derive_seed
+
+    gamefile = "task-seed-check"
+    episodes = ("worker-0", "worker-1", "worker-2")
+    admissible = [["look", "inventory"] for _ in episodes]
+
+    class FakeManager:
+        envs = SimpleNamespace(get_admissible_commands=admissible)
+
+        def reset(self, _kwargs):
+            obs = {
+                "anchor": [f"obs-{i}-0" for i in range(len(episodes))],
+                "text": [f"prompt-{i}-0" for i in range(len(episodes))],
+            }
+            infos = [
+                {"observation_text": f"obs-{i}-0", "extra.gamefile": gamefile}
+                for i in range(len(episodes))
+            ]
+            return obs, infos
+
+        def step(self, responses):
+            n = len(responses)
+            obs = {
+                "anchor": [f"obs-{i}-1" for i in range(n)],
+                "text": [f"prompt-{i}-1" for i in range(n)],
+            }
+            rewards = [0.0] * n
+            dones = [False] * n
+            infos = [
+                {
+                    "observation_text": f"obs-{i}-1",
+                    "extra.gamefile": gamefile,
+                    "won": False,
+                    "is_action_valid": True,
+                }
+                for i in range(n)
+            ]
+            return obs, rewards, dones, infos
+
+    recorded_policy_seeds = []
+
+    class FakePolicy:
+        def respond(self, _prompt, commands, seed):
+            recorded_policy_seeds.append(seed)
+            return {
+                "response_text": "<think>check</think><action>look</action>",
+                "environment_admissible_commands": list(commands),
+                "prompt_token_ids": [1, 2],
+                "response_token_ids": [3, 4],
+                "rollout_logprobs": [-0.1, -0.2],
+                "sequence_end": True,
+                "model_generated": True,
+            }
+
+    owner = AlfworldRolloutOwner(
+        FakeManager(),
+        FakePolicy(),
+        gamefile,
+        episodes,
+        rollout_step_cap=2,
+        seed_offset=12345,
+    )
+    rows, _manifest = owner.collect()
+    assert len(rows) == 6
+    for idx, row in enumerate(rows):
+        expected = derive_seed(12345, "model", row["episode"], row["turn"])
+        assert row["sampling_seed"] == expected
+        assert row["sampling_seed"] == recorded_policy_seeds[idx]
+        assert row["sampling_seed_identity"] == ["model", row["episode"], row["turn"]]
+    turn0_seeds = [row["sampling_seed"] for row in rows if row["turn"] == 0]
+    assert len(set(turn0_seeds)) == len(episodes)
+
+
+@pytest.mark.parametrize("base_seed", [0, 1, 42, 2**63 - 1])
+def test_environment_seed_fits_numpy_randomstate_and_is_repeatable(base_seed):
+    import numpy as np
+    from gigpo.runtime.seeds import derive_environment_seed
+
+    seed = derive_environment_seed(base_seed, "step", 3, "environment")
+    repeated = derive_environment_seed(base_seed, "step", 3, "environment")
+    assert 0 <= seed < 2**32
+    assert seed == repeated
+    first = np.random.RandomState(seed).randint(0, 2**31, size=4)
+    second = np.random.RandomState(repeated).randint(0, 2**31, size=4)
+    np.testing.assert_array_equal(first, second)
+
+
+def test_environment_seed_remains_domain_separated():
+    from gigpo.runtime.seeds import derive_environment_seed
+
+    assert derive_environment_seed(7, "environment") != derive_environment_seed(
+        7, "sampling"
+    )

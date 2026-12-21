@@ -52,7 +52,11 @@ def apply_actor_buckets(model: torch.nn.Module, buckets: Iterable[dict]) -> dict
                 if not bool(torch.isfinite(cast).all()):
                     raise ValueError(f"weight {name}: expected finite values")
                 dest.copy_(cast)
-                error = float((dest - cast).abs().max()) if dest.numel() else 0.0
+                if dest.numel():
+                    ref = value.to(device=dest.device, dtype=torch.float32)
+                    error = float((dest.float() - ref).abs().max())
+                else:
+                    error = 0.0
                 max_error = max(max_error, error)
                 seen.add(name)
     if count != expected_count or seen != set(target):

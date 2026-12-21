@@ -24,7 +24,7 @@ class OfficialThreeWayTests(unittest.TestCase):
     def setUpClass(cls):
         if not reference_source_available():
             raise unittest.SkipTest(
-                "requires neighboring repos/GiGPO at the pinned source revision"
+                "requires GIGPO_REFERENCE_ROOT pointing to the pinned GiGPO checkout"
             )
         # Missing source skips, while a changed source hash is a hard failure.
         verify_source_sha256()

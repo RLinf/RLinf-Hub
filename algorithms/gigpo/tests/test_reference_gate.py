@@ -74,6 +74,10 @@ def test_missing_source_pytest_exit(tmp_path, required):
 
 @pytest.mark.parametrize("required", [False, True])
 def test_missing_reference_dependency_pytest_exit(required):
+    import importlib.util
+
+    if importlib.util.find_spec("rlinf") is None:
+        pytest.skip("rlinf is required to execute integration_tests/test_alfworld.py")
     if not reference_oracle.reference_source_available(required=False):
         pytest.skip("real pinned reference needed for dependency-failure probe")
     env = {
@@ -118,7 +122,7 @@ def test_reference_loader_restores_bytecode_on_first_and_cached_load(
     if not reference_oracle.reference_source_available():
         pytest.skip("optional reference unavailable")
     monkeypatch.setattr(sys, "dont_write_bytecode", initial)
-    monkeypatch.delitem(sys.modules, "phase_1_5_pinned_gigpo_core", raising=False)
+    monkeypatch.delitem(sys.modules, "gigpo_pinned_reference_core", raising=False)
     original_verl = sys.modules.get("verl")
     for _ in range(2):
         reference_oracle._load_official_module()
@@ -129,7 +133,7 @@ def test_reference_loader_restores_bytecode_on_first_and_cached_load(
 def test_reference_loader_restores_state_on_import_failure(monkeypatch):
     if not reference_oracle.reference_source_available():
         pytest.skip("optional reference unavailable")
-    monkeypatch.delitem(sys.modules, "phase_1_5_pinned_gigpo_core", raising=False)
+    monkeypatch.delitem(sys.modules, "gigpo_pinned_reference_core", raising=False)
     monkeypatch.setattr(sys, "dont_write_bytecode", False)
     original = reference_oracle.importlib.util.module_from_spec
     original_verl = sys.modules.get("verl")
@@ -150,4 +154,4 @@ def test_reference_loader_restores_state_on_import_failure(monkeypatch):
         reference_oracle._load_official_module()
     assert sys.dont_write_bytecode is False
     assert sys.modules.get("verl") is original_verl
-    assert "phase_1_5_pinned_gigpo_core" not in sys.modules
+    assert "gigpo_pinned_reference_core" not in sys.modules

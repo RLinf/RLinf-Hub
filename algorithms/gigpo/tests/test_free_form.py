@@ -1,5 +1,7 @@
 # Copyright 2026 The RLinf Authors.
 # SPDX-License-Identifier: Apache-2.0
+"""Offline checks for the free-form HF rollout policy."""
+
 import unittest
 from types import SimpleNamespace
 
