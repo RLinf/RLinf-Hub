@@ -41,23 +41,25 @@ The seeds are data; `requirements.txt` adds nothing.
 
 ## Usage
 
-Point a recipe's `env.train.seeds_path` at `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`. The command below runs RLinf's `robotwin_adjust_bottle_ppo_openpi_pi05` recipe with that override; `configs/extra_seeds.yaml` holds the same key for recipes that compose it. The recipe reads its eval seeds from `$REPO_PATH`, which `train_embodied_agent.py` does not set, so export it too. From the RLinf-Hub root, launch with the asset and checkpoint paths:
+Point a recipe's `env.train.seeds_path` at `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`. The command below runs RLinf's `robotwin_adjust_bottle_ppo_openpi_pi05` recipe with that override; `configs/extra_seeds.yaml` holds the same key for recipes that compose it. The recipe reads its eval seeds from `$REPO_PATH`, and RLinf's RoboTwin env imports RoboTwin's modules; `train_embodied_agent.py` sets neither, so export `REPO_PATH` and put both checkouts on `PYTHONPATH`, as RLinf's `sim_env.sh` does. From the RLinf-Hub root, launch with the RoboTwin and checkpoint paths:
 
 ```bash
 export RLINF_HUB_PATH="$PWD"
 export RLINF_PATH=<path-to-RLinf>
+export ROBOTWIN_PATH=<path-to-RoboTwin>
 export REPO_PATH="$RLINF_PATH"
+export PYTHONPATH="$RLINF_PATH:$ROBOTWIN_PATH${PYTHONPATH:+:$PYTHONPATH}"
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 python "$EMBODIED_PATH/train_embodied_agent.py" \
     --config-path "$EMBODIED_PATH/config" \
     --config-name robotwin_adjust_bottle_ppo_openpi_pi05 \
     env.train.seeds_path="$RLINF_HUB_PATH/envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json" \
-    env.train.assets_path=<path-to-robotwin-assets> \
-    env.eval.assets_path=<path-to-robotwin-assets> \
+    env.train.assets_path="$ROBOTWIN_PATH" \
+    env.eval.assets_path="$ROBOTWIN_PATH" \
     actor.model.model_path=<path-to-pi05-checkpoint>
 ```
 
-`<path-to-RLinf>` is the RLinf checkout, `<path-to-robotwin-assets>` the RoboTwin assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint.
+`<path-to-RLinf>` is the RLinf checkout, `<path-to-RoboTwin>` the RoboTwin checkout holding the downloaded assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint.
 
 To use both seed sets, merge the two `success_seeds` lists into one file of the same format.
 

@@ -41,23 +41,25 @@ seed 文件是纯数据，`requirements.txt` 不额外加包。
 
 ## 使用
 
-把训练配置的 `env.train.seeds_path` 指向 `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`。下面的命令用 RLinf 的 `robotwin_adjust_bottle_ppo_openpi_pi05` 训练配置，只在命令行覆盖这一项；`configs/extra_seeds.yaml` 是同一项的配置片段，供需要组合它的训练配置使用。这份训练配置从 `$REPO_PATH` 读评测 seed，而 `train_embodied_agent.py` 不会设置这个变量，所以也要导出。在 RLinf-Hub 根目录下填好资产和权重路径后启动：
+把训练配置的 `env.train.seeds_path` 指向 `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`。下面的命令用 RLinf 的 `robotwin_adjust_bottle_ppo_openpi_pi05` 训练配置，只在命令行覆盖这一项；`configs/extra_seeds.yaml` 是同一项的配置片段，供需要组合它的训练配置使用。这份训练配置从 `$REPO_PATH` 读评测 seed，RLinf 的 RoboTwin 环境还要导入 RoboTwin 的模块；`train_embodied_agent.py` 两者都不处理，所以要像 RLinf 的 `sim_env.sh` 那样导出 `REPO_PATH`，并把两个仓库加进 `PYTHONPATH`。在 RLinf-Hub 根目录下填好 RoboTwin 和权重路径后启动：
 
 ```bash
 export RLINF_HUB_PATH="$PWD"
 export RLINF_PATH=<path-to-RLinf>
+export ROBOTWIN_PATH=<path-to-RoboTwin>
 export REPO_PATH="$RLINF_PATH"
+export PYTHONPATH="$RLINF_PATH:$ROBOTWIN_PATH${PYTHONPATH:+:$PYTHONPATH}"
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 python "$EMBODIED_PATH/train_embodied_agent.py" \
     --config-path "$EMBODIED_PATH/config" \
     --config-name robotwin_adjust_bottle_ppo_openpi_pi05 \
     env.train.seeds_path="$RLINF_HUB_PATH/envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json" \
-    env.train.assets_path=<path-to-robotwin-assets> \
-    env.eval.assets_path=<path-to-robotwin-assets> \
+    env.train.assets_path="$ROBOTWIN_PATH" \
+    env.eval.assets_path="$ROBOTWIN_PATH" \
     actor.model.model_path=<path-to-pi05-checkpoint>
 ```
 
-`<path-to-RLinf>` 是 RLinf 仓库，`<path-to-robotwin-assets>` 是 RoboTwin 资产目录，`<path-to-pi05-checkpoint>` 是 `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` 权重。
+`<path-to-RLinf>` 是 RLinf 仓库，`<path-to-RoboTwin>` 是放好已下载资产的 RoboTwin 仓库，`<path-to-pi05-checkpoint>` 是 `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` 权重。
 
 想同时用两组 seed，把两份 `success_seeds` 列表合并进同一格式的文件即可。
 
