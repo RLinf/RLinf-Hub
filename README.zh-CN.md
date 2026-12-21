@@ -83,7 +83,7 @@ RLinf-Hub/
 | [VLA-MOPD](algorithms/vla_mopd/README.zh-CN.md) | [VLA-MOPD](https://arxiv.org/abs/2611.12286)（[GitHub](https://github.com/yxuan1234/VLA-MOPD)） | [@yxuan1234](https://github.com/yxuan1234) | `main (e33a868eb)` + [RLinf#2079](https://github.com/RLinf/RLinf/pull/2079) | 基于 `RLINF_EXT_MODULE` 接入的 Pi0.5 LIBERO 多教师在线流匹配蒸馏 |
 | [GSPO-token](algorithms/gspo_token/README.zh-CN.md) | [GSPO 第 4.3 节](https://arxiv.org/html/2507.18071v2#S4.SS3) | [@LeongSaifei](https://github.com/LeongSaifei) | `b5527871` | 支持序列级裁剪与逐 token 优势的策略损失，附单轮数学 FSDP 配置 |
 | [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，计算数学推理的 token 级策略梯度 |
-| [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 经 `RLINF_EXT_MODULE` 用 InSync 环境池打分，对 Qwen3.5-4B EB-ALFRED 规划器做单轮 GRPO |
+| [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 单轮 GRPO 训练 Qwen3.5-4B EB-ALFRED 规划器，用 `RLINF_EXT_MODULE` 接入 InSync 环境池打分 |
 
 ### 模型（[`models/`](models/)）
 

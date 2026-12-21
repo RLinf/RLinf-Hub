@@ -18,9 +18,13 @@ InSync's SFT planner was fine-tuned with Qwen3.5 thinking off, so its prompts mu
 rendered with ``enable_thinking=False``.
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 from rlinf.data.datasets.vlm.base import VLMBaseDataset
+
+# VLMBaseDataset.process_inputs sets these to render the prompt as text.
+_RESERVED_KWARGS = frozenset({"tokenize", "add_generation_prompt"})
 
 
 class _ChatTemplateKwargs:
@@ -39,9 +43,23 @@ class _ChatTemplateKwargs:
 
 class InsyncPlannerDataset(VLMBaseDataset):
     def __init__(self, data_paths, config, tokenizer, eval_dataset: bool = False):
-        self.apply_chat_template_kwargs = dict(
-            config.data.get("apply_chat_template_kwargs") or {}
-        )
+        kwargs = config.data.get("apply_chat_template_kwargs") or {}
+        if not isinstance(kwargs, Mapping):
+            raise TypeError(
+                "Expected data.apply_chat_template_kwargs to be a mapping, "
+                f"got {type(kwargs).__name__}"
+            )
+        if reserved := sorted(_RESERVED_KWARGS & set(kwargs)):
+            raise ValueError(
+                f"data.apply_chat_template_kwargs cannot set {reserved}: "
+                "the dataset sets them to render the prompt as text"
+            )
+        if kwargs and not config.data.use_chat_template:
+            raise ValueError(
+                "data.apply_chat_template_kwargs is set but data.use_chat_template "
+                "is False, so the kwargs would never reach the chat template"
+            )
+        self.apply_chat_template_kwargs = dict(kwargs)
         super().__init__(data_paths, config, tokenizer, eval_dataset=eval_dataset)
 
     def process_inputs(self, processor, **kwargs):

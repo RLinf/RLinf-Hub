@@ -26,6 +26,8 @@ def register() -> None:
     from .dataset import InsyncPlannerDataset
     from .reward import InsyncReward
 
-    if REWARD_NAME not in reward_registry:
+    # register_reward asserts the name is free, so another reward class already
+    # registered as "insync" fails here instead of being kept silently.
+    if reward_registry.get(REWARD_NAME) is not InsyncReward:
         register_reward(REWARD_NAME, InsyncReward)
     VLMDatasetRegistry.register(DATASET_NAME)(InsyncPlannerDataset)
