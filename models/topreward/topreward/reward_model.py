@@ -19,11 +19,9 @@ invented "is the task complete:" wording scored an unrelated instruction higher 
 correct one on the same frames. Needs transformers >= 4.57 for Qwen3-VL.
 """
 
-from typing import Optional
-
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 
 PROMPT_PREFIX = (
     "The above video shows a robot manipulation trajectory that completes the "
@@ -53,6 +51,20 @@ class TOPRewardModel(nn.Module):
         self.threshold = float(success_prob_threshold)
         self.window_frames = int(window_frames)
         self.fps = float(fps)
+        if self.chunk <= 0:
+            raise ValueError(f"Expected chunk > 0, got {self.chunk}")
+        # A probability, not the log-probability the VLM returns.
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError(
+                f"Expected success_prob_threshold in [0, 1], got {self.threshold}"
+            )
+        if self.window_frames <= 0:
+            raise ValueError(f"Expected window_frames > 0, got {self.window_frames}")
+        if self.fps <= 0.0:
+            raise ValueError(f"Expected fps > 0, got {self.fps}")
+        torch_dtype = getattr(torch, dtype, None)
+        if not isinstance(torch_dtype, torch.dtype):
+            raise TypeError(f"Expected a torch dtype name, got {dtype!r}")
         self._history: dict[int, np.ndarray] = {}
 
         from rlinf.models.embodiment.qwen_vl.linear_patch_embed import (
@@ -63,7 +75,7 @@ class TOPRewardModel(nn.Module):
         self.processor = AutoProcessor.from_pretrained(model_path)
         self.model = AutoModelForImageTextToText.from_pretrained(
             model_path,
-            dtype=getattr(torch, dtype),
+            dtype=torch_dtype,
             attn_implementation=attn_implementation,
         )
         patch_vision_patch_embed(self.model)
@@ -77,7 +89,7 @@ class TOPRewardModel(nn.Module):
             )
         self.true_id = true_ids[0]
 
-    def reset_history(self, env_idx: Optional[list[int]] = None) -> None:
+    def reset_history(self, env_idx: list[int] | None = None) -> None:
         """Drop cached frames, so a scoring window never spans two episodes."""
         if env_idx is None:
             self._history.clear()
@@ -131,6 +143,16 @@ class TOPRewardModel(nn.Module):
         The label is what the ResNet reward model's ``round()`` returns, so it drives
         ``terminations`` and the loss mask unchanged.
         """
+        if images.ndim != 4 or images.shape[0] == 0 or images.shape[0] % self.chunk:
+            raise ValueError(
+                f"Expected images shaped [num_envs * {self.chunk}, C, H, W], "
+                f"got {tuple(images.shape)}"
+            )
+        if len(instructions) != images.shape[0]:
+            raise ValueError(
+                f"Expected {images.shape[0]} instructions (one per frame), "
+                f"got {len(instructions)}"
+            )
         num_envs = images.shape[0] // self.chunk
         frames = (
             (images.detach().float().clamp(-1.0, 1.0) + 1.0)

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 from omegaconf import OmegaConf
 from rlinf.envs.sim.world_model.backend.wan import WanBackend
@@ -33,17 +33,25 @@ class WanTopRewardBackend(WanBackend):
     :class:`TOPRewardModel`, with ``from_pretrained`` as the VLM path.
     """
 
-    _reward_model: Optional[TOPRewardModel] = None
+    _reward_model: TOPRewardModel | None = None
 
     @staticmethod
     def load_reward_model(cfg) -> TOPRewardModel:
         rm_cfg = OmegaConf.to_container(cfg.reward_model, resolve=True)
-        rm_cfg.pop("type", None)
-        return TOPRewardModel(
-            model_path=rm_cfg.pop("from_pretrained"),
-            chunk=cfg.chunk,
-            **rm_cfg,
-        )
+        # The base Wan configs name a ResNet checkpoint here, which fails late as a VLM.
+        rm_type = rm_cfg.pop("type", "TOPRewardModel")
+        if rm_type != "TOPRewardModel":
+            raise ValueError(
+                f"{BACKEND_NAME} expects reward_model.type 'TOPRewardModel', "
+                f"got {rm_type!r}"
+            )
+        model_path = rm_cfg.pop("from_pretrained", None)
+        if not isinstance(model_path, str) or not model_path:
+            raise ValueError(
+                "Expected reward_model.from_pretrained to be the VLM path, "
+                f"got {model_path!r}"
+            )
+        return TOPRewardModel(model_path=model_path, chunk=cfg.chunk, **rm_cfg)
 
     def reward_instructions(self, env) -> list[str]:
         # The env builds the reward model after the backend, so it is picked up here,

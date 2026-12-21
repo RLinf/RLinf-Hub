@@ -21,19 +21,19 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
-
 from topreward.reward_model import TOPRewardModel
 
 CHUNK = 4
 WINDOW = 8
 NUM_ENVS = 3
 IMAGE = (3, 8, 8)
+HALF_LOGP = float(np.log(0.5))
 
 
 class _StubbedScorer(TOPRewardModel):
     """Scripted scores, recording the window each call was given."""
 
-    def __init__(self, logps, threshold=np.log(0.5), window_frames=WINDOW):
+    def __init__(self, logps, threshold=HALF_LOGP, window_frames=WINDOW):
         torch.nn.Module.__init__(self)
         self.chunk = CHUNK
         self.threshold = float(np.exp(threshold))
@@ -120,6 +120,84 @@ def test_reset_history_stops_a_window_spanning_episodes(slots):
     assert lengths == [CHUNK if env in cleared else WINDOW for env in range(NUM_ENVS)]
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "error", "message"),
+    [
+        ({"chunk": 0}, ValueError, "chunk > 0"),
+        (
+            {"success_prob_threshold": float(np.log(0.46))},
+            ValueError,
+            "success_prob_threshold",
+        ),
+        ({"window_frames": 0}, ValueError, "window_frames > 0"),
+        ({"fps": 0.0}, ValueError, "fps > 0"),
+        ({"dtype": "bf16"}, TypeError, "torch dtype"),
+    ],
+)
+def test_invalid_settings_are_rejected_before_loading_the_vlm(kwargs, error, message):
+    settings = {"model_path": "/vlm", "chunk": CHUNK, **kwargs}
+    with pytest.raises(error, match=message):
+        TOPRewardModel(**settings)
+
+
+@pytest.mark.parametrize(
+    ("images", "instructions", "message"),
+    [
+        (torch.zeros(NUM_ENVS * CHUNK + 1, *IMAGE), _instructions(), "images shaped"),
+        (torch.zeros(NUM_ENVS * CHUNK, 8, 8), _instructions(), "images shaped"),
+        (_obs(0.0), [f"task-{env}" for env in range(NUM_ENVS)], "one per frame"),
+    ],
+)
+def test_a_batch_that_does_not_match_the_chunk_is_rejected(
+    images, instructions, message
+):
+    with pytest.raises(ValueError, match=message):
+        _StubbedScorer([]).predict_rew(images, instructions)
+
+
+class _Inputs(dict):
+    def to(self, device):
+        self["device"] = device
+        return self
+
+
+def test_score_reads_the_true_token_of_an_asserting_prompt():
+    vocab, true_id, frames = 5, 3, 20
+    scorer = TOPRewardModel.__new__(TOPRewardModel)
+    torch.nn.Module.__init__(scorer)
+    scorer.window_frames, scorer.fps, scorer.true_id = WINDOW, 2.0, true_id
+    seen = {}
+
+    def processor(**kwargs):
+        seen.update(kwargs)
+        return _Inputs(input_ids=torch.zeros(1, 1))
+
+    logits = torch.arange(vocab, dtype=torch.float32)
+    scorer.processor = processor
+    scorer.model = lambda **inputs: types.SimpleNamespace(logits=logits.view(1, 1, -1))
+    scorer.model.device = "cpu"
+
+    clip = np.zeros((frames, 4, 6, 10), dtype=np.uint8)
+    logp = scorer._score(clip, "put the bowl on the plate")
+
+    assert logp == pytest.approx(torch.log_softmax(logits, -1)[true_id].item())
+    assert seen["text"] == [
+        (
+            "<|vision_start|><|video_pad|><|vision_end|>The above video shows a robot "
+            "manipulation trajectory that completes the following task: put the bowl "
+            "on the plate Decide whether the above statement is True or not. "
+            "The answer is:"
+        )
+    ]
+    # Twenty frames are subsampled to the window; the alpha channel is dropped.
+    pil = seen["videos"][0]
+    assert len(pil) == WINDOW
+    assert {(image.size, image.mode) for image in pil} == {((10, 6), "RGB")}
+    assert seen["video_metadata"] == [
+        {"fps": 2.0, "total_num_frames": WINDOW, "duration": WINDOW / 2.0}
+    ]
+
+
 @pytest.fixture
 def backend_module(monkeypatch):
     """Import the backend with diffsynth stubbed, so no Wan install is needed."""
@@ -139,7 +217,7 @@ def backend_module(monkeypatch):
     }.items():
         if name not in sys.modules:
             monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
-    import topreward.backend as backend
+    from topreward import backend
 
     return backend
 
@@ -184,6 +262,22 @@ def test_the_reward_model_is_built_from_the_env_config(backend_module, monkeypat
         "window_frames": 16,
         "fps": 2.0,
     }
+
+
+@pytest.mark.parametrize(
+    ("reward_model", "message"),
+    [
+        ({"type": "ResnetRewModel", "from_pretrained": "/resnet_rm.pth"}, "type"),
+        ({"type": "TOPRewardModel"}, "from_pretrained"),
+    ],
+)
+def test_a_reward_model_config_for_another_scorer_is_rejected(
+    backend_module, reward_model, message
+):
+    cfg = OmegaConf.create({"chunk": 8, "reward_model": reward_model})
+
+    with pytest.raises(ValueError, match=message):
+        backend_module.WanTopRewardBackend.load_reward_model(cfg)
 
 
 def test_a_restarted_slot_drops_its_cached_frames(backend_module):

@@ -43,11 +43,11 @@ Then, from the RLinf-Hub root, upgrade transformers in that environment for Qwen
 python -m pip install -r models/topreward/requirements.txt
 ```
 
-Download Qwen3-VL-8B-Instruct, the Wan checkpoint, and the OpenVLA-OFT SFT checkpoint of the suite, as in RLinf's [Wan example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/wan.html).
+Download the Wan checkpoint and the OpenVLA-OFT SFT checkpoint of the suite as in RLinf's [Wan example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/wan.html), and [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) from Hugging Face.
 
 ## Usage
 
-Export the module so RLinf registers the backend in the driver and every Ray worker:
+From the RLinf-Hub root, export the module so RLinf registers the backend in the driver and every Ray worker:
 
 ```bash
 export PYTHONPATH="$PWD/models/topreward${PYTHONPATH:+:$PYTHONPATH}"
@@ -56,12 +56,13 @@ export RLINF_PATH=/path/to/RLinf
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 ```
 
-The recipes extend RLinf's `wan_libero_<suite>_grpo_openvlaoft` and override only `env.train.backend` and `env.train.reward_model`. Set the checkpoint paths of the base recipe plus `env.train.reward_model.from_pretrained`, then launch:
+The recipes extend RLinf's `wan_libero_<suite>_grpo_openvlaoft` and override only `env.train.backend` and `env.train.reward_model`. Set the policy and Wan checkpoint paths of the base recipe plus `env.train.reward_model.from_pretrained`, then launch:
 
 ```bash
 python "$EMBODIED_PATH/train_embodied_agent.py" \
     --config-path "$PWD/models/topreward/configs" \
     --config-name wan_libero_spatial_topreward_grpo_openvlaoft \
+    actor.model.model_path=/path/to/Openvla-oft-SFT-libero-spatial-traj1 \
     env.train.reward_model.from_pretrained=/path/to/Qwen3-VL-8B-Instruct \
     env.train.wan_wm_hf_ckpt_path=/path/to/RLinf-Wan-LIBERO-Spatial
 ```
@@ -82,19 +83,19 @@ Two things to know before tuning:
 
 ## Verification and Results
 
-Run the offline CPU tests from the RLinf-Hub root (the VLM forward and diffsynth are stubbed):
+Run the offline CPU tests from the RLinf-Hub root, with `RLINF_PATH` exported as in Usage (the VLM forward and diffsynth are stubbed):
 
 ```bash
 PYTHONPATH="$PWD/models/topreward:$RLINF_PATH" pytest -q models/topreward/tests
 ```
 
-They cover the threshold semantics, the per-slot frame window, building the reward model from the env config, registration through `register()`, and the backend dropping a restarted slot's frames. Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `9 passed`.
+They cover the threshold semantics, the per-slot frame window, the prompt and `video_metadata` handed to the processor, rejection of invalid settings, batches and reward-model configs, building the reward model from the env config, registration through `register()`, and the backend dropping a restarted slot's frames. Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU, `openvla-oft` venv): `20 passed`.
 
-Task-level results, from RLinf#1554 and not re-run for this move: `Wan + OpenVLA-OFT + GRPO`, 8 × AMD Instinct MI300X, 20 steps per arm, each arm paired with a ResNet arm that differs only in the reward model, scored on the real LIBERO simulator with all 500 episodes enumerated (one reading has a standard error of 2.2 points; a difference of two readings, 3.1 points).
+Task-level results, from RLinf#1554 and not re-run for this move: `Wan + OpenVLA-OFT + GRPO`, 8 × AMD Instinct MI300X, 20 steps per arm, each arm paired with a ResNet arm that differs only in the reward model, scored on the real LIBERO simulator with all 500 episodes enumerated. The table reports success rate; one success rate has a standard error of 2.2 percentage points, and the difference of two, 3.1 percentage points.
 
 | Suite | Base | ResNet classifier (best) | Frozen Qwen3-VL (best) |
 |---|---|---|---|
-| Spatial | `0.448` | `0.574` | `0.560` |
-| Object | `0.342` | `0.368` | `0.348` |
+| Spatial | `44.8%` | `57.4%` | `56.0%` |
+| Object | `34.2%` | `36.8%` | `34.8%` |
 
-Both gaps sit inside the 3.1-point standard error. The object row reuses the threshold and window calibrated on spatial. On object both scorers gain little over the base, so that row shows the scorer transfers across suites, not that the recipe is strong on object. Cost is one VLM forward per env slot per action chunk.
+Both gaps between the two scorers sit inside the 3.1-point standard error. The object row reuses the threshold and window calibrated on spatial. On object both scorers gain little over the base, so that row shows the scorer transfers across suites, not that the recipe is strong on object. Cost is one VLM forward per env slot per action chunk.
