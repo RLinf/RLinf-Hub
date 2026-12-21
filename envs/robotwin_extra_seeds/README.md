@@ -8,7 +8,7 @@
 
 - **RLinf version:** `main` (`2596b45`).
 - **Upstream:** RoboTwin `0008ae6`, task config `demo_clean`, embodiment aloha-agilex, SAPIEN 3.0.1, cuRobo planner.
-- **Capabilities:** a seed file any RoboTwin `adjust_bottle` recipe can point `seeds_path` at, an example PPO config, and the screening script that produced the file.
+- **Capabilities:** a seed file any RoboTwin `adjust_bottle` recipe can point `seeds_path` at, a launch command for RLinf's PPO recipe, and the screening script that produced the file.
 - **Limitations:** one task, screened under `demo_clean`, not `demo_randomized`.
 
 ## Directory Layout
@@ -19,7 +19,7 @@ envs/robotwin_extra_seeds/
 ├── README.zh-CN.md
 ├── requirements.txt
 ├── configs/
-│   └── robotwin_adjust_bottle_ppo_openpi_pi05_extra_seeds.yaml
+│   └── extra_seeds.yaml   # seeds_path as an env.train fragment
 ├── seeds/
 │   └── adjust_bottle_extra_seeds.json
 ├── robotwin_extra_seeds/
@@ -41,7 +41,7 @@ The seeds are data; `requirements.txt` adds nothing.
 
 ## Usage
 
-Point a recipe's `env.train.seeds_path` at `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`. The example config is a copy of RLinf's `robotwin_adjust_bottle_ppo_openpi_pi05` that changes only that key and the experiment name. It still reads the eval seeds from `$REPO_PATH`, which `train_embodied_agent.py` does not set, so export it too. From the RLinf-Hub root, launch with the asset and checkpoint paths:
+Point a recipe's `env.train.seeds_path` at `envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json`. The command below runs RLinf's `robotwin_adjust_bottle_ppo_openpi_pi05` recipe with that override; `configs/extra_seeds.yaml` holds the same key for recipes that compose it. The recipe reads its eval seeds from `$REPO_PATH`, which `train_embodied_agent.py` does not set, so export it too. From the RLinf-Hub root, launch with the asset and checkpoint paths:
 
 ```bash
 export RLINF_HUB_PATH="$PWD"
@@ -49,14 +49,15 @@ export RLINF_PATH=<path-to-RLinf>
 export REPO_PATH="$RLINF_PATH"
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 python "$EMBODIED_PATH/train_embodied_agent.py" \
-    --config-path "$RLINF_HUB_PATH/envs/robotwin_extra_seeds/configs" \
-    --config-name robotwin_adjust_bottle_ppo_openpi_pi05_extra_seeds \
+    --config-path "$EMBODIED_PATH/config" \
+    --config-name robotwin_adjust_bottle_ppo_openpi_pi05 \
+    env.train.seeds_path="$RLINF_HUB_PATH/envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json" \
     env.train.assets_path=<path-to-robotwin-assets> \
     env.eval.assets_path=<path-to-robotwin-assets> \
     actor.model.model_path=<path-to-pi05-checkpoint>
 ```
 
-`<path-to-RLinf>` is the RLinf checkout, `<path-to-robotwin-assets>` the RoboTwin assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint. The recipe places actor, env and rollout on GPUs 0–7; set `ROBOTWIN_GPU_PLACEMENT` (for example `0-3`) to use others.
+`<path-to-RLinf>` is the RLinf checkout, `<path-to-robotwin-assets>` the RoboTwin assets and `<path-to-pi05-checkpoint>` the `RLinf-Pi05-RoboTwin-SFT-adjust_bottle` checkpoint.
 
 To use both seed sets, merge the two `success_seeds` lists into one file of the same format.
 
@@ -81,11 +82,11 @@ Run the offline CPU tests from the RLinf-Hub root, with `RLINF_PATH` exported as
 PYTHONPATH="$PWD/envs/robotwin_extra_seeds:$RLINF_PATH" pytest -q envs/robotwin_extra_seeds/tests
 ```
 
-Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `18 passed`. The tests cover:
+Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `20 passed`. The tests cover:
 
 - the seed file: format, range, and no overlap with RLinf's `train_seeds.json` or `eval_seeds.json`;
 - the screening script: RoboTwin's acceptance rule in `judge`, resuming after a line cut off by a kill, rejecting bad `--seeds` ranges, and `--write-seeds` reproducing the file and refusing a log it cannot export;
-- RLinf: the example config composing with the Usage environment variables, and `RoboTwinEnv` reading the seeds from a `seeds_path` outside the RLinf repo.
+- RLinf: its recipe composing with the Usage override and environment variables, the config fragment pointing at the seed file, and `RoboTwinEnv` reading the seeds from a `seeds_path` outside the RLinf repo.
 
 Screening results, from RLinf#1951 and not re-run for this move:
 

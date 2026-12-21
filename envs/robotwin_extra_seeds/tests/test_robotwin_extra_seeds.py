@@ -68,9 +68,14 @@ def _run_screen(monkeypatch, *argv):
     screen.main()
 
 
-def test_screen_resumes_after_a_line_cut_off_by_a_killed_run(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "tail",
+    ['{"seed": 12', '{"seed": 1264, "accepted": true}'],
+    ids=["cut-off-record", "whole-record"],
+)
+def test_screen_resumes_after_a_line_left_without_newline(monkeypatch, tmp_path, tail):
     out = tmp_path / "screen.jsonl"
-    out.write_text('{"seed": 1263, "accepted": true}\n{"seed": 12', encoding="utf-8")
+    out.write_text('{"seed": 1263, "accepted": true}\n' + tail, encoding="utf-8")
     envs = types.ModuleType("envs")
     envs.adjust_bottle = types.ModuleType("envs.adjust_bottle")
     envs.adjust_bottle.adjust_bottle = object
@@ -185,25 +190,34 @@ def test_write_seeds_refuses_a_log_it_cannot_export(
         assert not seeds_path.exists()
 
 
-def test_example_config_composes_with_the_readme_env_vars(monkeypatch):
+def test_rlinf_recipe_composes_with_the_readme_override(monkeypatch):
     rlinf = pytest.importorskip("rlinf")
     hydra = pytest.importorskip("hydra")
     from omegaconf import OmegaConf
 
     repo = Path(rlinf.__file__).resolve().parents[1]
-    hub = Path(__file__).resolve().parents[3]
     monkeypatch.setenv("REPO_PATH", str(repo))
-    monkeypatch.setenv("RLINF_HUB_PATH", str(hub))
     monkeypatch.setenv("EMBODIED_PATH", str(repo / "examples/embodiment"))
 
-    with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base="1.1"):
+    config_dir = repo / "examples/embodiment/config"
+    with hydra.initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
         cfg = hydra.compose(
-            config_name="robotwin_adjust_bottle_ppo_openpi_pi05_extra_seeds"
+            config_name="robotwin_adjust_bottle_ppo_openpi_pi05",
+            overrides=[f"env.train.seeds_path={SEEDS_PATH}"],
         )
     env = OmegaConf.to_container(cfg, resolve=True)["env"]
 
-    assert Path(env["train"]["seeds_path"]).resolve() == SEEDS_PATH
+    assert Path(env["train"]["seeds_path"]) == SEEDS_PATH
     assert Path(env["eval"]["seeds_path"]).is_file()
+
+
+def test_the_config_fragment_points_at_the_seed_file(monkeypatch):
+    omegaconf = pytest.importorskip("omegaconf")
+    monkeypatch.setenv("RLINF_HUB_PATH", str(Path(__file__).resolve().parents[3]))
+
+    fragment = omegaconf.OmegaConf.load(CONFIG_DIR / "extra_seeds.yaml")
+
+    assert Path(fragment.seeds_path).resolve() == SEEDS_PATH
 
 
 def test_rlinf_robotwin_env_reads_the_seeds_from_its_seeds_path():

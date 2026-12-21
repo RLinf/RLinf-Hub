@@ -185,9 +185,18 @@ def main() -> None:
     module = __import__(f"envs.{TASK_NAME}", fromlist=["*"])
     task = getattr(module, TASK_NAME)()
     if os.path.exists(cli.out):
-        # A run killed mid-write leaves a last line without "\n"; drop it, its seed is redone.
+        # A run killed mid-write leaves a last line without "\n": end it if read_records
+        # kept it, drop it otherwise so its seed is redone on a line of its own.
         with open(cli.out, "r+b") as f:
-            f.truncate(f.read().rfind(b"\n") + 1)
+            data = f.read()
+            tail = data[data.rfind(b"\n") + 1 :]
+            if tail:
+                try:
+                    json.loads(tail)
+                except json.JSONDecodeError:
+                    f.truncate(len(data) - len(tail))
+                else:
+                    f.write(b"\n")
     with open(cli.out, "a", encoding="utf-8") as f:
         for seed in cli.seeds:
             if seed in records:

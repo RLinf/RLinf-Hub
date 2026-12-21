@@ -1,0 +1,2 @@
+# The extra seeds as an env.train fragment, for a recipe that composes it at env.train.
+seeds_path: ${oc.env:RLINF_HUB_PATH}/envs/robotwin_extra_seeds/seeds/adjust_bottle_extra_seeds.json
