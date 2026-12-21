@@ -20,6 +20,10 @@ import email.parser
 import email.policy
 import http.server
 import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Self
 
 
 class FakeHTTPServer:
@@ -59,7 +63,7 @@ class FakeHTTPServer:
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._httpd.server_port}"
 
-    def __enter__(self) -> "FakeHTTPServer":
+    def __enter__(self) -> Self:
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
         return self
 

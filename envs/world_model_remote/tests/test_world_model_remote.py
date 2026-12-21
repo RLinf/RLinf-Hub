@@ -23,17 +23,17 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import requests
 import torch
 from omegaconf import OmegaConf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fake_http_server import FakeHTTPServer, parse_multipart  # noqa: E402
-from rlinf.envs.sim.world_model import registry  # noqa: E402
-
-from wm_remote import backend as remote  # noqa: E402
-from wm_remote.backend import RemoteWorldModelBackend  # noqa: E402
-from wm_remote.client import post_multipart  # noqa: E402
+from fake_http_server import FakeHTTPServer, parse_multipart
+from rlinf.envs.sim.world_model import registry
+from wm_remote import backend as remote
+from wm_remote.backend import RemoteWorldModelBackend, VideosSyncAdapter
+from wm_remote.client import post_multipart
 
 # mp4 is lossy, so uniform gray levels are compared within this tolerance.
 _GRAY_ATOL = 4.0
@@ -171,7 +171,7 @@ def test_remote_backend_sends_the_sample_request_and_rolls_forward():
     np.testing.assert_allclose(got, _SERVED[5:], atol=_GRAY_ATOL)
     session = backend._sessions[0]
     window = [frame.astype(np.float32).mean() for frame in session["frames"]]
-    np.testing.assert_allclose(window, [0] + _SERVED[9:], atol=_GRAY_ATOL)
+    np.testing.assert_allclose(window, [0, *_SERVED[9:]], atol=_GRAY_ATOL)
     assert session["actions"][0].eq(0.0).all()
     np.testing.assert_allclose(session["actions"][1:, 0], [5, 6, 7, 8])
     assert session["step_id"] == 1
@@ -222,9 +222,39 @@ def test_remote_backend_exhausted_retries_leave_the_session_unchanged():
 
     assert len(server.requests) == 2
     after = backend._sessions[0]
-    assert all(np.array_equal(a, b) for a, b in zip(after["frames"], frames))
+    assert all(
+        np.array_equal(a, b) for a, b in zip(after["frames"], frames, strict=True)
+    )
     assert torch.equal(after["actions"], actions)
     assert after["step_id"] == 0
+
+
+def test_a_failed_slot_leaves_every_session_of_the_batch_unchanged():
+    responses = [(200, "video/mp4", _gray_mp4(_SERVED)), (503, "text/plain", b"busy")]
+    with FakeHTTPServer(responses) as server:
+        backend = RemoteWorldModelBackend(_remote_cfg(server.url), torch.device("cpu"))
+        window = [torch.zeros(3, 1, 64, 64)] * 5
+        history = torch.zeros(2, 5, 7)
+        backend.open_session([0, 1], [window, window], history, seeds=[7, 7])
+        with pytest.raises(RuntimeError, match="503"):
+            backend.generate([0, 1], torch.cat([_chunk(8), _chunk(8)]))
+
+    assert [backend._sessions[i]["step_id"] for i in (0, 1)] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "num_frames, history_rows, match",
+    [(4, 5, "5 initial frames"), (5, 4, "action history of 5 rows")],
+)
+def test_open_session_rejects_a_window_off_condition_frame_length(
+    num_frames, history_rows, match
+):
+    backend = RemoteWorldModelBackend(
+        _remote_cfg("http://127.0.0.1:1"), torch.device("cpu")
+    )
+    window = [torch.zeros(3, 1, 64, 64)] * num_frames
+    with pytest.raises(ValueError, match=match):
+        backend.open_session([0], [window], torch.zeros(1, history_rows, 7), seeds=[7])
 
 
 def test_remote_backend_rejects_an_unregistered_adapter():
@@ -245,13 +275,117 @@ def test_each_worker_picks_the_server_at_its_rank(monkeypatch, rank, expected):
     assert RemoteWorldModelBackend(cfg, torch.device("cpu")).server_url == expected
 
 
-@pytest.mark.parametrize("urls", [None, [], ["http://wm-0:8091", ""], "http://wm-0"])
+@pytest.mark.parametrize(
+    "urls",
+    [
+        None,
+        5,
+        [],
+        ["http://wm-0:8091", ""],
+        ["http://wm-0:8091", "/"],
+        ["http://"],
+        ["wm-0:8091"],
+        "http://wm-0",
+        {"0": "http://wm-0"},
+    ],
+)
 def test_server_urls_must_be_a_non_empty_list_of_urls(urls):
     cfg = _remote_cfg("unused")
     cfg.remote.server_urls = urls
 
-    with pytest.raises(ValueError, match="remote.server_urls"):
+    with pytest.raises(ValueError, match=r"remote\.server_urls"):
         RemoteWorldModelBackend(cfg, torch.device("cpu"))
+
+
+def test_server_url_is_stripped(monkeypatch):
+    monkeypatch.delenv("RANK", raising=False)
+    cfg = _remote_cfg(" http://wm-0:8091/ ")
+
+    backend = RemoteWorldModelBackend(cfg, torch.device("cpu"))
+    assert backend.server_url == "http://wm-0:8091"
+
+
+@pytest.mark.parametrize("model", [None, "", "  "])
+def test_remote_model_must_be_set(model):
+    cfg = _remote_cfg("http://127.0.0.1:1")
+    cfg.remote.model = model
+
+    with pytest.raises(ValueError, match=r"remote\.model"):
+        RemoteWorldModelBackend(cfg, torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "key, value, error, match",
+    [
+        ("retain_action", False, NotImplementedError, "retain_action=False"),
+        ("condition_frame_length", 1, ValueError, "condition_frame_length >= 2"),
+        ("chunk", 0, ValueError, "chunk >= 1"),
+    ],
+)
+def test_window_settings_a_served_step_cannot_follow_are_rejected(
+    key, value, error, match
+):
+    cfg = _remote_cfg("http://127.0.0.1:1")
+    cfg[key] = value
+    cfg.num_frames = cfg.condition_frame_length + cfg.chunk
+
+    with pytest.raises(error, match=match):
+        RemoteWorldModelBackend(cfg, torch.device("cpu"))
+
+
+def test_num_frames_and_inference_steps_default_to_the_env_config():
+    cfg = _remote_cfg("http://127.0.0.1:1")
+    cfg.pop("num_frames")
+    cfg.remote.pop("num_inference_steps")
+    cfg.num_inference_steps = 7
+    with FakeHTTPServer([(200, "video/mp4", _gray_mp4(_SERVED))]) as server:
+        cfg.remote.server_urls = [server.url]
+        backend = RemoteWorldModelBackend(cfg, torch.device("cpu"))
+        _open_sample_session(backend)
+        backend.generate([0], _chunk(8))
+
+    assert backend.num_frames == 13
+    fields, _ = parse_multipart(
+        server.requests[0]["content_type"], server.requests[0]["body"]
+    )
+    assert fields["num_inference_steps"] == "7"
+
+
+def test_a_truncated_served_video_is_rejected():
+    with FakeHTTPServer([(200, "video/mp4", _gray_mp4(_SERVED[:9]))]) as server:
+        backend = RemoteWorldModelBackend(_remote_cfg(server.url), torch.device("cpu"))
+        _open_sample_session(backend)
+        with pytest.raises(RuntimeError, match=r"Expected served mp4 shaped \[>=13"):
+            backend.generate([0], _chunk(8))
+
+    assert backend._sessions[0]["step_id"] == 0
+
+
+@pytest.mark.parametrize("actions", [_chunk(9), _chunk(8)[0]])
+def test_actions_must_be_one_chunk_per_env(actions):
+    backend = RemoteWorldModelBackend(
+        _remote_cfg("http://127.0.0.1:1"), torch.device("cpu")
+    )
+    _open_sample_session(backend)
+
+    with pytest.raises(
+        ValueError, match=r"Expected actions shaped \[1, 8, action_dim\]"
+    ):
+        backend.generate([0], actions)
+
+
+def test_exhausted_connection_retries_keep_the_cause():
+    with pytest.raises(RuntimeError, match="after 1 attempt") as info:
+        post_multipart("http://127.0.0.1:1/v1/videos/sync", {}, {}, timeout_s=5)
+
+    assert isinstance(info.value.__cause__, requests.ConnectionError)
+
+
+def test_the_builtin_adapter_resolves_without_an_import_time_registration():
+    assert "videos_sync" not in remote._WM_ADAPTER_REGISTRY
+    assert remote.get_wm_adapter_cls("videos_sync") is VideosSyncAdapter
+    with pytest.raises(ValueError, match="already registered"):
+        remote.register_wm_adapter("videos_sync", lambda: VideosSyncAdapter)
 
 
 def _bridged_remote_backend(monkeypatch, url):
@@ -312,6 +446,14 @@ def test_remote_backend_rejects_an_unregistered_reward_backend():
     cfg = _remote_cfg("http://127.0.0.1:1")
     cfg.remote.reward_backend = "nope"
     with pytest.raises(KeyError, match="'nope' is not registered"):
+        RemoteWorldModelBackend.load_reward_model(cfg)
+
+
+def test_remote_backend_rejects_itself_as_the_reward_backend(monkeypatch):
+    monkeypatch.setitem(registry._REGISTRY, "remote", RemoteWorldModelBackend)
+    cfg = _remote_cfg("http://127.0.0.1:1")
+    cfg.remote.reward_backend = "remote"
+    with pytest.raises(ValueError, match=r"remote\.reward_backend"):
         RemoteWorldModelBackend.load_reward_model(cfg)
 
 
@@ -376,3 +518,38 @@ def test_ext_module_registers_the_backend_and_the_env_steps_against_the_server(
         env.chunk_step(torch.zeros(1, 2, 14))
 
     assert [r["path"] for r in server.requests] == ["/v1/videos/sync"]
+
+
+def test_the_shipped_config_composes_on_the_rlinf_bwm_recipe(monkeypatch):
+    import rlinf
+    from hydra import compose, initialize_config_dir
+
+    embodied = Path(rlinf.__file__).resolve().parents[1] / "examples" / "embodiment"
+    monkeypatch.setenv("EMBODIED_PATH", str(embodied))
+    monkeypatch.setattr(remote, "RobotwinActionBridge", _HalfActionBridge)
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    # The overrides of the README's launch command.
+    with initialize_config_dir(config_dir=str(embodied / "config"), version_base="1.1"):
+        cfg = compose(
+            config_name="bwm_robotwin_adjust_bottle_ppo_openpi_pi05",
+            overrides=[
+                f"hydra.searchpath=[file://{configs}]",
+                "+remote@env.train.remote=bwm_robotwin_adjust_bottle",
+                "env.train.backend=remote",
+                "env.train.remote.server_urls=[http://127.0.0.1:8010]",
+                "env.train.remote.model=bwm",
+            ],
+        )
+
+    train = cfg.env.train
+    assert (train.backend, train.remote.reward_backend) == ("remote", "bwm")
+    backend = RemoteWorldModelBackend(train, torch.device("cpu"))
+    assert (backend.chunk, backend.condition_frame_length, backend.num_frames) == (
+        50,
+        9,
+        59,
+    )
+    assert backend.image_size == (480, 640)
+    assert backend._adapter.num_inference_steps == 50
+    assert backend._adapter.prompt == "adjust the bottle"
+    assert backend._rest_history.shape == (9, 14)

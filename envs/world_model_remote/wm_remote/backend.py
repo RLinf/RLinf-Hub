@@ -31,7 +31,9 @@ from __future__ import annotations
 import io
 import json
 import os
-from typing import Any, Callable, Optional, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 import torch
@@ -46,6 +48,9 @@ from .client import post_multipart
 BACKEND_NAME = "remote"
 
 _WM_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
+_BUILTIN_ADAPTERS: dict[str, Callable[[], type]] = {
+    "videos_sync": lambda: VideosSyncAdapter,
+}
 
 
 def register_wm_adapter(name: str, builder: Callable[[], type], force: bool = False):
@@ -57,9 +62,9 @@ def register_wm_adapter(name: str, builder: Callable[[], type], force: bool = Fa
     ``parse_response(resp_bytes, state) -> [T, H, W, 3] uint8``, one frame per action row.
     """
     if not name:
-        raise ValueError("adapter name must be a non-empty string.")
+        raise ValueError(f"Expected a non-empty adapter name, got {name!r}.")
     key = name.lower()
-    if not force and key in _WM_ADAPTER_REGISTRY:
+    if not force and (key in _WM_ADAPTER_REGISTRY or key in _BUILTIN_ADAPTERS):
         raise ValueError(
             f"world model adapter `{key}` is already registered. "
             "Set force=True to override it."
@@ -69,27 +74,37 @@ def register_wm_adapter(name: str, builder: Callable[[], type], force: bool = Fa
 
 def get_wm_adapter_cls(name: str) -> type:
     """Return the world-model adapter class registered for ``name``."""
-    builder = _WM_ADAPTER_REGISTRY.get(str(name).lower())
+    key = str(name).lower()
+    builder = _WM_ADAPTER_REGISTRY.get(key) or _BUILTIN_ADAPTERS.get(key)
     if builder is None:
         raise ValueError(
             f"unknown world model adapter {name!r}; "
-            f"available: {sorted(_WM_ADAPTER_REGISTRY)}"
+            f"available: {sorted(set(_WM_ADAPTER_REGISTRY) | set(_BUILTIN_ADAPTERS))}"
         )
     return builder()
+
+
+def _is_http_url(url: object) -> bool:
+    if not isinstance(url, str):
+        return False
+    parts = urlsplit(url.strip())
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def select_server_url(urls: Sequence[str]) -> str:
     """Pick this worker's server: ``urls[RANK % len(urls)]``, rank 0 outside RLinf."""
     if (
-        not urls
-        or isinstance(urls, str)
-        or not all(isinstance(url, str) and url.strip() for url in urls)
+        not isinstance(urls, Sequence)
+        or isinstance(urls, (str, bytes))
+        or not urls
+        or not all(_is_http_url(url) for url in urls)
     ):
         raise ValueError(
-            "Expected remote.server_urls to be a non-empty list of URL strings, "
+            "Expected remote.server_urls to be a non-empty list of http(s) URLs, "
             f"got {urls!r}."
         )
-    return urls[int(os.environ.get("RANK", "0")) % len(urls)]
+    url = urls[int(os.environ.get("RANK", "0")) % len(urls)]
+    return url.strip().rstrip("/")
 
 
 class RemoteWorldModelBackend:
@@ -114,9 +129,23 @@ class RemoteWorldModelBackend:
         self.device = device
         self.chunk = cfg.chunk
         self.condition_frame_length = cfg.condition_frame_length
-        self.num_frames = cfg.num_frames
+        self.num_frames = cfg.get(
+            "num_frames", self.condition_frame_length + self.chunk
+        )
         self.image_size = tuple(cfg.image_size)
-        self.retain_action = cfg.get("retain_action", True)
+        if self.chunk < 1:
+            raise ValueError(f"Expected chunk >= 1, got {self.chunk}")
+        # Frame 0 of the window stays fixed and the rest roll forward with each step.
+        if self.condition_frame_length < 2:
+            raise ValueError(
+                "Expected condition_frame_length >= 2, got "
+                f"{self.condition_frame_length}"
+            )
+        if not cfg.get("retain_action", True):
+            raise NotImplementedError(
+                "retain_action=False is not supported by the remote backend: each "
+                "request sends one action per frame of the condition window and chunk."
+            )
         if self.num_frames != self.condition_frame_length + self.chunk:
             raise ValueError(
                 f"num_frames must be condition_frame_length + chunk; got {self.num_frames} != "
@@ -124,9 +153,7 @@ class RemoteWorldModelBackend:
             )
 
         self.remote_cfg = cfg.remote
-        self.server_url = select_server_url(self.remote_cfg.get("server_urls")).rstrip(
-            "/"
-        )
+        self.server_url = select_server_url(self.remote_cfg.get("server_urls"))
         self.request_timeout_s = self.remote_cfg.get("request_timeout_s", 300)
         self.warmup_timeout_s = self.remote_cfg.get("warmup_timeout_s", 1800)
         self.max_retries = self.remote_cfg.get("max_retries", 2)
@@ -152,13 +179,23 @@ class RemoteWorldModelBackend:
             )
 
     @staticmethod
+    def _scorer_backend(cfg) -> type:
+        name = cfg.remote.reward_backend
+        backend = get_backend(name)
+        if backend is RemoteWorldModelBackend:
+            raise ValueError(
+                "Expected remote.reward_backend to name a local backend with a scorer, "
+                f"e.g. 'bwm', got {name!r}"
+            )
+        return backend
+
+    @staticmethod
     def load_reward_model(cfg):
         """The scorer runs here, not on the server: the one of ``remote.reward_backend``."""
-        return get_backend(cfg.remote.reward_backend).load_reward_model(cfg)
+        return RemoteWorldModelBackend._scorer_backend(cfg).load_reward_model(cfg)
 
-    def reward_instructions(self, env) -> Optional[list[str]]:
-        reward_backend = get_backend(self.cfg.remote.reward_backend)
-        return reward_backend.reward_instructions(self, env)
+    def reward_instructions(self, env) -> list[str] | None:
+        return self._scorer_backend(self.cfg).reward_instructions(self, env)
 
     @staticmethod
     def _to_uint8(frame: torch.Tensor) -> np.ndarray:
@@ -173,12 +210,23 @@ class RemoteWorldModelBackend:
         init_actions: torch.Tensor,
         seeds: Sequence[int],
     ) -> None:
-        for row, (env_id, seed) in enumerate(zip(env_ids, seeds)):
+        cfl = self.condition_frame_length
+        for row, (env_id, seed) in enumerate(zip(env_ids, seeds, strict=True)):
+            if len(init_frames[row]) != cfl:
+                raise ValueError(
+                    f"Expected {cfl} initial frames for env {int(env_id)}, "
+                    f"got {len(init_frames[row])}"
+                )
             if self._rest_history is not None:
                 # init_actions are joint-space; a zero pose is mid-workspace after the bridge.
                 history = self._rest_history.clone()
             else:
                 history = init_actions[row].detach().cpu().clone()
+                if history.ndim != 2 or history.shape[0] != cfl:
+                    raise ValueError(
+                        f"Expected an initial action history of {cfl} rows for env "
+                        f"{int(env_id)}, got shape {list(history.shape)}"
+                    )
             self._sessions[int(env_id)] = {
                 "seed": int(seed),
                 "frames": [self._to_uint8(f) for f in init_frames[row]],
@@ -197,8 +245,6 @@ class RemoteWorldModelBackend:
         history = torch.stack(
             [self._sessions[int(i)]["actions"] for i in env_ids], dim=0
         ).to(dtype=actions.dtype)
-        if not self.retain_action:
-            return actions
         return torch.cat([history, actions], dim=1)
 
     def _roll_forward(
@@ -243,32 +289,36 @@ class RemoteWorldModelBackend:
         if isinstance(actions, np.ndarray):
             actions = torch.from_numpy(actions)
         actions = actions.detach().cpu().float()
+        if actions.ndim != 3 or tuple(actions.shape[:2]) != (len(env_ids), self.chunk):
+            raise ValueError(
+                f"Expected actions shaped [{len(env_ids)}, {self.chunk}, action_dim], "
+                f"got {list(actions.shape)}"
+            )
         if self._bridge is not None:
             actions = torch.from_numpy(self._bridge(actions.numpy())).float()
-        if actions.shape[0] != len(env_ids):
-            raise ValueError(
-                f"env_ids and actions must describe the same batch rows; got "
-                f"{len(env_ids)}, {actions.shape[0]}"
-            )
 
         windowed = self._window_actions(env_ids, actions)
 
         # One request per slot: a generation endpoint carries one trajectory's step, and the
         # engine serialises them anyway (max_num_seqs=1). Batching across slots is a server
         # concern, not something the client can fake.
-        videos = []
+        served = []
         for row, env_id in enumerate(env_ids):
             session = self._sessions[int(env_id)]
             frames = self._step(session, windowed[row].numpy())
-            if frames.ndim != 4 or frames.shape[0] < self.chunk:
+            expected = (windowed.shape[1], *self.image_size, 3)
+            if frames.shape != expected:
                 raise RuntimeError(
-                    f"served {frames.shape} for env {int(env_id)}, expected at least "
-                    f"{self.chunk} frames"
+                    f"Expected served frames shaped {list(expected)} for env "
+                    f"{int(env_id)}, got {list(frames.shape)}"
                 )
-            new_frames = frames[-self.chunk :]
-            self._roll_forward(env_id, windowed[row], frames)
+            served.append(frames)
 
-            video = new_frames.astype(np.float32) / 255.0 * 2.0 - 1.0
+        # No session advances until every slot has its frames, so a failed batch is re-sent whole.
+        videos = []
+        for row, (env_id, frames) in enumerate(zip(env_ids, served, strict=True)):
+            self._roll_forward(env_id, windowed[row], frames)
+            video = frames[-self.chunk :].astype(np.float32) / 255.0 * 2.0 - 1.0
             video = torch.from_numpy(video).permute(0, 3, 1, 2)  # [T, 3, H, W]
             videos.append(video.transpose(0, 1))  # [3, T, H, W]
 
@@ -291,8 +341,15 @@ class VideosSyncAdapter:
     path = "/v1/videos/sync"
 
     def __init__(self, cfg, remote_cfg):
-        self.model = remote_cfg.model
-        self.num_inference_steps = remote_cfg.get("num_inference_steps", 50)
+        model = remote_cfg.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(
+                f"Expected remote.model to be the served model id, got {model!r}"
+            )
+        self.model = model.strip()
+        self.num_inference_steps = remote_cfg.get(
+            "num_inference_steps", cfg.get("num_inference_steps", 50)
+        )
         self.fps = remote_cfg.get("fps", 24)
         self.prompt = remote_cfg.get("prompt", "")
         self.image_size = tuple(cfg.image_size)
@@ -311,10 +368,11 @@ class VideosSyncAdapter:
             actions = np.concatenate([actions, pad], axis=0)
 
         history = io.BytesIO()
-        writer = imageio.get_writer(history, format="mp4", fps=self.fps, quality=8)
-        for frame in cond_frames:
-            writer.append_data(frame)
-        writer.close()
+        with imageio.get_writer(
+            history, format="mp4", fps=self.fps, quality=8
+        ) as writer:
+            for frame in cond_frames:
+                writer.append_data(frame)
 
         h, w = self.image_size
         fields = {
@@ -340,7 +398,8 @@ class VideosSyncAdapter:
         frames = np.asarray(
             iio.imread(io.BytesIO(resp), extension=".mp4", plugin="FFMPEG")
         )
+        if frames.ndim != 4 or frames.shape[0] < state or frames.shape[3] != 3:
+            raise RuntimeError(
+                f"Expected served mp4 shaped [>={state}, H, W, 3], got {list(frames.shape)}"
+            )
         return frames[:state]
-
-
-register_wm_adapter("videos_sync", lambda: VideosSyncAdapter)

@@ -1,0 +1,14 @@
+# env.train.remote for RLinf's BWM RoboTwin adjust_bottle PPO recipe with the world model
+# served elsewhere; added as `+remote@env.train.remote=bwm_robotwin_adjust_bottle` together
+# with `env.train.backend=remote`. The RLinf recipe stays the primary config because it sets
+# hydra.searchpath, which Hydra rejects in any config but the primary one.
+adapter: videos_sync       # vLLM-Omni's POST /v1/videos/sync
+server_urls: []            # env worker with rank r uses server_urls[r % len]
+model: null                # required: the served model id, as the endpoint spells it
+prompt: "adjust the bottle"
+fps: 24
+request_timeout_s: 300
+warmup_timeout_s: 1800     # first request only; it pays a kernel build
+max_retries: 2
+retry_backoff_s: 1.0
+reward_backend: bwm        # whose scorer runs locally on the returned frames

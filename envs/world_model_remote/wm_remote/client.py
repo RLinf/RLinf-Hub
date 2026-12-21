@@ -17,7 +17,8 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import requests
 
@@ -68,4 +69,7 @@ def post_multipart(
                     f"POST {url} failed: HTTP {resp.status_code}: {resp.text[:200]}"
                 )
             return resp.content
-    raise RuntimeError(f"POST {url} failed after {attempts} attempt(s): {last_error}")
+    cause = last_error if isinstance(last_error, BaseException) else None
+    raise RuntimeError(
+        f"POST {url} failed after {attempts} attempt(s): {last_error}"
+    ) from cause
