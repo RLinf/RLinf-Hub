@@ -38,6 +38,7 @@ class ModelOutput:
     text: str
     finish_reason: str | None = "stop"
     request_id: str | None = None
+    training_trace: dict | None = None
 
 
 class InferenceBackend(Protocol):
@@ -340,6 +341,10 @@ class StaleObservation(ValueError):
     """The model has not acted yet, but its source frame is obsolete."""
 
 
+class PixelMismatch(StaleObservation):
+    """Only pixels differed during all pre-dispatch checks."""
+
+
 def same_windows(left: "State", right: "State") -> bool:
     return [w.id for w in left.forest.windows] == [w.id for w in right.forest.windows]
 
@@ -353,6 +358,9 @@ def same_observation(left: "State", right: "State") -> bool:
 
 def _live_state(session: AndroidWorldSession, size: tuple[int, int]) -> "State":
     """Read without replacing the cached frame that produced the decision."""
+    import time
+
+    begin = time.monotonic()
     current_size = tuple(session.env.logical_screen_size)
     if current_size != size:
         raise ValueError("Screen size changed before dispatch")
@@ -363,6 +371,8 @@ def _live_state(session: AndroidWorldSession, size: tuple[int, int]) -> "State":
             f"Live Android observation failed ({type(exc).__name__}): {exc}"
         ) from exc
     _validate(state, current_size)
+    if hasattr(type(session), "capture_state"):
+        session.capture_state(state, begin, "pre_dispatch")
     return state
 
 
@@ -390,7 +400,9 @@ def validate_dispatch_state(
             return state, check
         if not same_windows(state, expected):
             raise StaleObservation("Observation changed during inference: windows")
-        if action is not None and action.type == "navigate_home":
+        if action is not None and hasattr(type(session), "validate_target"):
+            session.validate_target(expected, state, action)
+        elif action is not None and action.type == "navigate_home":
             return state, check
         if state.ui_elements != expected.ui_elements:
             raise StaleObservation("Observation changed during inference: controls")
@@ -398,6 +410,6 @@ def validate_dispatch_state(
         if same_pixels and (not check or matched):
             return state, check
         matched = same_pixels
-    raise StaleObservation(
+    raise PixelMismatch(
         "Observation changed during inference: pixels did not stabilize on the original frame"
     )

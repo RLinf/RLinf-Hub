@@ -69,6 +69,11 @@ class AndroidWorldSession:
                 raise
             exc.add_note(f"AndroidWorld cleanup failed: {cleanup.__cause__}")
 
+    def _step_call(self, execute, call, check):
+        response = execute(call)
+        check(response)
+        return response
+
     @contextmanager
     def _operation(self, name: str, *, requires_reset: bool = True) -> Iterator[None]:
         if self.failed:
@@ -89,8 +94,11 @@ class AndroidWorldSession:
                 # Wait for the original request instead of repeating it.
                 if name == "step" and adb_call.HasField("start_activity"):
                     adb_call.timeout_sec = max(adb_call.timeout_sec, 30)
-                response = execute(adb_call)
-                adb_utils.check_ok(response)
+                if name == "step":
+                    response = self._step_call(execute, adb_call, adb_utils.check_ok)
+                else:
+                    response = execute(adb_call)
+                    adb_utils.check_ok(response)
                 args = adb_call.generic.args
                 if (
                     list(args[:3]) == ["shell", "settings", "get"]

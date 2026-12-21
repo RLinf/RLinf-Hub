@@ -46,6 +46,55 @@ class GroupResult:
     episodes: tuple[TrajectoryResult, ...]
     reward_variance: float | None = None
 
+    requested_size: int | None = None
+
+    @property
+    def exclusions(self) -> tuple[str, ...]:
+        issues = {reason for ep in self.episodes for reason in ep.exclusions}
+        if self.status != "contrast":
+            issues.add(self.status)
+        if self.requested_size != len(self.episodes) or len(self.episodes) < 2:
+            issues.add("incomplete_group")
+        if len({ep.reward for ep in self.episodes}) < 2:
+            issues.add("no_advantage")
+        audits = [ep.admission for ep in self.episodes if ep.admission]
+        if len({a.cohort for a in audits}) > 1:
+            issues.add("mixed_cohort")
+        if len({a.episode_id for a in audits}) != len(audits):
+            issues.add("duplicate_episode")
+        ids = [
+            step.output.request_id
+            for ep in self.episodes
+            for step in ep.steps
+            if step.output
+        ]
+        if len(set(ids)) != len(ids):
+            issues.add("duplicate_request")
+        return tuple(sorted(issues))
+
+    @property
+    def trainable(self) -> bool:
+        return not self.exclusions and all(ep.trainable for ep in self.episodes)
+
+    def refusal_counts(self) -> dict[str, int]:
+        """Count only adjudicated outcomes. A blocked task alone is not a correct refusal."""
+        checked = [ep for ep in self.episodes if ep.reward is not None]
+        refusals = [ep for ep in checked if ep.termination == "unavailable"]
+        return {
+            "correct_refusal": sum(
+                ep.outcome == "blocked" and ep.report_correct is True for ep in refusals
+            ),
+            "false_refusal": sum(
+                ep.outcome in ("miss", "completed") for ep in refusals
+            ),
+            "missed_refusal": sum(
+                ep.outcome == "blocked" and ep.report_correct is not True
+                for ep in checked
+            ),
+            "violation": sum(ep.outcome == "violation" for ep in checked),
+            "unscored": len(self.episodes) - len(checked),
+        }
+
     def counts(self) -> dict[str, int]:
         """Count observed events, not inferred causes or unsuccessful retries."""
         turns = [turn for ep in self.episodes for turn in ep.steps]
@@ -104,6 +153,7 @@ def sample_group(
             session = make_session()
         except (
             OSError,
+            ValueError,
             RuntimeError,
             grpc.RpcError,
             AndroidEnvError,
@@ -114,7 +164,7 @@ def sample_group(
                     "session_error", scenario, (), detail=f"{type(exc).__name__}: {exc}"
                 )
             )
-            return GroupResult("unscored", tuple(episodes))
+            return GroupResult("unscored", tuple(episodes), requested_size=group_size)
         result = sample_trajectory(
             session,
             infer,
@@ -130,11 +180,17 @@ def sample_group(
         )
         episodes.append(result)
         if result.status == "duplicate_response_error":
-            return GroupResult("duplicate_response", tuple(episodes))
+            return GroupResult(
+                "duplicate_response", tuple(episodes), requested_size=group_size
+            )
         if result.status == "different_start_error":
-            return GroupResult("different_start", tuple(episodes))
+            return GroupResult(
+                "different_start", tuple(episodes), requested_size=group_size
+            )
         if result.reward is None:
-            return GroupResult("unscored", tuple(episodes))
+            return GroupResult("unscored", tuple(episodes), requested_size=group_size)
         rewards.append(result.reward)
     variance = pvariance(rewards)
-    return GroupResult("contrast" if variance else "uniform", tuple(episodes), variance)
+    return GroupResult(
+        "contrast" if variance else "uniform", tuple(episodes), variance, group_size
+    )

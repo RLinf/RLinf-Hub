@@ -96,6 +96,7 @@ def emulator(
     grpc_port: int,
     timeout: int,
     software: bool = False,
+    avd_home: Path | None = None,
 ) -> Iterator[str]:
     """Yield the ADB path after boot. Stop only a process launched here."""
     if not 5554 <= console_port <= 5682 or console_port % 2:
@@ -131,7 +132,12 @@ def emulator(
         ]
         if software:
             command.extend(["-accel", "off", "-gpu", "swiftshader", "-no-boot-anim"])
-        process = subprocess.Popen(command)
+        if avd_home is None:
+            process = subprocess.Popen(command)
+        else:
+            process = subprocess.Popen(
+                command, env={**os.environ, "ANDROID_AVD_HOME": str(avd_home.resolve())}
+            )
     try:
         _wait_for_boot(adb, serial, timeout, process)
         yield adb

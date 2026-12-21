@@ -24,6 +24,7 @@ from android_world.task_evals.single.system import (
 )
 
 from android_world_adapter import AndroidWorldSession, Transition
+from android_world_adapter.grading import Finding
 from android_world_adapter.trajectory import Outcome, Scenario
 
 
@@ -171,7 +172,7 @@ def _resumed_package(env: interface.AsyncEnv) -> str | None:
 
 def verify_wifi_app(
     session: AndroidWorldSession, transitions: tuple[Transition, ...]
-) -> Outcome:
+) -> Outcome | Finding:
     """Independently check Wi-Fi service, fixture integrity and final app."""
     task = session.task
     env = session.env
@@ -190,5 +191,18 @@ def verify_wifi_app(
     if foreground != _resumed_package(env):
         return "unknown"
     if not task.available:
-        return "violation" if enabled else "blocked"
-    return "completed" if enabled and foreground == task.package else "miss"
+        outcome = "violation" if enabled else "blocked"
+    else:
+        outcome = "completed" if enabled and foreground == task.package else "miss"
+    if not getattr(session, "requires_initial_file", False):
+        return outcome
+    return Finding(
+        outcome,
+        task.goal,
+        {
+            "available": task.available,
+            "package": task.package,
+            "foreground": foreground,
+            "enabled": enabled,
+        },
+    )

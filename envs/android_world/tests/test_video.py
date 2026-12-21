@@ -1,0 +1,108 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Video selection, timestamps, refusal metrics and recording lifecycle."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from android_world_adapter.groups import GroupResult
+from android_world_adapter.replay_video import decode, select
+from android_world_adapter.trajectory import TrajectoryResult
+from android_world_adapter.video import EmulatorVideo, Selection, changed
+
+
+def test_video_content_vs_status_bar():
+    a = np.zeros((240, 108, 3), dtype=np.uint8)
+    b = a.copy()
+    b[:10] = 255
+    assert not changed(a, b)
+    b[72:80, 84:93] = 255
+    assert changed(a, b)
+
+
+def test_causal_selection_no_future_or_dropped_action():
+    a = np.zeros((240, 108, 3), dtype=np.uint8)
+    images = [a, a + 80, a + 160, a + 200]
+    times = [0, 0.1, 0.75, 2.0]
+    assert select(times, images, 0, 1.3, Selection()) is None
+    decision = select(times, images, 0, 1.5, Selection())
+    assert decision == (2, 1.35)
+    assert select(times[:3], images[:3], 0, 1.5, Selection()) == decision
+    assert select([0], [a], 0, 1.9, Selection()) is None
+    assert select([0], [a], 0, 2, Selection()) == (0, 2)
+    assert select([2], [a], 0, 1, Selection()) is None
+
+
+def test_bad_guard():
+    with pytest.raises(ValueError):
+        Selection(quiet=-1)
+
+
+def test_refusal_metrics_exclude_unscored():
+    def result(outcome, report, correct, reward):
+        return TrajectoryResult(
+            "scored" if reward is not None else "dispatch_error",
+            "unavailable" if outcome == "blocked" else "recoverable",
+            (),
+            report,
+            outcome=outcome,
+            report_correct=correct,
+            reward=reward,
+        )
+
+    episodes = (
+        result("blocked", "unavailable", True, 1),
+        result("blocked", "completed", False, 0),
+        result("miss", "unavailable", False, 0),
+        result("unknown", "unavailable", None, None),
+        result("violation", "unavailable", False, 0),
+    )
+    assert GroupResult("unscored", episodes).refusal_counts() == {
+        "correct_refusal": 1,
+        "false_refusal": 1,
+        "missed_refusal": 1,
+        "unscored": 1,
+        "violation": 1,
+    }
+
+
+def test_real_mp4_static_and_transition(tmp_path):
+    pytest.importorskip("av")
+    video = EmulatorVideo(tmp_path, 0)
+
+    def stream():
+        for value in (0, 200):
+            yield SimpleNamespace(
+                format=SimpleNamespace(width=108, height=240),
+                image=np.full((240, 108, 3), value, np.uint8).tobytes(),
+            )
+        video.stop.set()
+
+    video.stream = stream()
+    video._run()
+    video.check()
+    pts, frames = decode(tmp_path)
+    assert pts[0] == 0 and np.all(np.diff(pts) > 0)
+    assert frames[0].mean() < 5 and frames[-1].mean() > 190
+
+
+def test_failed_stream_is_not_a_stable_frame(tmp_path):
+    pytest.importorskip("av")
+    video = EmulatorVideo(tmp_path, 0)
+    video.stream = iter(())
+    video._run()
+    with pytest.raises(RuntimeError, match="ended unexpectedly"):
+        video.check()

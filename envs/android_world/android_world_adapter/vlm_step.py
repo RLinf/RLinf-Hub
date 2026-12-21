@@ -18,6 +18,8 @@ import argparse
 import base64
 import json
 import os
+import secrets
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -27,6 +29,7 @@ from android_world.env.json_action import JSONAction
 from PIL import Image
 
 from android_world_adapter import AndroidWorldSession, Transition
+from android_world_adapter.admission import input_record, protocol
 from android_world_adapter.sampling import (
     Action,
     InferenceBackend,
@@ -56,6 +59,7 @@ class SGLangBackend:
     max_tokens: int = 32
     allow_missing_finish_reason: bool = False
     response_schema: dict | None = None
+    trace_recipe: dict | None = None
 
     def with_schema(self, schema: dict) -> "SGLangBackend":
         """Keep the shared client unchanged across devices and task groups."""
@@ -106,6 +110,23 @@ class SGLangBackend:
                     "schema": self.response_schema,
                 },
             }
+        if self.trace_recipe is not None:
+            if (
+                not self.response_schema
+                or not self.temperature > 0
+                or not 0 < self.top_p < 1
+            ):
+                raise ValueError(
+                    "Traced sampling needs a schema, temperature and top-p"
+                )
+            payload.update(
+                rid="aw_" + uuid.uuid4().hex,
+                seed=secrets.randbits(31),
+                logprobs=True,
+                top_k=-1,
+                min_p=0.0,
+                repetition_penalty=1.0,
+            )
         response = requests.post(
             self.endpoint,
             headers={"Authorization": f"Bearer {key}"} if key else {},
@@ -121,11 +142,64 @@ class SGLangBackend:
         (choice,) = body["choices"]
         # Only the legacy single-step CLI accepts an omitted finish reason.
         default_reason = "stop" if self.allow_missing_finish_reason else None
+        if self.trace_recipe is not None:
+            verify_trace(
+                payload, body, input_record(png, prompt, history), self.trace_recipe
+            )
         return ModelOutput(
             choice["message"]["content"],
             choice.get("finish_reason", default_reason),
             body.get("id"),
+            body.get("training_trace"),
         )
+
+
+def verify_trace(payload: dict, body: dict, inputs: dict, recipe: dict) -> None:
+    """Reject a missing, stale or cross-policy worker trace before any device input."""
+    trace = body.get("training_trace")
+    text = body["choices"][0]["message"]["content"]
+    if (
+        body.get("id") != payload["rid"]
+        or not isinstance(text, str)
+        or protocol(trace, body.get("id"), text, inputs) is None
+        or trace["seed"] != payload["seed"]
+        or any(
+            trace.get(key) != recipe.get(key)
+            for key in ("policy", "processor", "tokenizer", "template")
+        )
+    ):
+        raise ValueError("Invalid worker trace or snapshot")
+    processor_ids = trace.get("processor_ids")
+    reports = (body["choices"][0].get("logprobs") or {}).get("content")
+    if (
+        not isinstance(processor_ids, list)
+        or len(processor_ids) != len(trace["input_ids"])
+        or not all(type(token) is int and token >= 0 for token in processor_ids)
+        or trace["loss_mask"] != [1] * len(trace["output_ids"])
+        or not isinstance(reports, list)
+        or not all(isinstance(entry, dict) for entry in reports)
+        or [entry.get("logprob") for entry in reports] != trace["logprobs"]
+    ):
+        raise ValueError("Incomplete processor IDs or inconsistent behavior logprobs")
+    cfg = json.loads(trace["decoding"])
+    if (
+        cfg["engine"] != "sglang-tp2-pytorch-seeded-v1"
+        or cfg["distribution"] != "grammar_temperature_top_p_renormalized"
+        or cfg["temperature"] != payload["temperature"]
+        or cfg["top_p"] != payload["top_p"]
+        or cfg["max_new_tokens"] != payload["max_tokens"]
+        or cfg["min_p"] != 0
+        or cfg["top_k"] not in (-1, 1 << 30)
+        or cfg["repetition_penalty"] != 1
+        or cfg["frequency_penalty"] != 0
+        or cfg["presence_penalty"] != 0
+        or cfg["ignore_eos"]
+        or json.loads(cfg["json_schema"])
+        != payload["response_format"]["json_schema"]["schema"]
+        or body["usage"]["completion_tokens"] != len(trace["output_ids"])
+        or body["usage"]["prompt_tokens"] != len(trace["input_ids"])
+    ):
+        raise ValueError("Decoding configuration or token counts changed")
 
 
 def run_step(
