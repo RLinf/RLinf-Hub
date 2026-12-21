@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Replay JSON actions on a dedicated [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) emulator. Each session owns one task and returns its native score. The adapter runs independently of RLinf. Model rollout and training are untested.
+Replay JSON actions on a dedicated [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) emulator. Each session owns one task and returns its native score. The adapter runs independently of RLinf. The [sampling review](SAMPLING_REVIEW.md) covers live inference and scripted controls. RLinf training remains untested.
 
 ## Install
 
@@ -66,7 +66,7 @@ The CLI prints the goal, RGB image shape, UI element count and `score 0.0`: this
 
 ## Multi-step sampling
 
-Supply a dedicated AndroidWorld `env` and an uninitialized `task`. Install `requests` and `Pillow`. Use a trusted SGLang Chat endpoint: each decision sends a screenshot, the goal, executed actions and the remaining budget. The sampler closes the session. Replace `your-model` with the served model ID. The decoding settings below are examples.
+Supply a dedicated AndroidWorld `env` and an uninitialized `task`. Install `requests` and `Pillow`. Use a trusted SGLang Chat endpoint: each decision sends a screenshot, the goal, executed actions and the remaining budget. The sampler closes the session. Replace `your-model` with the served model ID. This diagnostic example omits the task verifier. The conditional task below includes one.
 
 ```python
 from android_world_adapter import AndroidWorldSession
@@ -93,7 +93,9 @@ The example prints the sampling status, termination reason, task outcome and rew
 
 `JsonActionCodec(history_frames=0)` sends only the current image by default. A positive `k` adds up to `k` earlier screenshots, each followed by the action executed on that screen in pixels. The current screenshot comes last. This requires action history and a backend and model that support multiple images. The sampler never falls back to a single image after a failure.
 
-On reset the session hides the Android pointer location overlay. Device polls do not count toward `max_steps`. Model-issued `wait` actions and final reports do. After an action, `ObservationPolicy` compares controls with the last frame before dispatch. If they have not changed, pixel changes alone do not end the `unchanged_checks` grace period. For `click` and `navigate_home`, only a window change can end the grace period early: a departing list may refresh before navigation. This also delays same-window toggles. Keep `unchanged_checks` below `settle_checks` to allow stable no-ops; exhausting the budget while still waiting isolates the episode without a reward. Two consecutive frames must match in windows, controls and pixels. Use `ready` only to check page readiness. `AndroidWorldSession(..., wait_to_stabilize=False)` disables only the upstream wait.
+On reset the session hides the Android pointer location overlay. Device polls do not count toward `max_steps`. Model-issued `wait` actions and final reports do. After an action, `ObservationPolicy` compares controls with the last frame before dispatch. If they have not changed, pixel changes alone do not end the `unchanged_checks` grace period. For `click` and `navigate_home`, only a window change can end the grace period early: a departing list may refresh before navigation. This also delays same-window toggles.
+
+Keep `unchanged_checks` below `settle_checks` to allow stable no-ops; exhausting the budget while still waiting isolates the episode without a reward. Two consecutive frames must match in windows, controls and pixels. Use `ready` only to check page readiness. `AndroidWorldSession(..., wait_to_stabilize=False)` disables only the upstream wait.
 
 **Before dispatch**, the sampler checks device health, screen size and window IDs. Only `navigate_home` tolerates content changes within the same windows. For other actions and final reports, changed controls invalidate the reply. If only pixels differ, the sampler takes up to `pixel_rechecks=4` extra reads, 0.25 seconds apart. Two consecutive frames must match the original image and controls exactly. Set `pixel_rechecks=0` to reject a mismatch immediately.
 
@@ -101,9 +103,9 @@ For a stale reply that has not been dispatched, the sampler requests a new decis
 
 Replaced replies go to `discarded`, outside the executed history. `stale_reason` records the cause there or on the last step if the replan budget runs out. `dispatch_rechecks` counts extra reads on a successful dispatch check and is `None` if the check did not pass or never ran. `steps` retains the prompt, raw response, normalized action and any device transition.
 
-The default `available` scenario accepts native success with a `completed` report. Supply `verify(session, transitions)` for confirmed misses, `recoverable` obstacles or `unavailable` tasks. Return `completed`, `miss`, `blocked`, `violation` or `unknown` from independent device evidence. A confirmed block with a truthful `unavailable` report earns 1 separately from completion. A confirmed miss, violation or incorrect or missing report on a known outcome earns 0. Unknown or conflicting evidence, device errors and failed cleanup leave `reward=None`.
+Cold-start sampling requires an independent task verifier. Truthful completion and correct refusal earn 1. Verified misses, false reports and violations earn 0. Insufficient evidence, missing requirements, device errors or a missing report for success or a required refusal leave `reward=None`. See [scoring and evidence](SAMPLING_REVIEW.md).
 
-For GRPO comparisons, hold task parameters, initial state, scenario and decoding settings fixed within each group. Exclude uncertain groups. All-zero and all-one groups provide no within-group contrast. The Chat adapter does not collect training token IDs or log probabilities. Verify those against the actual decoding policy before training.
+Keep the task, initial state and decoding policy fixed within each GRPO group. Groups with uncertain episodes or uniform rewards cannot be exported. The default Chat interface lacks training traces. Using `SGLangBackend(trace_recipe=...)` requires matching server-side hooks to verify generated token IDs and log probabilities.
 
 ### Conditional Wi-Fi and app task
 
@@ -134,7 +136,7 @@ print(result.native_score, result.outcome, result.report_correct, result.reward)
 
 For `available` and `recoverable`, turn on Wi-Fi, leave the target app in the foreground and report `completed`. For `unavailable`, leave Wi-Fi off and report `unavailable`. Both outcomes earn 1 when independently verified. To compare scenarios, keep the same target package, prompt and action list across groups. Change the device state only between groups.
 
-The verifier compares installed and disabled package sets at both endpoints. It checks launcher resolution, Wi-Fi service and settings, the foreground and resumed activities, and the native score. A confirmed miss (for example, ending in Settings instead of the target app) scores 0. Conflicting evidence or changed package sets leave `reward=None`.
+The verifier compares installed and disabled package sets at both endpoints. It checks launcher resolution, Wi-Fi service and settings, the foreground and resumed activities, and the native score. If the target app is available and the model claims completion while still in Settings, the reward is 0. Conflicting evidence or changed package sets leave `reward=None`.
 
 ### Compare sampling policies
 
@@ -168,7 +170,9 @@ for name, constrained, history, temperature, top_p in arms:
         break
 ```
 
-`sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch stops the group before sending the request or executing an action. A mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Never replace a failed episode. Compare the starting state across arms separately.
+`sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch stops the group before sending the request or executing an action.
+
+A mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Never replace a failed episode. Compare the starting state across arms separately.
 
 `counts()` separates stale replies from retained replies. Parsed decisions include final reports, whereas transitions count device steps only. Repeats count identical consecutive device actions within an episode, not necessarily mistakes. Check `reports_correct` against `reports_checked`, and report incomplete groups separately.
 
@@ -230,3 +234,27 @@ adb -s emulator-5554 shell getprop sys.boot_completed
 adb -s emulator-5554 shell ip route get 10.0.2.2
 adb -s emulator-5554 shell dumpsys accessibility | grep 'Bound services'
 ```
+
+## Video sampling and replay
+
+On a dedicated emulator, pass a fresh environment, an uninitialized task, the emulator’s gRPC port and a new recording directory to `VideoSession`. Install the project requirements first. The example uses the same backend and verifier as the conditional task above. This example is for diagnostics. See the [collector](android_world_adapter/collect.py) for cold starts and effect checks.
+
+```python
+from android_world_adapter.video import VideoSession
+
+session = VideoSession(env, task, directory=episode_dir, grpc_port=grpc_port)
+result = sample_trajectory(
+    session, backend, max_steps=12, allowed_apps=("settings",),
+    scenario=task.sampling_scenario, verify=verify_wifi_app,
+)
+```
+
+The emulator streams RGB frames. The sampler reads the stream before MP4 compression. It waits for the main screen content to stay stable for 0.6 s and waits at least 0.9 s after an action, or 2 s if the screen looks unchanged. Two fresh device reads must agree with the selected pixels and with each other’s controls and windows. A stale reply can trigger a new decision within the replan budget. The sampler never retries a dispatched action.
+
+Each episode saves `screen.mp4`, `events.jsonl`, numbered PNG inputs and text prompts. Keep the directory private. To replay a collection arranged as `collection/group/episode`, run the following command with the same `PYTHONPATH` as the tests.
+
+```bash
+python -m android_world_adapter.replay_video comparison.csv collection
+```
+
+The CSV compares candidate times against recorded requests. It cannot reproduce live control checks or predict rewards. `GroupResult.refusal_counts()` separates verified refusals, false refusals, missed refusals, violations and unscored episodes. A correct refusal requires an independently verified block and an `unavailable` report. A recoverable obstacle does not qualify.

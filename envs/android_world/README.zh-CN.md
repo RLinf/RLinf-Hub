@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-在专用的 [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) 模拟器上回放 JSON 动作。每个会话负责一个任务，由上游评估器判分。适配器可独立运行，尚未验证 RLinf 模型采样与训练。
+在专用的 [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) 模拟器上回放 JSON 动作。每个会话负责一个任务，由上游评估器判分。适配器可独立运行，[采样审阅说明](SAMPLING_REVIEW.zh-CN.md)记录了真实推理和脚本对照结果。尚未验证 RLinf 训练。
 
 ## 安装
 
@@ -66,7 +66,7 @@ ANDROID_I_WANT_MY_TCG=yes python -m android_world_adapter \
 
 ## 多步采样
 
-准备专用的 AndroidWorld 环境 `env` 和尚未初始化的任务 `task`，安装 `requests` 和 `Pillow`。每次决策都会向 SGLang Chat 服务发送截图、目标、已执行动作和剩余预算，请使用可信端点。采样结束后会自动关闭会话。将 `your-model` 替换为服务提供的模型 ID。以下解码参数仅作示例。
+准备专用的 AndroidWorld 环境 `env` 和尚未初始化的任务 `task`，安装 `requests` 和 `Pillow`。每次决策都会向 SGLang Chat 服务发送截图、目标、已执行动作和剩余预算，请使用可信端点。采样结束后会自动关闭会话。将 `your-model` 替换为服务提供的模型 ID。此示例用于诊断，未传入任务验证器。下方的条件任务示例包含独立核验。
 
 ```python
 from android_world_adapter import AndroidWorldSession
@@ -93,7 +93,9 @@ print(result.status, result.termination, result.outcome, result.reward)
 
 `JsonActionCodec(history_frames=0)` 默认只发送当前截图。设为正整数 `k` 时，先按时间顺序发送最近至多 `k` 张历史截图，每张图后附当时实际执行的像素动作，最后发送当前截图。启用时须保留动作历史，并确认后端和模型都支持多图。失败后不会自动改用单图重试。
 
-会话重置时会隐藏 Android 的指针位置调试层。设备轮询不占用 `max_steps`，模型返回的 `wait` 动作和终止报告都计入步数。`ObservationPolicy` 以派发前最后一帧为准。如果动作后控件未变，仅有像素变化不会提前结束 `unchanged_checks` 指定的等待期。执行 `click` 或 `navigate_home` 后，只有窗口变化才能提前结束等待期，避免把旧页列表刷新当成导航反馈。代价是同一窗口内的开关操作也要等待。若要允许无变化的稳定页面返回，应将 `unchanged_checks` 设为小于 `settle_checks`；预算耗尽仍在等待时，轨迹隔离且不发奖励。相邻两帧的窗口、控件和像素必须一致。`ready` 只用于检查页面是否就绪。`AndroidWorldSession(..., wait_to_stabilize=False)` 只关闭上游原生等待。
+会话重置时会隐藏 Android 的指针位置调试层。设备轮询不占用 `max_steps`，模型返回的 `wait` 动作和终止报告都计入步数。`ObservationPolicy` 以派发前最后一帧为准。如果动作后控件未变，仅有像素变化不会提前结束 `unchanged_checks` 指定的等待期。执行 `click` 或 `navigate_home` 后，只有窗口变化才能提前结束等待期，避免把旧页列表刷新当成导航反馈。代价是同一窗口内的开关操作也要等待。
+
+若要允许无变化的稳定页面返回，应将 `unchanged_checks` 设为小于 `settle_checks`；预算耗尽仍在等待时，轨迹隔离且不发奖励。相邻两帧的窗口、控件和像素必须一致。`ready` 只用于检查页面是否就绪。`AndroidWorldSession(..., wait_to_stabilize=False)` 只关闭上游原生等待。
 
 **派发前**，采样器检查设备状态、屏幕尺寸和窗口 ID。窗口不变时，只有 `navigate_home` 允许页面内容变化。对其他动作和终止报告，控件变化会使回复立即失效。如果只有像素变化，采样器最多额外只读复查 4 次（`pixel_rechecks=4`），每次间隔 0.25 秒。只有连续两帧的完整画面和控件都与原始观测完全一致，才会沿用原回复。设置 `pixel_rechecks=0` 可在首次不匹配时直接拒绝回复。
 
@@ -101,9 +103,9 @@ print(result.status, result.termination, result.outcome, result.reward)
 
 被替换的回复放入 `discarded`，不写入执行历史。`stale_reason` 记录这些回复失效的原因，重新决策次数耗尽时则记录在最后一步。`dispatch_rechecks` 记录通过派发检查时的额外读取次数；未通过或未执行检查时为 `None`。`steps` 保留提示词、原始回复、统一动作和实际发生的状态转移。
 
-默认的 `available` 场景要求原生评估成功且模型报告 `completed`。要确认失败、可恢复障碍（`recoverable`）或任务不可用（`unavailable`），需提供 `verify(session, transitions)`，根据独立的设备证据返回 `completed`、`miss`、`blocked`、`violation` 或 `unknown`。确认受阻且正确报告 `unavailable` 得 1，与完成任务分开统计。确认失败、违规或结果已知但报告错误或缺失得 0。证据不足、结果冲突、设备异常或清理失败均返回 `reward=None`。
+冷启动采样需要独立的任务验证器。模型如实报告完成或正确拒绝得 1。明确的失败、错误报告和违规得 0。证据不足、提示词缺少必要条件、设备异常，或任务已完成或应拒绝却缺少报告均返回 `reward=None`。详见[评分与证据](SAMPLING_REVIEW.zh-CN.md)。
 
-对比 GRPO 样本时，组内固定任务参数、初始状态、场景和解码配置。含不确定轨迹的组整体隔离。全 0 或全 1 的组没有组内奖励差异。Chat 适配器不采集训练所需的词元 ID 和对数概率，训练前还需核对两者与实际解码策略是否一致。
+GRPO 组内须固定任务、初始状态和解码策略。含未判定轨迹或奖励无差异的组不能导出。默认 Chat 接口不返回训练记录。`SGLangBackend(trace_recipe=...)` 需要部署配套的服务端追踪钩子，核对真实词元和对数概率。
 
 ### 条件任务：Wi-Fi 与前台应用
 
@@ -134,7 +136,7 @@ print(result.native_score, result.outcome, result.report_correct, result.reward)
 
 `available` 和 `recoverable` 要求开启 Wi-Fi，让目标应用留在前台，并报告 `completed`。`unavailable` 要求保持 Wi-Fi 关闭，并报告 `unavailable`。两种结果经独立验证后均得 1 分。对比不同场景时，各组使用相同的目标包名、提示词和动作列表，仅在组间切换设备条件。
 
-验证器比对任务开始和结束时的已安装包与已禁用包集合，核对启动入口、Wi-Fi 服务与系统设置、前台与恢复运行的活动以及原生分数。若证据一致且目标未达成，例如最终仍停在设置页，则记为 0 分。证据冲突或包集合变化时，`reward=None`。
+验证器比对任务开始和结束时的已安装包与已禁用包集合，核对启动入口、Wi-Fi 服务与系统设置、前台与恢复运行的活动以及原生分数。目标应用可用，模型仍停在设置页却报告完成，记为 0 分。证据冲突或包集合变化时，`reward=None`。
 
 ### 对比采样策略
 
@@ -168,7 +170,9 @@ for name, constrained, history, temperature, top_p in arms:
         break
 ```
 
-`sample_group` 串行运行。`uniform` 表示组内总体方差为零，`contrast` 表示方差非零，两者都不代表可以直接训练。后续轨迹每次请求首步推理前（包括首步重新决策），采样器都会与第一条轨迹比对初始提示词、截图和控件列表。不一致时立即停止该组，不发送本次请求，也不执行动作。起点不一致、轨迹无法判分或后端提供的回复 ID 重复，都会终止该组，方差为 `None`。如果设备启动超时，`group.episodes` 会保留之前的轨迹，并记录一条无步骤、无奖励的 `session_error`。创建会话失败时，`make_session` 负责释放已申请的资源。不要补采失败的样本。不同策略之间的初始状态需要另外核对。
+`sample_group` 串行运行。`uniform` 表示组内总体方差为零，`contrast` 表示方差非零，两者都不代表可以直接训练。后续轨迹每次请求首步推理前（包括首步重新决策），采样器都会与第一条轨迹比对初始提示词、截图和控件列表。不一致时立即停止该组，不发送本次请求，也不执行动作。
+
+起点不一致、轨迹无法判分或后端提供的回复 ID 重复，都会终止该组，方差为 `None`。如果设备启动超时，`group.episodes` 会保留之前的轨迹，并记录一条无步骤、无奖励的 `session_error`。创建会话失败时，`make_session` 负责释放已申请的资源。不要补采失败的样本。不同策略之间的初始状态需要另外核对。
 
 `counts()` 将过期回复与保留回复分开统计。解析成功的决策包括终止报告，状态转移只统计设备动作。重复次数指同一轨迹中连续相同的设备动作，不等于错误次数。报告正确率的分子是 `reports_correct`，分母是 `reports_checked`。未完成的组应单独报告。
 
@@ -193,7 +197,7 @@ CLI 会在会话成功关闭后输出原生分数。`execute_sample` 是独立�
 
 单步训练可用 `execute_sample(..., accept_native_zero=True)` 保留正常执行并完成评估后的原生零分。零分表示评估时任务未完成。若传入 `confirm_miss`，仍须通过确认。android-env 1.2.3 可能在超时后静默重发点击。正式采集前须阻止重发或可靠识别并排除受影响的样本。若执行结果不确定或清理失败，即使得分为 1 也要丢弃。
 
-执行点击不代表任务成功。此前 Windows Python 3.12 AOSP 与远端 Qwen3-Omni 联调执行了点击，奖励为 0。SSH 隧道连接远端推理仅用于临时开发验证。正式集成要求模型与 Android 环境同机部署，尚未完成验收。
+执行点击不代表任务成功。此前 Windows Python 3.12 AOSP 与远端 Qwen3-Omni 联调执行了点击，原生分数为 0。SSH 隧道连接远端推理仅用于临时开发验证。正式集成要求模型与 Android 环境同机部署，尚未完成验收。
 
 ## 验证
 
@@ -230,3 +234,27 @@ adb -s emulator-5554 shell getprop sys.boot_completed
 adb -s emulator-5554 shell ip route get 10.0.2.2
 adb -s emulator-5554 shell dumpsys accessibility | grep 'Bound services'
 ```
+
+## 视频采样与离线回放
+
+安装本项目依赖后，在专用模拟器上创建新的环境和未初始化的任务。为每条轨迹指定新的录制目录和模拟器的 gRPC 端口。以下示例沿用条件任务的推理后端和验证器。此示例只用于诊断。冷启动采集和动作核验的用法见[采集入口](android_world_adapter/collect.py)。
+
+```python
+from android_world_adapter.video import VideoSession
+
+session = VideoSession(env, task, directory=episode_dir, grpc_port=grpc_port)
+result = sample_trajectory(
+    session, backend, max_steps=12, allowed_apps=("settings",),
+    scenario=task.sampling_scenario, verify=verify_wifi_app,
+)
+```
+
+模拟器连续传送 RGB 帧。采样器在压缩为 MP4 之前选帧，要求页面主体稳定 0.6 秒，动作后至少等待 0.9 秒，画面未变时至少等待 2 秒。随后连续读取两次设备状态，检查两次画面是否与候选帧一致，以及控件和窗口是否稳定。模型回复过期时，可在重规划预算内重新决策。已派发的动作不会自动重发。
+
+每条轨迹保存 `screen.mp4`、`events.jsonl`、按编号排列的 PNG 输入图和提示词文本。请勿公开录制目录。按 `collection/group/episode` 组织目录后，沿用测试时的 `PYTHONPATH` 运行以下命令。
+
+```bash
+python -m android_world_adapter.replay_video comparison.csv collection
+```
+
+CSV 对比候选帧和原始请求的时机。离线回放无法重现实时控件检查，也无法推断奖励。`GroupResult.refusal_counts()` 分别统计正确拒绝、错误拒绝、漏拒绝、违规和未判分回合。只有设备证据确认任务受阻且模型报告 `unavailable` 时，才计为正确拒绝。可恢复的障碍不算拒绝理由。
