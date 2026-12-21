@@ -196,6 +196,21 @@ def test_remote_backend_pads_actions_to_the_latent_grid():
     np.testing.assert_allclose(got, _SERVED[5:11], atol=_GRAY_ATOL)
 
 
+def test_a_chunk_shorter_than_the_window_keeps_the_real_history_frames():
+    served = _gray_mp4([15 * t + 10 for t in range(9)])
+    with FakeHTTPServer([(200, "video/mp4", served)]) as server:
+        backend = RemoteWorldModelBackend(
+            _remote_cfg(server.url, chunk=2), torch.device("cpu")
+        )
+        _open_sample_session(backend)
+        backend.generate([0], _chunk(2))
+
+    window = [
+        frame.astype(np.float32).mean() for frame in backend._sessions[0]["frames"]
+    ]
+    np.testing.assert_allclose(window, [0, 120, 160, 85, 100], atol=_GRAY_ATOL)
+
+
 def test_remote_backend_retry_resends_the_same_step_once():
     responses = [(503, "text/plain", b"busy"), (200, "video/mp4", _gray_mp4(_SERVED))]
     with FakeHTTPServer(responses) as server:

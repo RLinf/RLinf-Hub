@@ -253,7 +253,10 @@ class RemoteWorldModelBackend:
         """Advance a session's window and action history. Only called after a success."""
         session = self._sessions[int(env_id)]
         keep = self.condition_frame_length - 1
-        session["frames"][1:] = list(frames[-keep:])
+        # With chunk < keep, window positions the chunk did not reach keep their real frames,
+        # not the server's re-decoding of them.
+        window = session["frames"][1:] + list(frames[-self.chunk :])
+        session["frames"][1:] = window[-keep:]
         tail = windowed[-keep:, :]
         session["actions"][1 : self.condition_frame_length] = tail.to(
             dtype=session["actions"].dtype

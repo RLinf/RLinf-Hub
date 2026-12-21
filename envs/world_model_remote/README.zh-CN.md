@@ -105,7 +105,7 @@ export RLINF_PATH=<path-to-rlinf>
 PYTHONPATH="$PWD/envs/world_model_remote:$RLINF_PATH" pytest -q envs/world_model_remote/tests
 ```
 
-测试覆盖一步发出的请求（表单字段、mp4 窗口、动作历史）、补齐到 4n+1 的 latent 网格、重试时重发同一步、重试用尽后 session 不变、按 rank 选服务端、动作转换，以及复用本地判分器。测试还检查非法配置、初始窗口不对、动作形状不对和服务端视频帧数不足时都会报错，并给出期望值与实际值；一个 slot 失败时整批 session 都不前移；启动命令里的覆盖项能在 RLinf 的 BWM 配方上组合出可用的后端。冒烟测试经 `RLINF_EXT_MODULE=wm_remote` 加载后端，让 RLinf 的 `WorldModelEnv` 对模拟服务端执行一步。在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`40 passed`。
+测试覆盖一步发出的请求（表单字段、mp4 窗口、动作历史）、补齐到 4n+1 的 latent 网格、重试时重发同一步、重试用尽后 session 不变、按 rank 选服务端、动作转换，以及复用本地判分器。测试还检查非法配置、初始窗口不对、动作形状不对和服务端视频帧数不足时都会报错，并给出期望值与实际值；一个 slot 失败时整批 session 都不前移；启动命令里的覆盖项能在 RLinf 的 BWM 配方上组合出可用的后端。冒烟测试经 `RLINF_EXT_MODULE=wm_remote` 加载后端，让 RLinf 的 `WorldModelEnv` 对模拟服务端执行一步。在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`41 passed`。
 
 GPU 检查来自 RLinf#1567，这次迁移没有重跑（AMD Instinct MI325X，ROCm 7.2，vLLM-Omni 托管 BWM）：
 
