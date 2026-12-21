@@ -56,7 +56,7 @@ export RLINF_PATH=/path/to/RLinf
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 ```
 
-The launch runs RLinf's `wan_libero_<suite>_grpo_openvlaoft` recipe, switches the training env to `backend: wan_topreward`, and replaces `env.train.reward_model` with [`configs/reward_model/topreward.yaml`](configs/reward_model/topreward.yaml); everything else comes from the recipe. Set the policy and Wan checkpoint paths of the recipe plus `env.train.reward_model.from_pretrained`, then launch from the RLinf-Hub root (for LIBERO-Object, put `object` in place of `spatial`):
+The launch runs RLinf's `wan_libero_<suite>_grpo_openvlaoft` recipe, switches the training env to `backend: wan_topreward`, and replaces `env.train.reward_model` with [`configs/reward_model/topreward.yaml`](configs/reward_model/topreward.yaml); everything else comes from the recipe. Set the policy and Wan checkpoint paths of the recipe plus `env.train.reward_model.from_pretrained`, then launch from the RLinf-Hub root (for LIBERO-Object, put `object` in place of `spatial` and `Object` in place of `Spatial`):
 
 ```bash
 python "$EMBODIED_PATH/train_embodied_agent.py" \

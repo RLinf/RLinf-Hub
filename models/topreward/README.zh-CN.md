@@ -56,7 +56,7 @@ export RLINF_PATH=/path/to/RLinf
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 ```
 
-启动命令直接运行 RLinf 的 `wan_libero_<suite>_grpo_openvlaoft` 配方，把训练环境的后端换成 `wan_topreward`，并用 [`configs/reward_model/topreward.yaml`](configs/reward_model/topreward.yaml) 替换 `env.train.reward_model`，其余配置都沿用该配方。填好配方里 policy 和 Wan 的权重路径以及 `env.train.reward_model.from_pretrained` 后，在 RLinf-Hub 根目录下启动（LIBERO-Object 把命令里的 `spatial` 换成 `object`）：
+启动命令直接运行 RLinf 的 `wan_libero_<suite>_grpo_openvlaoft` 配方，把训练环境的后端换成 `wan_topreward`，并用 [`configs/reward_model/topreward.yaml`](configs/reward_model/topreward.yaml) 替换 `env.train.reward_model`，其余配置都沿用该配方。填好配方里 policy 和 Wan 的权重路径以及 `env.train.reward_model.from_pretrained` 后，在 RLinf-Hub 根目录下启动（LIBERO-Object 把命令里的 `spatial` 换成 `object`、`Spatial` 换成 `Object`）：
 
 ```bash
 python "$EMBODIED_PATH/train_embodied_agent.py" \
