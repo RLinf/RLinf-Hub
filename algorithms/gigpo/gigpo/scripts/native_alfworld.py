@@ -114,31 +114,71 @@ def reserve_output_directory(output_dir: str | Path) -> Path:
     return output
 
 
+def preflight_native_config(cfg) -> dict[str, float]:
+    """Apply explicit preflight checks and worker extension setup before launch."""
+    from rlinf.algorithms.registry import ADV_REGISTRY
+    from rlinf.scheduler.cluster.utils import load_user_extension_module
+
+    from gigpo.runtime import register
+    from gigpo.runtime.config import validate_online_config
+    from gigpo.runtime.estimator import configure_estimator
+    from gigpo.runtime.production import require_sampling_distribution
+
+    previous_extension = os.environ.get("RLINF_EXT_MODULE")
+    if previous_extension not in (None, "gigpo", "gigpo.runtime"):
+        raise RuntimeError(
+            f"RLINF_EXT_MODULE is {previous_extension!r}; expected 'gigpo' or 'gigpo.runtime'"
+        )
+    os.environ.setdefault("RLINF_EXT_MODULE", "gigpo")
+    try:
+        register()
+        load_user_extension_module()
+        optimizer_config = validate_online_config(cfg)
+        configure_estimator(cfg.algorithm)
+        adv_type = str(cfg.algorithm.adv_type)
+        if adv_type not in ADV_REGISTRY:
+            raise ValueError(
+                f"unregistered algorithm.adv_type {adv_type!r}; "
+                f"registered: {sorted(ADV_REGISTRY)}"
+            )
+        require_sampling_distribution(cfg.algorithm)
+        if not (
+            1 <= int(cfg.runner.max_steps) <= 20
+            and 1 <= int(cfg.gigpo.rollout_step_cap) <= 50
+        ):
+            raise ValueError("expected 1..20 updates and 1..50 ALFWorld steps")
+        return optimizer_config
+    except Exception:
+        if previous_extension is None:
+            os.environ.pop("RLINF_EXT_MODULE", None)
+        else:
+            os.environ["RLINF_EXT_MODULE"] = previous_extension
+        raise
+
+
 def run(config: str) -> dict:
     """Launch native worker groups and run the configured bounded training loop."""
     from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
     from rlinf.scheduler import Cluster, NodePlacementStrategy
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
-    from gigpo.runtime import register
-    from gigpo.runtime.config import (
-        validate_native_runner_critic_config,
-        validate_supported_optimizer,
-    )
     from gigpo.runtime.native_runner import GiGPOReasoningRunner
 
     path = Path(config).resolve()
     with initialize_config_dir(config_dir=str(path.parent), version_base=None):
         cfg = compose(config_name=path.stem)
-    validate_native_runner_critic_config(cfg)
-    register()
-    validate_supported_optimizer(cfg.actor.optim)
-    if not (
-        1 <= int(cfg.runner.max_steps) <= 20
-        and 1 <= int(cfg.gigpo.rollout_step_cap) <= 50
-    ):
-        raise ValueError("expected 1..20 updates and 1..50 ALFWorld steps")
-    reserve_output_directory(cfg.runner.output_dir)
+    OmegaConf.set_struct(cfg, False)
+    previous_extension = os.environ.get("RLINF_EXT_MODULE")
+    preflight_native_config(cfg)
+    try:
+        reserve_output_directory(cfg.runner.output_dir)
+    except Exception:
+        if previous_extension is None:
+            os.environ.pop("RLINF_EXT_MODULE", None)
+        else:
+            os.environ["RLINF_EXT_MODULE"] = previous_extension
+        raise
     cluster = Cluster(num_nodes=int(cfg.cluster.num_nodes))
     placement = ModelParallelComponentPlacement(cfg, cluster)
     groups = []
@@ -199,6 +239,10 @@ def run(config: str) -> dict:
             failed,
             finish_metric_logger=not metric_logger_finished,
         )
+        if previous_extension is None:
+            os.environ.pop("RLINF_EXT_MODULE", None)
+        else:
+            os.environ["RLINF_EXT_MODULE"] = previous_extension
         if cleanup_errors and not failed:
             raise ExceptionGroup(
                 "native GiGPO WorkerGroup cleanup failed", cleanup_errors

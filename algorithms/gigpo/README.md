@@ -7,7 +7,7 @@ This directory integrates [Group-in-Group Policy Optimization (GiGPO, NeurIPS 20
 ## Supported Scope
 
 - **RLinf version:** commit `db0a529cefa2e2423d9f08adc0f52751750a02c2`
-- **Upstream reference:** [langfengQ/verl-agent](https://github.com/langfengQ/verl-agent/tree/20bd331bdbc9026a5668e11362178e10ab7400c8) commit `20bd331bdbc9026a5668e11362178e10ab7400c8`
+- **Upstream runtime & reference:** [langfengQ/verl-agent](https://github.com/langfengQ/verl-agent/tree/20bd331bdbc9026a5668e11362178e10ab7400c8) commit `20bd331bdbc9026a5668e11362178e10ab7400c8` (required at runtime by ALFWorld rollouts for `agent_system.environments.*` and `config_tw.yaml`, and also used by upstream parity tests)
 - **Pinned checkpoint:** [Qwen/Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306) revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`
 - **Registered hooks:** `adv_type: gigpo` via `RLINF_EXT_MODULE=gigpo.runtime` (paired with RLinf's native `loss_type: actor` and optional `adv_type: grpo_dynamic` comparison)
 - **Capabilities:** single-GPU colocated ALFWorld training (one native FSDP2 Actor rank and one HF rollout worker) on Linux with SGD, plus reusable free-form HF sampling primitives documented in [FREE_FORM_RUNTIME.md](FREE_FORM_RUNTIME.md)
@@ -39,11 +39,16 @@ algorithms/gigpo/
 
 ## Install
 
-Run all commands below from the `RLinf-Hub` repository root. First prepare a compatible RLinf environment, pinned reference checkout, model checkpoint, and ALFWorld game assets following [RUNTIME.md](RUNTIME.md), then install the extra runtime packages:
+Run all commands below from the `RLinf-Hub` repository root:
+
+1. Prepare and activate a compatible RLinf environment following [RUNTIME.md](RUNTIME.md) section 1.
+2. Install GiGPO's runtime extras (this installs `alfworld==0.4.2`, which provides `alfworld-download`, along with `textworld==1.8.0` and `gymnasium==0.29.1`):
 
 ```bash
 python -m pip install -r algorithms/gigpo/requirements.txt
 ```
+
+3. Clone the required `langfengQ/verl-agent` checkout (`GIGPO_REFERENCE_ROOT`, imported at runtime by ALFWorld rollouts for `agent_system.environments.*` and `config_tw.yaml`) and download the ALFWorld TextWorld game assets and `Qwen/Qwen2.5-1.5B-Instruct` checkpoint following [RUNTIME.md](RUNTIME.md) section 2.
 
 ## Run
 
@@ -73,11 +78,13 @@ Run the offline CPU unit tests from the `RLinf-Hub` root (no RLinf runtime or ex
 PYTHONPATH="$PWD/algorithms/gigpo" pytest -q algorithms/gigpo/tests
 ```
 
-To run the full CPU suite including upstream reference parity and RLinf integration tests, install the test-only `tensordict` pin from `algorithms/gigpo/requirements-test.txt` and enable strict parity enforcement with `GIGPO_REQUIRE_REFERENCE_PARITY=1` (when unset, optional reference parity checks skip if the reference checkout or `tensordict` is absent). Save a package snapshot outside the repository and preview the plan before installing:
+To run the full CPU suite including upstream reference parity and RLinf integration tests, activate the RLinf virtual environment, install the test-only `tensordict` pin from `algorithms/gigpo/requirements-test.txt`, and set `GIGPO_REQUIRE_REFERENCE_PARITY=1` against the pinned `langfengQ/verl-agent` checkout (`GIGPO_REFERENCE_ROOT`; when unset, optional parity checks skip if the checkout or `tensordict` is absent). Save a package snapshot outside the repository and preview the plan before installing:
 
 ```bash
 export GIGPO_WORKSPACE="${GIGPO_WORKSPACE:-$HOME/rlinf-gigpo-workspace}"
+export RLINF_EXPECTED_ROOT="${RLINF_EXPECTED_ROOT:-$GIGPO_WORKSPACE/RLinf}"
 mkdir -p "$GIGPO_WORKSPACE"
+source "$RLINF_EXPECTED_ROOT/.venv-gigpo/bin/activate"
 python -m pip freeze > "$GIGPO_WORKSPACE/dependencies-before-tests.txt"
 python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
 ```
@@ -85,10 +92,11 @@ python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
 Once the dry-run plan keeps your existing PyTorch build intact, install the test dependency and run both test suites from the `RLinf-Hub` root:
 
 ```bash
-python -m pip install -r algorithms/gigpo/requirements-test.txt
 export GIGPO_WORKSPACE="${GIGPO_WORKSPACE:-$HOME/rlinf-gigpo-workspace}"
 export RLINF_EXPECTED_ROOT="${RLINF_EXPECTED_ROOT:-$GIGPO_WORKSPACE/RLinf}"
 export GIGPO_REFERENCE_ROOT="${GIGPO_REFERENCE_ROOT:-$GIGPO_WORKSPACE/GiGPO}"
+source "$RLINF_EXPECTED_ROOT/.venv-gigpo/bin/activate"
+python -m pip install -r algorithms/gigpo/requirements-test.txt
 export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld${PYTHONPATH:+:$PYTHONPATH}"
 export RLINF_EXT_MODULE=gigpo.runtime
 GIGPO_REQUIRE_REFERENCE_PARITY=1 python -m pytest -q algorithms/gigpo/tests algorithms/gigpo/integration_tests

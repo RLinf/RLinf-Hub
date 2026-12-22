@@ -184,8 +184,10 @@ def prepare_online_config(
             if type(rollout_groups) is not int or rollout_groups < 1:
                 raise ValueError("rollout_groups must be a positive integer")
             cfg.data.rollout_batch_size = rollout_groups
-        if expected_gpus not in (1, 2):
-            raise ValueError("bounded acceptance supports one or two Actor GPUs")
+        if expected_gpus != 1:
+            raise NotImplementedError(
+                f"single-GPU GiGPO recipe supports expected_gpus=1; got {expected_gpus!r}"
+            )
         if precision is not None:
             if precision not in ("fp32", "bf16"):
                 raise ValueError("precision must be fp32 or bf16")
@@ -200,13 +202,13 @@ def prepare_online_config(
             cfg.actor.fsdp_config.amp_autocast.enabled = precision == "bf16"
             cfg.actor.fsdp_config.amp_autocast.precision = precision
         optimizer_config = validate_online_config(cfg)
+        configure_estimator(cfg.algorithm)
         adv_type = str(cfg.algorithm.adv_type)
         if adv_type not in ADV_REGISTRY:
             raise ValueError(
                 f"unregistered algorithm.adv_type {adv_type!r}; "
                 f"registered: {sorted(ADV_REGISTRY)}"
             )
-        configure_estimator(cfg.algorithm)
         require_sampling_distribution(cfg.algorithm)
         cfg.gigpo.rollout_device = resolve_rollout_device(
             updates, expected_gpus, device_type, torch_platform

@@ -7,7 +7,7 @@
 ## 支持范围
 
 - **RLinf 版本**：commit `db0a529cefa2e2423d9f08adc0f52751750a02c2`
-- **上游参考仓库**：[langfengQ/verl-agent](https://github.com/langfengQ/verl-agent/tree/20bd331bdbc9026a5668e11362178e10ab7400c8) commit `20bd331bdbc9026a5668e11362178e10ab7400c8`
+- **上游运行时与参考仓库**：[langfengQ/verl-agent](https://github.com/langfengQ/verl-agent/tree/20bd331bdbc9026a5668e11362178e10ab7400c8) commit `20bd331bdbc9026a5668e11362178e10ab7400c8`（ALFWorld rollout 运行时必需依赖，用于导入 `agent_system.environments.*` 与读取 `config_tw.yaml`，同时用于上游一致性测试）
 - **锁定权重**：[Qwen/Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306) revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`
 - **注册接口**：通过 `RLINF_EXT_MODULE=gigpo.runtime` 注册 `adv_type: gigpo`（搭配 RLinf 原生 `loss_type: actor` 以及可选的 `adv_type: grpo_dynamic` 对照）
 - **支持能力**：Linux 单 GPU 同卡 ALFWorld 训练（1 个原生 FSDP2 Actor rank 与 1 个 HF rollout worker，优化器为 SGD），并提供可复用的自由文本 HF 采样接口（详见 [自由文本 rollout 接口](FREE_FORM_RUNTIME.zh-CN.md)）
@@ -39,11 +39,16 @@ algorithms/gigpo/
 
 ## 安装
 
-下文命令均在 `RLinf-Hub` 根目录执行。先按 [运行指南](RUNTIME.zh-CN.md) 准备兼容的 RLinf 环境、上游参考仓库、模型权重和 ALFWorld 数据，再安装本项目额外依赖：
+下文命令均在 `RLinf-Hub` 根目录执行：
+
+1. 按 [运行指南](RUNTIME.zh-CN.md) 第 1 节准备并激活兼容的 RLinf 环境。
+2. 安装 GiGPO 运行时额外依赖（安装 `alfworld==0.4.2` 以提供 `alfworld-download`，并安装 `textworld==1.8.0` 与 `gymnasium==0.29.1`）：
 
 ```bash
 python -m pip install -r algorithms/gigpo/requirements.txt
 ```
+
+3. 按 [运行指南](RUNTIME.zh-CN.md) 第 2 节拉取运行时必需的 `langfengQ/verl-agent` 仓库（`GIGPO_REFERENCE_ROOT`，ALFWorld rollout 在运行时从中导入 `agent_system.environments.*` 并读取 `config_tw.yaml`），再下载 ALFWorld TextWorld 游戏资产与 `Qwen/Qwen2.5-1.5B-Instruct` 权重。
 
 ## 运行
 
@@ -73,11 +78,13 @@ python -m gigpo.scripts.native_alfworld --config algorithms/gigpo/configs/native
 PYTHONPATH="$PWD/algorithms/gigpo" pytest -q algorithms/gigpo/tests
 ```
 
-若要运行包含上游参考一致性与 RLinf 集成在内的完整 CPU 测试，需安装 `algorithms/gigpo/requirements-test.txt` 中的 `tensordict`，并通过 `GIGPO_REQUIRE_REFERENCE_PARITY=1` 开启严格校验（未设置时，若缺少参考仓库或 `tensordict`，会跳过可选参考用例）。安装前先在仓库外保存环境快照并预览依赖变更：
+若要运行包含上游参考一致性与 RLinf 集成在内的完整 CPU 测试，需先激活 RLinf 虚拟环境，安装 `algorithms/gigpo/requirements-test.txt` 中的 `tensordict`，并配合锁定版本的 `langfengQ/verl-agent` 仓库（`GIGPO_REFERENCE_ROOT`）开启 `GIGPO_REQUIRE_REFERENCE_PARITY=1` 严格校验（未设置时，若缺少仓库或 `tensordict`，会跳过可选参考用例）。安装前先在仓库外保存环境快照并预览依赖变更：
 
 ```bash
 export GIGPO_WORKSPACE="${GIGPO_WORKSPACE:-$HOME/rlinf-gigpo-workspace}"
+export RLINF_EXPECTED_ROOT="${RLINF_EXPECTED_ROOT:-$GIGPO_WORKSPACE/RLinf}"
 mkdir -p "$GIGPO_WORKSPACE"
+source "$RLINF_EXPECTED_ROOT/.venv-gigpo/bin/activate"
 python -m pip freeze > "$GIGPO_WORKSPACE/dependencies-before-tests.txt"
 python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
 ```
@@ -85,10 +92,11 @@ python -m pip install --dry-run -r algorithms/gigpo/requirements-test.txt
 确认 dry-run 不会替换已有 PyTorch 后，安装测试依赖并在 `RLinf-Hub` 根目录运行两套测试：
 
 ```bash
-python -m pip install -r algorithms/gigpo/requirements-test.txt
 export GIGPO_WORKSPACE="${GIGPO_WORKSPACE:-$HOME/rlinf-gigpo-workspace}"
 export RLINF_EXPECTED_ROOT="${RLINF_EXPECTED_ROOT:-$GIGPO_WORKSPACE/RLinf}"
 export GIGPO_REFERENCE_ROOT="${GIGPO_REFERENCE_ROOT:-$GIGPO_WORKSPACE/GiGPO}"
+source "$RLINF_EXPECTED_ROOT/.venv-gigpo/bin/activate"
+python -m pip install -r algorithms/gigpo/requirements-test.txt
 export PYTHONPATH="$RLINF_EXPECTED_ROOT:$PWD/algorithms/gigpo:$GIGPO_REFERENCE_ROOT:$GIGPO_REFERENCE_ROOT/agent_system/environments/env_package/alfworld${PYTHONPATH:+:$PYTHONPATH}"
 export RLINF_EXT_MODULE=gigpo.runtime
 GIGPO_REQUIRE_REFERENCE_PARITY=1 python -m pytest -q algorithms/gigpo/tests algorithms/gigpo/integration_tests

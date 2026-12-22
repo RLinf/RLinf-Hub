@@ -156,17 +156,21 @@ class GiGPOOnlineActor(GiGPOMAFSDPActor):
             grads.append(local_gradient)
             flat_abs = local_gradient.detach().abs().reshape(-1)
             if flat_abs.numel():
+                k = min(16, flat_abs.numel())
                 grad_max = float(flat_abs.max())
+                if canary is None:
+                    indices = torch.arange(k, device=flat_abs.device)
+                    canary = (local_parameter, indices)
+                    before = local_parameter.reshape(-1)[indices].clone()
                 if grad_max > best_grad_abs:
                     best_grad_abs = grad_max
-                    k = min(16, flat_abs.numel())
                     indices = torch.topk(flat_abs, k=k).indices
                     canary = (local_parameter, indices)
                     before = local_parameter.reshape(-1)[indices].clone()
         if not grads or not all(bool(torch.isfinite(g).all()) for g in grads):
             raise RuntimeError("online gradients are missing or nonfinite")
         if canary is None:
-            raise RuntimeError("online gradients contain no nonzero parameter canary")
+            raise RuntimeError("online gradients contain no non-empty parameter canary")
         result = super().optimizer_step()
         parameter, indices = canary
         delta = float((parameter.detach().reshape(-1)[indices] - before).abs().max())

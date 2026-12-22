@@ -20,14 +20,14 @@ mkdir -p "$GIGPO_WORKSPACE"
 git clone https://github.com/RLinf/RLinf.git "$GIGPO_WORKSPACE/RLinf"
 git -C "$GIGPO_WORKSPACE/RLinf" checkout db0a529cefa2e2423d9f08adc0f52751750a02c2
 cd "$GIGPO_WORKSPACE/RLinf"
-uv venv --python 3.11 .venv-gigpo
+uv venv --seed --python 3.11 .venv-gigpo
 source .venv-gigpo/bin/activate
 uv sync --extra agentic --active
 export RLINF_EXPECTED_ROOT="$PWD"
 cd "$GIGPO_HUB_ROOT"
 ```
 
-如果主机 glibc 版本不低于 2.34 且需要完整 RLinf Agent & LLM 环境，可参考锁定版本的 [RLinf 官方安装指南](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst)，在 `$GIGPO_WORKSPACE/RLinf` 下执行 `bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo`（系统依赖已就绪时再加 `--no-root`）。
+如果主机 glibc 版本不低于 2.34 且需要完整 RLinf Agent & LLM 环境，可参考锁定版本的 [RLinf 官方安装指南](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst)，在 `$GIGPO_WORKSPACE/RLinf` 下执行 `bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo`（系统依赖已就绪时再加 `--no-root`），随后执行 `source .venv-gigpo/bin/activate`、`export RLINF_EXPECTED_ROOT="$PWD"` 并 `cd "$GIGPO_HUB_ROOT"` 返回仓库根目录。
 
 如需复用已有兼容环境与 RLinf 仓库，导出路径并激活虚拟环境：
 
@@ -53,7 +53,7 @@ python -m pip install -r algorithms/gigpo/requirements.txt
 
 ## 2. 准备参考仓库、权重与游戏
 
-在 `RLinf-Hub` 根目录拉取锁定版本的 `verl-agent` 参考仓库、下载 TextWorld 版 ALFWorld 数据（无需 THOR 资产），并下载锁定版本的 `Qwen/Qwen2.5-1.5B-Instruct` 权重。如果本地已有对应资产，直接将相同环境变量指向已有路径并保留锁定版本即可：
+在 `RLinf-Hub` 根目录拉取锁定版本的 `langfengQ/verl-agent` 仓库（ALFWorld rollout 在运行时必需从中导入 `agent_system.environments.*` 并读取 `config_tw.yaml`，同时供一致性测试使用）、下载 TextWorld 版 ALFWorld 数据（无需 THOR 资产），并下载锁定版本的 `Qwen/Qwen2.5-1.5B-Instruct` 权重。如果本地已有对应资产，直接将相同环境变量指向已有路径并保留锁定版本即可：
 
 ```bash
 git clone https://github.com/langfengQ/verl-agent.git "$GIGPO_WORKSPACE/GiGPO"

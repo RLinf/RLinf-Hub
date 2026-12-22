@@ -389,6 +389,18 @@ def test_online_preflight_accepts_shipped_configs_on_cpu_and_gpu(monkeypatch):
             torch_platform=None,
         )
 
+    cfg_two_gpu = load_config(str(configs_dir / "online_alfworld.yaml"))
+    with pytest.raises(NotImplementedError, match="expected_gpus=1"):
+        prepare_online_config(
+            cfg_two_gpu,
+            updates=1,
+            expected_gpus=2,
+            device_type="cuda",
+            torch_platform=SimpleNamespace(
+                device_count=lambda: 2, current_device=lambda: 0
+            ),
+        )
+
 
 def test_resolve_worker_device_handles_cuda_auto_and_cpu_only():
     from types import SimpleNamespace
@@ -497,4 +509,104 @@ def test_environment_seed_remains_domain_separated():
 
     assert derive_environment_seed(7, "environment") != derive_environment_seed(
         7, "sampling"
+    )
+
+
+def test_native_preflight_sets_ext_module_and_validates_config(monkeypatch):
+    import os
+    from pathlib import Path
+
+    from gigpo.scripts.native_alfworld import preflight_native_config
+    from gigpo.scripts.online_alfworld import load_config
+
+    monkeypatch.setenv("GIGPO_WORKSPACE", "/tmp/gigpo-ws")
+    monkeypatch.setenv("GIGPO_MODEL_PATH", "/tmp/gigpo-model")
+    monkeypatch.setenv("GIGPO_GAMEFILE", "/tmp/game.tw-pddl")
+    monkeypatch.setenv("GIGPO_OUTPUT_DIR", "/tmp/gigpo-out")
+    monkeypatch.delenv("RLINF_EXT_MODULE", raising=False)
+    monkeypatch.delenv("GIGPO_ESTIMATOR", raising=False)
+
+    native_yaml = Path(__file__).parents[1] / "configs/native_alfworld.yaml"
+    cfg = load_config(str(native_yaml))
+    optim = preflight_native_config(cfg)
+    assert optim["lr"] > 0
+    assert os.environ.get("RLINF_EXT_MODULE") == "gigpo"
+
+    monkeypatch.setenv("GIGPO_ESTIMATOR", "grpo")
+    cfg_grpo = load_config(str(native_yaml))
+    preflight_native_config(cfg_grpo)
+    assert cfg_grpo.algorithm.adv_type == "grpo_dynamic"
+    assert cfg_grpo.algorithm.advantage_mode == "trajectory"
+
+    monkeypatch.delenv("GIGPO_ESTIMATOR", raising=False)
+    monkeypatch.setenv("RLINF_EXT_MODULE", "unrelated.ext")
+    cfg_bad_ext = load_config(str(native_yaml))
+    with pytest.raises(RuntimeError, match="RLINF_EXT_MODULE"):
+        preflight_native_config(cfg_bad_ext)
+    assert os.environ.get("RLINF_EXT_MODULE") == "unrelated.ext"
+
+    monkeypatch.delenv("RLINF_EXT_MODULE", raising=False)
+    cfg_bad_temp = load_config(str(native_yaml))
+    cfg_bad_temp.algorithm.sampling_params.temperature = 0.7
+    with pytest.raises(ValueError, match="temperature"):
+        preflight_native_config(cfg_bad_temp)
+    assert "RLINF_EXT_MODULE" not in os.environ
+
+    cfg_bad_steps = load_config(str(native_yaml))
+    cfg_bad_steps.runner.max_steps = 0
+    with pytest.raises(ValueError, match=r"1\.\.20 updates"):
+        preflight_native_config(cfg_bad_steps)
+
+
+def test_online_actor_optimizer_step_handles_zero_and_nonzero_gradients(monkeypatch):
+    from gigpo.runtime.worker import GiGPOMAFSDPActor
+    from gigpo.scripts.online_actor import GiGPOOnlineActor
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+            self.second = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+    def make_actor(grad_first, grad_second):
+        actor = object.__new__(GiGPOOnlineActor)
+        actor.model = TinyModel()
+        actor.model.first.grad = torch.full((4,), grad_first, dtype=torch.float32)
+        actor.model.second.grad = torch.full((4,), grad_second, dtype=torch.float32)
+        actor.online_steps = []
+        actor.logprob_checks = []
+        actor._alignment_tokens = 0
+        actor._alignment_max = 0.0
+        actor._alignment_sum = 0.0
+        actor._alignment_worst = None
+        return actor
+
+    def fake_super_step(self):
+        with torch.no_grad():
+            total_sq = 0.0
+            for p in self.model.parameters():
+                if p.grad is not None:
+                    total_sq += float(p.grad.pow(2).sum())
+                    p.add_(p.grad, alpha=-1e-5)
+        return (total_sq**0.5,)
+
+    monkeypatch.setattr(
+        GiGPOMAFSDPActor, "optimizer_step", fake_super_step, raising=False
+    )
+
+    # Zero-gradient homogeneous batch must not raise; records delta == 0.0
+    zero_actor = make_actor(0.0, 0.0)
+    zero_actor.optimizer_step()
+    assert len(zero_actor.online_steps) == 1
+    assert zero_actor.online_steps[0]["gradient_norm"] == 0.0
+    assert zero_actor.online_steps[0]["sampled_parameter_delta"] == 0.0
+    assert zero_actor.online_steps[0]["finite_gradients"] is True
+
+    # Nonzero gradient in second param must be chosen over ULP-underflow first param
+    nz_actor = make_actor(1e-12, 1.0)
+    nz_actor.optimizer_step()
+    assert len(nz_actor.online_steps) == 1
+    assert nz_actor.online_steps[0]["gradient_norm"] > 0.0
+    assert nz_actor.online_steps[0]["sampled_parameter_delta"] == pytest.approx(
+        1e-5, abs=1e-7
     )

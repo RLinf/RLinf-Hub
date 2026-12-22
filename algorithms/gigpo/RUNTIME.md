@@ -20,14 +20,14 @@ Because this recipe uses Hugging Face generation and native FSDP2 without SGLang
 git clone https://github.com/RLinf/RLinf.git "$GIGPO_WORKSPACE/RLinf"
 git -C "$GIGPO_WORKSPACE/RLinf" checkout db0a529cefa2e2423d9f08adc0f52751750a02c2
 cd "$GIGPO_WORKSPACE/RLinf"
-uv venv --python 3.11 .venv-gigpo
+uv venv --seed --python 3.11 .venv-gigpo
 source .venv-gigpo/bin/activate
 uv sync --extra agentic --active
 export RLINF_EXPECTED_ROOT="$PWD"
 cd "$GIGPO_HUB_ROOT"
 ```
 
-On glibc >= 2.34 hosts where you also want the full RLinf Agent & LLM stack, you can instead follow the pinned [RLinf installation guide](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst) and run `bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo` inside `$GIGPO_WORKSPACE/RLinf` (pass `--no-root` only when system prerequisites are already installed).
+On glibc >= 2.34 hosts where you also want the full RLinf Agent & LLM stack, follow the pinned [RLinf installation guide](https://github.com/RLinf/RLinf/blob/db0a529cefa2e2423d9f08adc0f52751750a02c2/docs/source-en/rst_source/start/installation.rst) inside `$GIGPO_WORKSPACE/RLinf`: run `bash requirements/install.sh agentic --engine sglang --venv .venv-gigpo` (pass `--no-root` only when system prerequisites are already installed), then run `source .venv-gigpo/bin/activate`, `export RLINF_EXPECTED_ROOT="$PWD"`, and `cd "$GIGPO_HUB_ROOT"`.
 
 To reuse an existing compatible environment and checkout, set both paths and activate the virtual environment:
 
@@ -53,7 +53,7 @@ python -m pip install -r algorithms/gigpo/requirements.txt
 
 ## 2. Prepare the Reference, Checkpoint, and Game
 
-From the `RLinf-Hub` root, clone the pinned `verl-agent` reference checkout, download TextWorld ALFWorld assets (THOR assets are unnecessary), and download the pinned `Qwen/Qwen2.5-1.5B-Instruct` checkpoint. If you already have these assets locally, export the same variables to their paths while keeping the pinned revisions:
+From the `RLinf-Hub` root, clone the pinned `langfengQ/verl-agent` checkout (required at runtime by ALFWorld rollouts for `agent_system.environments.*` and `config_tw.yaml`, and also used by parity tests), download TextWorld ALFWorld assets (THOR assets are unnecessary), and download the pinned `Qwen/Qwen2.5-1.5B-Instruct` checkpoint. If you already have these assets locally, export the same variables to their paths while keeping the pinned revisions:
 
 ```bash
 git clone https://github.com/langfengQ/verl-agent.git "$GIGPO_WORKSPACE/GiGPO"
