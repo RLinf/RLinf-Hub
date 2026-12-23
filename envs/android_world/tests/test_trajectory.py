@@ -18,16 +18,16 @@ import io
 import json
 
 import pytest
+from PIL import Image
+
 from android_world_adapter import AndroidWorldSession
-from android_world_adapter.groups import sample_group
+from android_world_adapter.groups import replaceable, sample_group
 from android_world_adapter.sampling import Action, ModelOutput, decode_action
 from android_world_adapter.trajectory import (
     JsonActionCodec,
     ObservationPolicy,
     sample_trajectory,
 )
-from PIL import Image
-
 from tests.test_session import WifiDevice, WifiTask
 
 
@@ -304,6 +304,7 @@ def test_partial_native_progress_is_not_a_binary_miss():
 
 def test_sglang_missing_finish_reason_cannot_trigger_a_tap(monkeypatch):
     import requests
+
     from android_world_adapter.vlm_step import SGLangBackend
 
     def post(url, **kwargs):
@@ -472,6 +473,7 @@ def test_dispatch_requires_stable_recovery_before_reusing_reply(frames, restored
         assert result.steps[0].dispatch_rechecks is None
         reads = 2 if frames[1] in "cwe" else 5
         assert device.pending == frames[reads:]
+        assert replaceable(result) == (frames in ("bbbbbs", "bsbbb"))
 
 
 @pytest.mark.parametrize("changes_again", [True, False])
@@ -510,6 +512,7 @@ def test_constrained_chat_uses_device_contract_for_every_decision(
     monkeypatch, normalized
 ):
     import requests
+
     from android_world_adapter.vlm_step import SGLangBackend
 
     payloads = []
@@ -570,6 +573,7 @@ def test_constraint_rejection_never_retries_or_relaxes_validation(
     monkeypatch, status, reply, stage
 ):
     import requests
+
     from android_world_adapter.vlm_step import SGLangBackend
 
     calls = []
@@ -846,3 +850,253 @@ def test_insufficient_grace_budget_does_not_publish_a_still_pending_tap():
     )
     assert result.status == "settle_error" and result.reward is None
     assert len(result.steps) == 1 and device.taps == [(12, 3)]
+
+
+def test_experiment_keeps_every_slot_and_first_failure(tmp_path):
+    from android_world_adapter.admission import export_group
+
+    starts = []
+    replies = []
+
+    def make():
+        slot = len(starts) + 1
+        starts.append(slot)
+        if slot == 1:
+            raise TimeoutError("startup failure")
+        s = episode()
+        if slot == 4:
+            s.env.target = "different"
+        return s
+
+    def infer(png, prompt):
+        slot = len(starts)
+        if slot == 3:
+            raise ConnectionError("offline")
+        replies.append(slot)
+        return ModelOutput(
+            CLICK if slot == 7 and replies.count(7) == 1 else DONE,
+            request_id="shared" if slot in (2, 6) else str(len(replies)),
+        )
+
+    result = sample_group(
+        make,
+        infer,
+        group_size=8,
+        max_steps=2,
+        continue_after_failure=True,
+        verify=lambda s, _: "completed" if s.env.wifi else "miss",
+    )
+    assert starts == list(range(1, 9))
+    assert replies == [2, 5, 6, 7, 7, 8]
+    assert [r.status for r in result.episodes] == [
+        "session_error",
+        "scored",
+        "inference_error",
+        "different_start_error",
+        "scored",
+        "duplicate_response_error",
+        "scored",
+        "scored",
+    ]
+    assert [r.reward for r in result.episodes] == [None, 0, None, None, 0, None, 1, 0]
+    assert result.status == "unscored" and result.reward_variance is None
+    assert not result.trainable and "duplicate_request" in result.exclusions
+    with pytest.raises(ValueError, match="Excluded group"):
+        export_group(result, tmp_path / "group.json")
+
+
+def test_experiment_records_all_startup_errors(monkeypatch, tmp_path):
+    from android_world_adapter import collect
+
+    starts = []
+
+    def offline(**options):
+        starts.append(
+            (options["directory"].name, options["console_port"], options["seed"])
+        )
+        raise TimeoutError("fixture unavailable")
+
+    monkeypatch.setattr(collect, "ColdVideoSession", offline)
+    folder = tmp_path / "group"
+    result = collect.collect_group(
+        "timer",
+        None,
+        source=tmp_path,
+        folder=folder,
+        console_port=6000,
+        grpc_port=8000,
+        size=8,
+        experiment=True,
+    )
+    assert starts == [(str(i + 1), 6000 + 2 * i, 9127) for i in range(8)]
+    ledger = json.loads((folder / "experiment.json").read_text())
+    assert [r["position"] for r in ledger["slots"]] == list(range(1, 9))
+    assert not result.trainable and not ledger["trainable"]
+    assert all(
+        r["reward"] is None and r["status"] == "session_error" for r in ledger["slots"]
+    )
+
+
+def test_region_requires_explicit_experiment(tmp_path):
+    from android_world_adapter.collect import collect_group
+
+    with pytest.raises(ValueError, match="experiment mode"):
+        collect_group(
+            "timer",
+            None,
+            source=tmp_path,
+            folder=tmp_path / "failure",
+            console_port=6000,
+            grpc_port=8000,
+            regional_recheck=True,
+        )
+    assert not (tmp_path / "failure").exists()
+
+
+@pytest.mark.parametrize("repeat_fault", [False, True])
+def test_snapshot_replaces_start_once_and_keeps_model_miss(repeat_fault):
+    retries = []
+
+    def drift():
+        s = episode()
+        s.env.target = "Other network"
+        return s
+
+    originals = iter([episode(), drift(), episode()])
+
+    def retry(i):
+        retries.append(i)
+        return drift() if repeat_fault else episode()
+
+    group = sample_group(
+        lambda: next(originals),
+        lambda *_: ModelOutput(DONE),
+        group_size=3,
+        max_steps=1,
+        verify=lambda *_: "miss",
+        replacement=retry,
+    )
+    assert retries == [2]
+    assert [e.reward for e in group.episodes] == [0, None if repeat_fault else 0, 0]
+    assert group.replaced[0][1].environment_fault == "start_drift"
+    assert not group.trainable
+
+
+def test_no_retry_for_invalid_generation():
+    replies = iter([DONE, "invalid", DONE])
+    group = sample_group(
+        episode,
+        lambda *_: ModelOutput(next(replies)),
+        group_size=3,
+        max_steps=1,
+        verify=lambda *_: "miss",
+        replacement=lambda _: pytest.fail("invalid retry"),
+    )
+    assert not group.replaced and group.episodes[0].reward == 0
+
+
+def test_replacement_keeps_ids_from_quarantined_attempt():
+    class Device(WifiDevice):
+        drift = False
+
+        def get_state(self, wait_to_stabilize=False):
+            state = super().get_state(wait_to_stabilize)
+            if self.drift:
+                state.pixels[2:7, -1] = 128
+            return state
+
+    device = Device()
+    sessions = iter([episode(device), episode()])
+    ids = iter(["original", "original", "next"])
+
+    def infer(*_):
+        device.drift = True
+        return ModelOutput(DONE, request_id=next(ids))
+
+    group = sample_group(
+        lambda: next(sessions),
+        infer,
+        group_size=2,
+        max_steps=1,
+        policy=ObservationPolicy(max_replans=0),
+        replacement=lambda _: episode(),
+        verify=lambda *_: "miss",
+    )
+    assert group.replaced[0][1].environment_fault == "undispatched_pixel_drift"
+    assert group.episodes[0].status == "duplicate_response_error"
+    assert group.episodes[1].reward == 0 and not group.trainable
+    assert not device.taps
+
+
+def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
+    from android_world_adapter import collect, snapshot
+
+    parents = []
+
+    def parent(home, *args, **kwargs):
+        parents.append(home)
+        return home
+
+    def branch(home, directory):
+        assert home.is_dir()
+        s = episode()
+        if directory.name == "2":
+            s.env.target = "different"
+        return s
+
+    class Local:
+        def with_schema(self, schema):
+            return self
+
+        def __call__(self, *args):
+            return ModelOutput(DONE)
+
+        infer_with_history = __call__
+
+    monkeypatch.setattr(snapshot, "Snapshot", parent)
+    monkeypatch.setattr(snapshot, "Branch", branch)
+    monkeypatch.setattr(collect, "_verify", lambda *_: "miss")
+    g = collect.collect_group(
+        "clock-available",
+        Local(),
+        source=tmp_path,
+        folder=tmp_path / "out",
+        console_port=5556,
+        grpc_port=8556,
+        snapshot=True,
+        retry_environment=True,
+    )
+    ledger = json.loads((tmp_path / "out/experiment.json").read_text())
+    assert not parents[0].exists() and len(parents) == 1
+    assert [s["directory"] for s in ledger["slots"]] == ["1", "2-retry"]
+    assert ledger["replaced"][0]["environment_fault"] == "start_drift"
+    assert ledger["selection"]["first"]["negative"] == 1
+    assert ledger["selection"]["final"]["negative"] == 2
+    assert not g.trainable
+
+
+def test_failed_parent_aborts_without_substituting_cold_starts(monkeypatch, tmp_path):
+    from android_world_adapter import collect, snapshot
+
+    def fail(*args, **kwargs):
+        raise TimeoutError("not quiet")
+
+    monkeypatch.setattr(snapshot, "Snapshot", fail)
+    monkeypatch.setattr(
+        collect, "ColdVideoSession", lambda **kw: pytest.fail("fallback")
+    )
+    with pytest.raises(TimeoutError):
+        collect.collect_group(
+            "clock-available",
+            None,
+            source=tmp_path,
+            folder=tmp_path / "out",
+            console_port=5556,
+            grpc_port=8556,
+            snapshot=True,
+            retry_environment=True,
+            size=8,
+        )
+    ledger = json.loads((tmp_path / "out/experiment.json").read_text())
+    assert ledger["group_status"] == "parent_error" and not ledger["trainable"]
+    assert ledger["requested"] == 8 and not ledger["slots"]

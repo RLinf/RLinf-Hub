@@ -170,6 +170,36 @@ def _resumed_package(env: interface.AsyncEnv) -> str | None:
     return resumed[0] if len(resumed) == 1 else None
 
 
+def wifi_history_matches(transitions: tuple[Transition, ...], enabled: bool) -> bool:
+    """Reconcile the cold fixture's initial OFF state with settled device effects."""
+    from .device_evidence import visual_candidate
+    from .sampling import Action
+
+    expected = False
+    for step in transitions:
+        if step.action.action_type != "click":
+            continue
+        action = Action("click", step.action.x, step.action.y)
+        proof = visual_candidate(action, step.observation, step.next_observation)
+        if not proof:
+            return False
+        if proof[0] != "checked":
+            continue
+        # Only the Settings Wi-Fi switch can explain the fixture's service state.
+        (_, package), _, _, role, _, _, labels = proof[1][0]
+        if (
+            package != "com.android.settings"
+            or role != "android.widget.Switch"
+            or not any(
+                label.replace("‑", "-") in ("Wi-Fi", "Use Wi-Fi") for label in labels
+            )
+            or proof[1][1] is not expected
+        ):
+            return False
+        expected = proof[2][1]
+    return expected is enabled
+
+
 def verify_wifi_app(
     session: AndroidWorldSession, transitions: tuple[Transition, ...]
 ) -> Outcome | Finding:
@@ -182,6 +212,10 @@ def verify_wifi_app(
         return "unknown"
     enabled = _wifi_enabled(env)
     if enabled is None:
+        return "unknown"
+    if getattr(session, "requires_initial_file", False) and not wifi_history_matches(
+        transitions, enabled
+    ):
         return "unknown"
     no_input = all(t.action.action_type == "wait" for t in transitions)
     if enabled and no_input:

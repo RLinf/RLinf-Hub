@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cold-start group wiring for the AndroidWorld sampling experiments."""
+"""Cold-start and snapshot group wiring for the AndroidWorld sampling experiments."""
 
+import json
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from android_world.task_evals.single.clock import ClockTimerEntry
@@ -100,38 +103,155 @@ def collect_group(
     grpc_port: int,
     size: int = 2,
     seed: int = 9127,
+    experiment: bool = False,
+    regional_recheck: bool = False,
+    snapshot: bool = False,
+    retry_environment: bool = False,
 ) -> GroupResult:
     """Run one fixed group on disposable clones of an offline source AVD.
 
     Supply a trusted schema-capable backend and a fresh private output path.
-    Each episode uses the next pair of even-spaced emulator ports. The caller
-    owns export and must check GroupResult.trainable.
+    Snapshot branches reuse leased ports serially. Cold starts advance by two.
+    retry_environment allows one fresh episode per proven environment fault. The caller
+    owns export and must check GroupResult.trainable. In experiment mode,
+    attempt every registered position and retain a ledger of all outcomes.
+    A regional recheck can continue an experiment but excludes it from training.
     """
+    if type(experiment) is not bool or type(regional_recheck) is not bool:
+        raise ValueError("Expected boolean experiment and recheck flags")
+    if regional_recheck and not experiment:
+        raise ValueError("Regional rechecks require experiment mode")
+    if type(snapshot) is not bool or type(retry_environment) is not bool:
+        raise ValueError("Expected boolean snapshot and retry flags")
+    if type(size) is not int or size < 2:
+        raise ValueError("Comparisons require at least two episodes")
     task_factory, apps, scenario = _fixture(name)
     folder.mkdir(parents=True, exist_ok=False)
-    attempts = iter(range(size))
+    policy = ObservationPolicy(effect=_probe, max_replans=0)
+    indices = iter(range(1, size + 1))
+    options = {
+        "source": source,
+        "task_factory": task_factory,
+        "seed": seed,
+        "probe": _witness,
+    }
+    with ExitStack() as stack:
+        if snapshot:
+            from .snapshot import Branch, Snapshot
 
-    def make() -> ColdVideoSession:
-        i = next(attempts)
-        return ColdVideoSession(
-            source=source,
-            task_factory=task_factory,
-            directory=folder / str(i + 1),
-            seed=seed,
-            probe=_witness,
-            console_port=console_port + 2 * i,
-            grpc_port=grpc_port + 2 * i,
+            home = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="aw-parent-"))
+            )
+            try:
+                parent = Snapshot(
+                    home,
+                    folder / "parent",
+                    policy,
+                    console_port=console_port,
+                    grpc_port=grpc_port,
+                    **options,
+                )
+            except Exception as exc:
+                # No candidate was sampled. Keep this group in the denominator.
+                with (folder / "experiment.json").open("x", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "requested": size,
+                            "snapshot": True,
+                            "retry_environment": retry_environment,
+                            "group_status": "parent_error",
+                            "trainable": False,
+                            "detail": f"{type(exc).__name__}: {exc}",
+                            "slots": [],
+                            "replaced": [],
+                        },
+                        f,
+                        indent=2,
+                    )
+                raise
+
+        def make(position=None):
+            retry = position is not None
+            if not retry:
+                position = next(indices)
+            directory = folder / (f"{position}-retry" if retry else str(position))
+            if snapshot:
+                session = Branch(parent, directory)
+            else:
+                offset = 2 * (position - 1)
+                session = ColdVideoSession(
+                    directory=directory,
+                    console_port=console_port + offset,
+                    grpc_port=grpc_port + offset,
+                    **options,
+                )
+            session.experimental_recheck = regional_recheck
+            return session
+
+        group = sample_group(
+            make,
+            backend,
+            group_size=size,
+            continue_after_failure=experiment or snapshot,
+            replacement=make if retry_environment else None,
+            max_steps=12,
+            codec=JsonActionCodec(normalized=True),
+            constrained=True,
+            policy=policy,
+            allowed_apps=apps,
+            scenario=scenario,
+            verify=_verify,
         )
+    if experiment or snapshot or retry_environment:
+        originals = dict(group.replaced)
 
-    return sample_group(
-        make,
-        backend,
-        group_size=size,
-        max_steps=12,
-        codec=JsonActionCodec(normalized=True),
-        constrained=True,
-        policy=ObservationPolicy(effect=_probe, max_replans=1),
-        allowed_apps=apps,
-        scenario=scenario,
-        verify=_verify,
-    )
+        def entry(i, ep, retry=False):
+            return {
+                "position": i,
+                "directory": f"{i}-retry" if retry else str(i),
+                "status": ep.status,
+                "label": ep.label,
+                "reward": ep.reward,
+                "detail": ep.detail,
+                "exclusions": ep.exclusions,
+                "eligible": ep.trainable,
+                "replies": sum(step.output is not None for step in ep.steps),
+                "environment_fault": ep.environment_fault,
+            }
+
+        def stats(episodes):
+            episodes = list(episodes)
+            return {
+                "attempts": len(episodes),
+                "scored": sum(ep.reward is not None for ep in episodes),
+                "negative": sum(ep.reward == 0 for ep in episodes),
+                "eligible_negative": sum(
+                    ep.reward == 0 and ep.trainable for ep in episodes
+                ),
+                "eligible": sum(ep.trainable for ep in episodes),
+                "unscored": sum(ep.reward is None for ep in episodes),
+            }
+
+        ledger = {
+            "selection": {
+                "first": stats(
+                    originals.get(i, ep) for i, ep in enumerate(group.episodes, 1)
+                ),
+                "replacement": stats(group.episodes[i - 1] for i in originals),
+                "final": stats(group.episodes),
+            },
+            "requested": size,
+            "snapshot": snapshot,
+            "retry_environment": retry_environment,
+            "regional_recheck": regional_recheck,
+            "group_status": group.status,
+            "exclusions": group.exclusions,
+            "trainable": group.trainable,
+            "replaced": [entry(i, ep) for i, ep in group.replaced],
+            "slots": [
+                entry(i, ep, i in originals) for i, ep in enumerate(group.episodes, 1)
+            ],
+        }
+        with (folder / "experiment.json").open("x", encoding="utf-8") as f:
+            json.dump(ledger, f, ensure_ascii=False, indent=2)
+    return group

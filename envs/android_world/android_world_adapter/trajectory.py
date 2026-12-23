@@ -48,6 +48,7 @@ from android_world_adapter.sampling import (
 
 from .admission import Admission, Effect, encode, seal_episode
 from .grading import Finding, Outcome, grade
+from .start_evidence import capture_start, compare_start, record_comparison
 from .video import VideoSession
 
 if TYPE_CHECKING:
@@ -131,6 +132,7 @@ class Decision:
     transition: Transition | None = None
     dispatch_rechecks: int | None = None
     stale_reason: str = ""
+    start_source: dict | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ class TrajectoryResult:
 
     admission: Admission | None = None
     label: str = "unresolved"
+    environment_fault: str | None = None
 
     @property
     def label_status(self) -> str:
@@ -350,6 +353,7 @@ class _Episode:
     seen_ids: set[str]
     expected_start: Decision | None
     stage: str = "precheck"
+    environment_fault: str | None = None
     steps: list[Decision] = field(default_factory=list)
     discarded: list[Decision] = field(default_factory=list)
 
@@ -361,11 +365,25 @@ class _Episode:
     ) -> str:
         expected_start = self.expected_start
         turn = self.steps[-1]
-        if len(self.steps) == 1 and expected_start is not None:
-            self.stage = "different_start"
-            if turn.prompt != expected_start.prompt or not same_observation(
-                turn.observation, expected_start.observation
-            ):
+        if len(self.steps) == 1:
+            video = isinstance(self.session, VideoSession)
+            if video:
+                self.stage = "audit"
+                self.record(start_source=capture_start(self.session, turn, image))
+                turn = self.steps[-1]
+            comparison = {"matched": None}
+            if expected_start is not None:
+                self.stage = "different_start"
+                comparison = compare_start(expected_start, turn)
+            if video:
+                self.stage = "audit"
+                record_comparison(self.session, turn, expected_start, comparison)
+                self.stage = "initialization"
+                self.session.verify_start()
+            if comparison["matched"] is False:
+                self.stage = "different_start"
+                if comparison["prompt_equal"] and not self.discarded:
+                    self.environment_fault = "start_drift"
                 raise ValueError("Group initial prompt or observation changed")
         self.stage = "inference"
         if isinstance(self.session, VideoSession):
@@ -396,33 +414,31 @@ class _Episode:
     def check_freshness(self, size: tuple[int, int]) -> "State | None":
         """Only a stale, undispatched decision can be replaced."""
         self.stage = "dispatch"
+        turn = self.steps[-1]
+        budget = self.policy.pixel_rechecks
         try:
             live, checks = validate_dispatch_state(
                 self.session,
                 size,
-                expected=self.steps[-1].observation,
-                action=self.steps[-1].action,
-                pixel_rechecks=self.policy.pixel_rechecks,
+                expected=turn.observation,
+                action=turn.action,
+                pixel_rechecks=budget,
             )
         except StaleObservation as exc:
+            recovery = None
             if isinstance(self.session, VideoSession):
-                self.session.log(
-                    "stale", frame=self.session.requests - 1, reason=str(exc)
+                recovery = self.session.recover_undispatched(
+                    size, turn.observation, turn.action, exc, budget
                 )
-                if isinstance(exc, PixelMismatch) and self.policy.pixel_rechecks:
-                    turn = self.steps[-1]
-                    live = self.session.recover_click(
-                        size, turn.observation, turn.action
-                    )
-                    if live is not None:
-                        self.session.recovered = True
-                        self.record(dispatch_rechecks=self.policy.pixel_rechecks + 2)
-                        return live
-            self.record(stale_reason=str(exc))
-            if len(self.discarded) >= self.policy.max_replans:
-                raise
-            self.discarded.append(self.steps.pop())
-            return None
+            if recovery is None:
+                self.record(stale_reason=str(exc))
+                if len(self.discarded) >= self.policy.max_replans:
+                    if isinstance(exc, PixelMismatch) and not self.discarded:
+                        self.environment_fault = "undispatched_pixel_drift"
+                    raise
+                self.discarded.append(self.steps.pop())
+                return None
+            live, checks = recovery
         self.record(dispatch_rechecks=checks)
         return live
 
@@ -521,8 +537,6 @@ def sample_trajectory(
                 episode.record(action=action)
                 if isinstance(session, VideoSession):
                     session.records[-1]["proposed"] = action.as_dict()
-                    episode.stage = "repeat_check"
-                    session.check_repeat(action, state)
                 before = episode.check_freshness(size)
                 if before is None:
                     state = episode.settle(size)
@@ -599,7 +613,6 @@ def sample_trajectory(
         for note in getattr(exc, "__notes__", ()):
             detail += f"; {note}"
         failure_label = {
-            "repeat_check": "repeat_intercepted",
             "terminal_consistency": "sampling_drift",
             "settle": "unconfirmed_effect",
             "verification": "inconsistent_verification",
@@ -627,6 +640,7 @@ def sample_trajectory(
                     reward=None,
                 )
             except OSError as log_error:
+                episode.environment_fault = None
                 detail += f" (audit unavailable {log_error})"
         return TrajectoryResult(
             f"{episode.stage}_error",
@@ -636,5 +650,8 @@ def sample_trajectory(
             score,
             detail=detail,
             label=failure_label,
+            environment_fault=episode.environment_fault
+            if not getattr(exc, "__notes__", ())
+            else None,
             discarded=tuple(episode.discarded),
         )

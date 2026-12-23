@@ -341,6 +341,10 @@ class StaleObservation(ValueError):
     """The model has not acted yet, but its source frame is obsolete."""
 
 
+class ControlMismatch(StaleObservation):
+    """The accessible controls differ within the same context."""
+
+
 class PixelMismatch(StaleObservation):
     """Only pixels differed during all pre-dispatch checks."""
 
@@ -405,7 +409,7 @@ def validate_dispatch_state(
         elif action is not None and action.type == "navigate_home":
             return state, check
         if state.ui_elements != expected.ui_elements:
-            raise StaleObservation("Observation changed during inference: controls")
+            raise ControlMismatch("Observation changed during inference: controls")
         same_pixels = np.array_equal(state.pixels, expected.pixels)
         if same_pixels and (not check or matched):
             return state, check

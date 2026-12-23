@@ -18,9 +18,12 @@ import hashlib
 import json
 import math
 import os
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+from .observations import Evidence, indexed, read_forest
 
 
 def digest(data):
@@ -110,6 +113,9 @@ def claim(path, record):
         f.write(encode(record))
         f.flush()
         os.fsync(f.fileno())
+    if os.name == "nt":
+        # Windows does not expose directory fsync through os.open.
+        return
     fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -125,52 +131,98 @@ def file_digest(path):
     return h.hexdigest()
 
 
-def check_evidence(events, record, index, files):
+def check_evidence(events, record, index, files, root=None):
     """Verify ordering and both independent post-action observations."""
     selected = record["selected"]
     pre = record.get("pre")
-    trees = {e["path"]: e for e in events if e["event"] == "tree"}
+    evidence = indexed(events)
+    trees = evidence.trees
+    if not evidence.valid or not evidence.confirms(selected, files, root):
+        return False
     if not pre or pre["image"] not in files or pre["tree"] not in trees:
         return False
-    if not all(
-        k in trees and k in files for k in (selected["first_tree"], selected["tree"])
-    ):
+    # The archived input, response and validated action must belong to the
+    # same turn. The harness never supplies an alternative action.
+    turn = evidence.turns[index]
+    if [e["event"] for e in turn] != ["request", "reply", "validated"]:
         return False
-    first, last = trees[selected["first_tree"]], trees[selected["tree"]]
+    request, reply, validated = turn
     if (
-        not first["end"]
-        <= last["begin"]
-        <= last["end"]
-        <= selected["verified"]
-        <= trees[pre["tree"]]["begin"]
+        record["observation_id"] != f"{request['episode_id']}-{index}"
+        or record.get("proposed") != record["action"]
+        or not (
+            selected["verified"]
+            <= request["t"]
+            <= reply["t"]
+            <= trees[pre["tree"]]["begin"]
+            <= trees[pre["tree"]]["end"]
+            <= validated["t"]
+        )
     ):
         return False
+    for event, fields in (
+        (request, ("observation_id", "inputs", "selected")),
+        (reply, ("text", "finish_reason", "request_id", "training_trace")),
+        (validated, ("pre", "action")),
+    ):
+        if any(k not in event or encode(event[k]) != encode(record[k]) for k in fields):
+            return False
     if record["action"]["type"] in ("completed", "unavailable"):
         return "action_id" not in record
     key = record.get("action_id")
-    messages = [e for e in events if e.get("action_id") == key]
+    messages = evidence.actions[key]
     kinds = [e["event"] for e in messages]
-    if not key or kinds != ["dispatch"] + ["adb"] * len(record["calls"]) + ["receipt"]:
+    if (
+        not key
+        or key != record["observation_id"]
+        or kinds != ["dispatch"] + ["adb"] * len(record["calls"]) + ["receipt"]
+        or messages[0]["action"] != record["action"]["type"]
+    ):
+        return False
+    taps = [c for c in record["calls"] if c["command"] == "tap"]
+    action = record["action"]
+    if len(taps) != {"click": 1, "double_tap": 2}.get(action["type"], 0) or any(
+        (c["x"], c["y"]) != (action["x"], action["y"]) for c in taps
+    ):
         return False
     for event, call in zip(messages[1:-1], record["calls"], strict=True):
         if (
             not call.items() <= event.items()
-            or not messages[0]["t"] <= call["sent"] <= call["ack"] <= record["receipt"]
+            or not messages[0]["t"]
+            <= call["sent"]
+            <= call["ack"]
+            <= event["t"]
+            <= record["receipt"]
         ):
             return False
     post = record.get("post")
     if not post or post["image"] not in files:
         return False
-    a, b = post["first_tree"], post["tree"]
-    if a == b or not all(k in files and k in trees for k in (a, b)):
+    # Both reads must independently preserve the same stable RGB frame.
+    first_image = post.get("first_image")
+    if (
+        first_image != f"{index:02}-first-post.png"
+        or post["image"] != f"{index:02}-post.png"
+        or files.get(first_image) != files[post["image"]]
+    ):
         return False
-    reads = [e for e in events if e["event"] == "effect_read" and e["frame"] == index]
+    a, b = post["first_tree"], post["tree"]
+    if not evidence.confirms(post, files, root):
+        return False
+    reads = evidence.probes[index, "effect_read"]
     return (
-        record["receipt"]
+        len(reads) >= 2
+        and messages[-1]["calls"] == len(record["calls"])
+        and validated["t"]
+        <= messages[0]["t"]
+        <= record["receipt"]
+        <= messages[-1]["t"]
         <= trees[a]["begin"]
         <= trees[a]["end"]
+        <= reads[-2]["t"]
         <= trees[b]["begin"]
         <= trees[b]["end"]
+        <= reads[-1]["t"]
         <= post["verified"]
         and [e["tree"] for e in reads[-2:]] == [a, b]
         and all(
@@ -207,35 +259,35 @@ def verify_claims(records, events, root) -> bool:
     """Recompute control ownership from persisted pre-dispatch trees."""
     from dataclasses import asdict
 
-    from android_env.proto.a11y.android_accessibility_forest_pb2 import (
-        AndroidAccessibilityForest,
-    )
-    from google.protobuf.json_format import Parse, ParseError
-
     from .sampling import Action
     from .touch import TOUCH, owner_at, previous_touch
 
-    claims = [e for e in events if e["event"] == "touch_claim"]
+    evidence = indexed(events)
+    claims = evidence.by_kind["touch_claim"]
     history = {}
     try:
         for i, rec in enumerate(records):
             if rec.get("action", {}).get("type") not in TOUCH:
                 continue
             tree = rec["pre"]["tree"]
-            forest = Parse((root / tree).read_text(), AndroidAccessibilityForest())
+            forest = read_forest(root / tree)
             owner = owner_at(forest, Action(**rec["action"]))
-            if not owner or previous_touch(history, owner) is not None:
+            if not owner:
                 return False
             event = claims[len(history)]
             (dispatch,) = [
                 e
-                for e in events
-                if e["event"] == "dispatch" and e["action_id"] == rec["action_id"]
+                for e in evidence.actions[rec["action_id"]]
+                if e["event"] == "dispatch"
             ]
+            (validated,) = [e for e in evidence.turns[i] if e["event"] == "validated"]
             if not (
                 event["frame"] == i
+                and event.get("prior") == previous_touch(history, owner)
                 and event["tree"] == tree
-                and event["t"] <= dispatch["t"]
+                and validated["pre"] == rec["pre"]
+                and encode(validated["action"]) == encode(rec["action"])
+                and validated["t"] <= event["t"] <= dispatch["t"]
                 and encode(asdict(owner))
                 == encode(rec["owner"])
                 == encode(event["owner"])
@@ -243,28 +295,41 @@ def verify_claims(records, events, root) -> bool:
                 return False
             history[i] = owner
         return len(history) == len(claims)
-    except (OSError, ParseError, LookupError, ValueError, TypeError):
+    except (OSError, LookupError, ValueError, TypeError):
         return False
 
 
 def verify_terminal(events, files, result) -> bool:
     """Bind the label to both native reads and both independent task checks."""
-    native = [e for e in events if e["event"] == "native_read"]
-    findings = [e for e in events if e["event"] == "verifier_read"]
-    decisions = [e for e in events if e["event"] == "evaluation"]
-    if len(native) != 2 or len(findings) != 2 or len(decisions) != 1:
+    evidence = indexed(events)
+    native = evidence.by_kind["native_read"]
+    findings = evidence.by_kind["verifier_read"]
+    decisions = evidence.by_kind["evaluation"]
+    if (
+        not evidence.latest
+        or len(native) != 2
+        or len(findings) != 2
+        or len(decisions) != 1
+    ):
         return False
     summary = decisions[0]
     try:
         return (
-            native[0]["t"]
+            evidence.latest["t"]
+            <= native[0]["t"]
             < native[1]["t"]
             <= findings[0]["t"]
             < findings[1]["t"]
             <= summary["t"]
             and native[0]["tree"] != native[1]["tree"]
             and all(
-                e["tree"] in files and e["score"] == result.native_score for e in native
+                files[e["tree"]] == files[evidence.latest["tree"]]
+                and prior["t"]
+                <= evidence.trees[e["tree"]]["begin"]
+                <= evidence.trees[e["tree"]]["end"]
+                <= e["t"]
+                and e["score"] == result.native_score
+                for prior, e in zip((evidence.latest, native[0]), native, strict=True)
             )
             and all(e["outcome"] == result.outcome for e in findings)
             and findings[0]["facts"] == findings[1]["facts"]
@@ -289,46 +354,145 @@ def verify_device_witnesses(record, index, events, root) -> bool:
     from types import SimpleNamespace
 
     import numpy as np
-    from android_env.proto.a11y.android_accessibility_forest_pb2 import (
-        AndroidAccessibilityForest,
-    )
-    from google.protobuf.json_format import Parse, ParseError
     from PIL import Image
 
     from .device_evidence import visual_candidate
     from .sampling import Action
 
-    def state(phase, tree):
-        with Image.open(root / record[phase]["image"]) as f:
+    evidence = indexed(events)
+
+    def state(phase, tree, image="image"):
+        with Image.open(root / record[phase][image]) as f:
             pixels = np.asarray(f.convert("RGB"))
-        forest = Parse((root / tree).read_text(), AndroidAccessibilityForest())
+        forest = read_forest(root / tree)
         return SimpleNamespace(forest=forest, pixels=pixels)
 
     try:
         before = state("pre", record["pre"]["tree"])
-        for name in ("first_tree", "tree"):
+        for name, image in (("first_tree", "first_image"), ("tree", "image")):
             tree = record["post"][name]
+            capture = evidence.trees[tree]
             (event,) = [
-                e
-                for e in events
-                if e["event"] == "device_witness"
-                and e["frame"] == index
-                and e["tree"] == tree
+                e for e in evidence.probes[index, "device_witness"] if e["tree"] == tree
+            ]
+            (probe,) = [
+                e for e in evidence.probes[index, "effect_read"] if e["tree"] == tree
             ]
             proof = visual_candidate(
-                Action(**record["action"]), before, state("post", tree)
+                Action(**record["action"]), before, state("post", tree, image)
             )
             if (
                 not proof
-                or not record["receipt"] <= event["t"] <= record["post"]["verified"]
+                or not record["receipt"]
+                <= capture["begin"]
+                <= capture["end"]
+                <= event["t"]
+                <= probe["t"]
+                <= record["post"]["verified"]
+                or event["kind_of_change"] != proof[0]
+                or probe["evidence"] != event["evidence"]
                 or encode(proof) != encode(event["proof"])
                 or digest(encode(proof)) != event["evidence"]
                 or event["evidence"] != record["effect"]["evidence"]
             ):
                 return False
         return True
-    except (OSError, ParseError, LookupError, TypeError, ValueError):
+    except (OSError, LookupError, TypeError, ValueError):
         return False
+
+
+def _stable_until_handoff(record, pixel_changes=()):
+    """Require a raw stream witness on the first mutation of each decision."""
+    if not record.get("action"):
+        return False
+    if record["action"]["type"] in ("wait", "completed", "unavailable"):
+        return True
+    first = next((c for c in record.get("calls", ()) if c["actuation"]), None)
+    if first is None:
+        return False
+    # A frame timestamped before send can finish decoding after the live
+    # witness was taken. Check the completed stream after the reader joins.
+    pos = bisect_right(pixel_changes, first["sent"])
+    if pos and pixel_changes[pos - 1] > record["selected"]["pts"]:
+        return False
+    change = first.get("last_pixel_change")
+    return (
+        type(change) in (float, int)
+        and 0 <= change <= record["selected"]["pts"] <= first["sent"]
+    )
+
+
+def _verify_turn(session, result, evidence, files, i, reasons):
+    root = session.video.directory
+    records = session.records
+    record = records[i]
+    inputs = record["inputs"]
+    if (
+        files.get(f"{i:02}.png") != inputs["image"]
+        or files.get(f"{i:02}.txt") != inputs["prompt"]
+    ):
+        reasons.add("input_mismatch")
+    if (
+        not record.get("action")
+        and result.discarded
+        and record.get("proposed")
+        and "action_id" not in record
+    ):
+        record["discarded"] = True
+        return None
+    if not record.get("action") or not record.get("pre"):
+        reasons.add("incomplete_decision")
+    for phase in ("selected", "pre", "post"):
+        if phase in record and record[phase]["tree"] not in files:
+            reasons.add("missing_tree")
+    if (
+        record.get("pre")
+        and files.get(record["pre"]["image"]) != inputs["image"]
+        and not session.recovered
+    ):
+        reasons.add("pre_dispatch_mismatch")
+    if not hasattr(session.video, "pixel_changes") or not _stable_until_handoff(
+        record, session.video.pixel_changes
+    ):
+        reasons.add("unverified_display_window")
+    if not check_evidence(evidence, record, i, files, root):
+        reasons.add("incomplete_evidence")
+    if i and not result.discarded:
+        prior = records[i - 1].get("post", {})
+        if (
+            prior.get("tree") != record["selected"]["tree"]
+            or files.get(prior.get("image")) != inputs["image"]
+        ):
+            reasons.add("transition_mismatch")
+    recipe = protocol(
+        record.get("training_trace"),
+        record.get("request_id"),
+        record["text"],
+        inputs,
+    )
+    if recipe is None or record["finish_reason"] != "stop":
+        reasons.add("missing_or_invalid_generation")
+        recipe = None
+    if "action_id" in record:
+        if not record.get("receipt") or f"{record['action_id']}.sending" not in files:
+            reasons.add("missing_receipt")
+        if getattr(
+            session, "requires_initial_file", False
+        ) and not verify_device_witnesses(record, i, evidence, root):
+            reasons.add("unverified_device_effect")
+        if record.get("effect", {}).get("verdict") == "changed":
+            sent = [c["sent"] for c in record["calls"] if c["actuation"]]
+            if (
+                not sent
+                or record.get("post", {}).get("pts", -1) <= max(sent)
+                or record["post"].get("held")
+                or files.get(record["post"].get("image"))
+                == files.get(record["pre"]["image"])
+            ):
+                reasons.add("unverified_visual_change")
+        if "post" not in record or not record.get("effect"):
+            reasons.add("unverified_effect")
+    return recipe
 
 
 def seal_episode(session, result, goal):
@@ -346,6 +510,8 @@ def seal_episode(session, result, goal):
         or not session.initial_fingerprint.strip()
     ):
         reasons.add("missing_initial_fingerprint")
+    if not (root / "initial.json").is_file():
+        reasons.add("missing_initial_file")
     eligibility_only = reasons.copy()
     eligibility_only.update(("missing_or_invalid_generation", "policy_changed"))
     records = session.records
@@ -357,102 +523,51 @@ def seal_episode(session, result, goal):
         for k in ("screen.mp4", "events.jsonl")
     ):
         reasons.add("missing_recording")
-    if getattr(session, "requires_initial_file", False) and (
+    if (
+        "initial.json" in files or getattr(session, "requires_initial_file", False)
+    ) and (
         "initial.json" not in files
         or files["initial.json"] != session.initial_fingerprint
     ):
         reasons.add("initial_evidence_mismatch")
     events = (
-        [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+        [json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()]
         if "events.jsonl" in files
         else []
     )
-    if not recording_covers(root / "screen.mp4", events):
+    evidence = Evidence(events)
+    if not recording_covers(root / "screen.mp4", evidence.by_kind["selected"]):
         reasons.add("unmatched_video_pts")
-    kinds = [e["event"] for e in events]
+    kinds = evidence.by_kind
     if (
         not events
-        or kinds[-2:] != ["evaluation", "record_end"]
-        or kinds.count("request") != len(records)
-        or kinds.count("reply") != len(records)
-        or kinds.count("dispatch") != sum("action_id" in rec for rec in records)
+        or [e["event"] for e in events[-2:]] != ["evaluation", "record_end"]
+        or len(kinds["request"]) != len(records)
+        or len(kinds["reply"]) != len(records)
+        or len(kinds["dispatch"]) != sum("action_id" in rec for rec in records)
         or any(e.get("episode_id") != session.episode_id for e in events)
     ):
         reasons.add("incomplete_log")
-    if not verify_terminal(events, files, result):
+    if not evidence.captures_match(
+        files, getattr(session, "requires_tree_digests", False)
+    ):
+        reasons.add("incomplete_evidence")
+    if not verify_terminal(evidence, files, result):
         reasons.add("unverified_terminal")
-    if "repeat_blocked" in kinds:
+    if kinds["dispatch_unknown"]:
+        reasons.add("unconfirmed_dispatch")
+    if kinds["repeat_blocked"]:
         reasons.add("repeat_touch")
-    if not verify_claims(records, events, root):
+    ids = [rec.get("request_id") for rec in records if rec.get("request_id")]
+    if len(set(ids)) != len(ids):
+        reasons.add("duplicate_request")
+    if not verify_claims(records, evidence, root):
         reasons.add("invalid_touch_history")
     recipes = set()
-    for i, record in enumerate(records):
-        inputs = record["inputs"]
-        if (
-            files.get(f"{i:02}.png") != inputs["image"]
-            or files.get(f"{i:02}.txt") != inputs["prompt"]
-        ):
-            reasons.add("input_mismatch")
-        if (
-            not record.get("action")
-            and result.discarded
-            and record.get("proposed")
-            and "action_id" not in record
-        ):
-            record["discarded"] = True
-            continue
-        if not record.get("action") or not record.get("pre"):
-            reasons.add("incomplete_decision")
-        for phase in ("selected", "pre", "post"):
-            if phase in record and record[phase]["tree"] not in files:
-                reasons.add("missing_tree")
-        if (
-            record.get("pre")
-            and files.get(record["pre"]["image"]) != inputs["image"]
-            and not session.recovered
-        ):
-            reasons.add("pre_dispatch_mismatch")
-        if not check_evidence(events, record, i, files):
-            reasons.add("incomplete_evidence")
-        if i and not result.discarded:
-            prior = records[i - 1].get("post", {})
-            if (
-                prior.get("tree") != record["selected"]["tree"]
-                or files.get(prior.get("image")) != inputs["image"]
-            ):
-                reasons.add("transition_mismatch")
-        recipe = protocol(
-            record.get("training_trace"),
-            record.get("request_id"),
-            record["text"],
-            inputs,
-        )
-        if recipe is None or record["finish_reason"] != "stop":
-            reasons.add("missing_or_invalid_generation")
-        else:
+    for i in range(len(records)):
+        recipe = _verify_turn(session, result, evidence, files, i, reasons)
+        if recipe is not None:
             recipes.add(digest(encode(recipe)))
-        if "action_id" in record:
-            if (
-                not record.get("receipt")
-                or f"{record['action_id']}.sending" not in files
-            ):
-                reasons.add("missing_receipt")
-            if getattr(
-                session, "requires_initial_file", False
-            ) and not verify_device_witnesses(record, i, events, root):
-                reasons.add("unverified_device_effect")
-            if record.get("effect", {}).get("verdict") == "changed":
-                sent = [c["sent"] for c in record["calls"] if c["actuation"]]
-                if (
-                    not sent
-                    or record.get("post", {}).get("pts", -1) <= max(sent)
-                    or record["post"].get("held")
-                    or files.get(record["post"].get("image"))
-                    == files.get(record["pre"]["image"])
-                ):
-                    reasons.add("unverified_visual_change")
-            if "post" not in record or not record.get("effect"):
-                reasons.add("unverified_effect")
     if len(recipes) > 1:
         reasons.add("policy_changed")
     # A missing training trace need not invalidate an observed label. A broken
@@ -504,7 +619,17 @@ def export_group(group, destination):
         if digest(data) != audit.checksum:
             raise ValueError("Episode manifest changed")
         manifest = json.loads(data)
-        if manifest["reward"] != episode.reward or manifest["exclusions"]:
+        if (
+            manifest["episode_id"] != audit.episode_id
+            or digest(encode(manifest["cohort"])) != audit.cohort
+            or not manifest["files"].get("initial.json")
+            or manifest["files"]["initial.json"] != manifest["cohort"]["initial"]
+            or [r["request_id"] for r in manifest["records"]]
+            != [s.output.request_id for s in episode.steps]
+            or not all(_stable_until_handoff(r) for r in manifest["records"])
+            or manifest["reward"] != episode.reward
+            or manifest["exclusions"]
+        ):
             raise ValueError("Reward or admission mismatch")
         for name, expected in manifest["files"].items():
             if file_digest(path.parent / name) != expected:

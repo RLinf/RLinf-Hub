@@ -159,12 +159,12 @@ def test_clean_zero_or_refusal_survives_audit(
 
 
 @pytest.mark.parametrize("kind", ["click", "long_press", "double_tap"])
-def test_repeat_stops_before_device_input_even_with_new_request_id(tmp_path, kind):
+def test_same_response_never_dispatches_twice(tmp_path, kind):
     s = session(tmp_path / "run")
     outputs = iter(
         [
             ModelOutput('{"type":"click","x":75,"y":101}', request_id="a"),
-            ModelOutput(json.dumps({"type": kind, "x": 65, "y": 96}), request_id="b"),
+            ModelOutput(json.dumps({"type": kind, "x": 65, "y": 96}), request_id="a"),
         ]
     )
     r = sample_trajectory(
@@ -176,8 +176,8 @@ def test_repeat_stops_before_device_input_even_with_new_request_id(tmp_path, kin
     events = list(
         map(json.loads, (s.video.directory / "events.jsonl").read_text().splitlines())
     )
-    assert [e["prior"] for e in events if e["event"] == "repeat_blocked"] == [0]
-    assert r.reward is None and not r.trainable and r.label == "repeat_intercepted"
+    assert r.status == "duplicate_response_error"
+    assert r.reward is None and not r.trainable
     assert (
         s.env.taps == [(75, 101)]
         and len(list(s.video.directory.glob("*.sending"))) == 1
@@ -186,6 +186,41 @@ def test_repeat_stops_before_device_input_even_with_new_request_id(tmp_path, kin
     assert not verify_claims(
         s.records, [e for e in events if e["event"] != "touch_claim"], s.video.directory
     )
+
+
+def test_two_decisions_can_toggle_back_without_harness_correction(tmp_path):
+    s = session(tmp_path / "undo")
+    replies = iter(
+        [
+            '{"type":"click","x":75,"y":101}',
+            '{"type":"click","x":65,"y":96}',
+            '{"type":"completed"}',
+        ]
+    )
+
+    def infer(png, prompt):
+        return output(png, prompt, next(replies), s.requests)
+
+    result = sample_trajectory(
+        s,
+        infer,
+        max_steps=3,
+        verify=lambda session, _: "completed" if session.env.wifi else "miss",
+        policy=ObservationPolicy(
+            effect=lambda session, *_: Effect("changed", str(session.env.wifi))
+        ),
+    )
+    assert s.env.taps == [(75, 101), (65, 96)]
+    assert result.label == "false_completion" and result.reward == 0, result.detail
+    events = [
+        json.loads(line)
+        for line in (s.video.directory / "events.jsonl").read_bytes().splitlines()
+    ]
+    assert [e["prior"] for e in events if e["event"] == "touch_claim"] == [None, 0]
+    assert verify_claims(s.records, events, s.video.directory)
+    claims = [e for e in events if e["event"] == "touch_claim"]
+    claims[-1]["prior"] = None
+    assert not verify_claims(s.records, events, s.video.directory)
 
 
 def test_owner_history_survives_intervening_controls_and_reindex():

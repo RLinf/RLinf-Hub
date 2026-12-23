@@ -97,6 +97,7 @@ def emulator(
     timeout: int,
     software: bool = False,
     avd_home: Path | None = None,
+    snapshot: str | None = None,
 ) -> Iterator[str]:
     """Yield the ADB path after boot. Stop only a process launched here."""
     if not 5554 <= console_port <= 5682 or console_port % 2:
@@ -114,6 +115,8 @@ def emulator(
         binary = _tool("emulator", "emulator")
         for port in (console_port, console_port + 1, grpc_port):
             with socket.socket() as probe:
+                if snapshot is not None:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     probe.bind(("127.0.0.1", port))
                 except OSError as error:
@@ -128,8 +131,18 @@ def emulator(
             str(grpc_port),
             "-no-window",
             "-no-audio",
-            "-no-snapshot",
         ]
+        if snapshot is None:
+            command.append("-no-snapshot")
+        elif snapshot in ("create", "restore") and avd_home is not None:
+            command.extend(["-no-snapshot-save", "-no-snapshot-update-time"])
+            command.extend(
+                ["-no-snapshot-load"]
+                if snapshot == "create"
+                else ["-snapshot", "ready", "-force-snapshot-load"]
+            )
+        else:
+            raise ValueError("Snapshot requires a private AVD")
         if software:
             command.extend(["-accel", "off", "-gpu", "swiftshader", "-no-boot-anim"])
         if avd_home is None:

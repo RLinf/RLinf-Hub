@@ -28,6 +28,7 @@ from android_world_adapter.trajectory import Decision, ObservationPolicy, _Episo
         "missing",
         "target",
         "already_sent",
+        "cold_stale",
         "transient",
         "changed_parent",
         "changed_earlier",
@@ -48,6 +49,7 @@ def test_recheck(kind, monkeypatch, tmp_path):
     session.log = lambda *args, **kw: None
     session.requests = 1
     session._check_forests = []
+    session.requires_initial_file = kind == "cold_stale"
     session.request_start = 1
     session.reply_time = 2 if kind == "missing" else 3
     session.dispatch = 2 if kind == "already_sent" else None
@@ -89,6 +91,7 @@ def test_recheck(kind, monkeypatch, tmp_path):
     assert (result is live) == (kind == "success")
     assert len(ep.discarded) == int(kind != "success")
     if kind == "success":
+        assert session.recovered and ep.steps[-1].dispatch_rechecks == 3
         assert session.recover_click((216, 480), ref, a) is None
 
 
@@ -224,3 +227,142 @@ def test_toggle_evidence_survives_renumbering_but_not_replacement():
     assert clicked_toggle(state, tap) is None
     window.is_focused = False
     assert clicked_toggle(state, tap) is None
+
+
+def preference_row():
+    forest = make_tree()
+    w = forest.windows[0]
+    w.is_active = w.is_focused = True
+    nodes = w.tree.nodes
+    row, toggle = nodes[1], nodes[2]
+    label = nodes.add(
+        unique_id=92,
+        window_id=w.id,
+        is_enabled=True,
+        is_visible_to_user=True,
+        text="Wi-Fi",
+        class_name="android.widget.TextView",
+    )
+    row.child_ids.append(92)
+    label.bounds_in_screen.CopyFrom(toggle.bounds_in_screen)
+    label.bounds_in_screen.left, label.bounds_in_screen.right = 61, 69
+    for node in nodes:
+        node.package_name = "com.android.settings"
+    toggle.is_checkable = True
+    toggle.class_name = "android.widget.Switch"
+    toggle.view_id_resource_name = "android:id/switch_widget"
+    return NS(
+        forest=forest, pixels=np.zeros((480, 216, 3), np.uint8), ui_elements=["off"]
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "label",
+        "switch",
+        "empty_space",
+        "second_toggle",
+        "separate_button",
+        "disabled",
+        "overlay",
+        "foreign",
+        "new_label",
+        "status_only",
+        "no_change",
+        "lost_focus",
+        "outside_row",
+        "covered_switch",
+        "hidden_switch",
+        "non_label",
+        "overlap",
+        "other_widget",
+    ],
+)
+def test_row_switch_evidence(fault):
+    from android_world_adapter.device_evidence import visual_candidate
+
+    before, after = preference_row(), preference_row()
+    w = after.forest.windows[0]
+    _, row, toggle, label = w.tree.nodes
+    toggle.is_checked = True
+    after.pixels[95:112, 70:80] = 255
+    x = {"switch": 75, "empty_space": 88}.get(fault, 64)
+    if fault == "second_toggle":
+        row.is_checkable = True
+    elif fault == "separate_button":
+        toggle.is_clickable = True
+    elif fault == "disabled":
+        toggle.is_enabled = False
+    elif fault in ("overlay", "covered_switch"):
+        cover = after.forest.windows.add(id=99)
+        cover.bounds_in_screen.CopyFrom(
+            (label if fault == "overlay" else toggle).bounds_in_screen
+        )
+    elif fault == "foreign":
+        toggle.package_name = "other"
+    elif fault == "new_label":
+        label.text = "Bluetooth"
+    elif fault == "status_only":
+        after.pixels[:] = 0
+        after.pixels[:10] = 255
+    elif fault == "no_change":
+        toggle.is_checked = False
+    elif fault == "lost_focus":
+        w.is_focused = False
+    elif fault == "outside_row":
+        toggle.bounds_in_screen.right = 110
+    elif fault == "hidden_switch":
+        toggle.is_visible_to_user = False
+    elif fault == "non_label":
+        label.class_name = "android.widget.Button"
+    elif fault == "overlap":
+        label.bounds_in_screen.right = 71
+    elif fault == "other_widget":
+        toggle.class_name = "android.widget.CheckBox"
+    proof = visual_candidate(sampling.Action("click", x, 101), before, after)
+    if fault in ("label", "switch"):
+        assert proof and proof[0] == "checked"
+    else:
+        assert proof is None
+
+
+@pytest.mark.parametrize(
+    ("case", "enabled", "valid"),
+    [
+        ("label", True, True),
+        ("switch", True, True),
+        ("undo", False, True),
+        ("unexplained", True, False),
+        ("unrelated", True, False),
+        ("same_label_other_package", True, False),
+        ("drift_back", False, False),
+        ("stale_before", True, False),
+        ("miss", False, True),
+        ("service_unreadable", None, False),
+    ],
+)
+def test_wifi_service_must_agree_with_observed_action_history(case, enabled, valid):
+    from android_world_adapter.phone_tasks import wifi_history_matches
+
+    before, after = preference_row(), preference_row()
+    after.forest.windows[0].tree.nodes[2].is_checked = True
+    after.pixels[95:112, 70:80] = 255
+    if case == "unrelated":
+        for state in (before, after):
+            state.forest.windows[0].tree.nodes[3].text = "Bluetooth"
+    if case == "same_label_other_package":
+        for state in (before, after):
+            for n in state.forest.windows[0].tree.nodes:
+                n.package_name = "other"
+    action = NS(action_type="click", x=75 if case == "switch" else 64, y=101)
+    on = NS(action=action, observation=before, next_observation=after)
+    off = NS(action=action, observation=after, next_observation=before)
+    history = (on,)
+    if case in ("unexplained", "miss"):
+        history = (NS(action=NS(action_type="open_app")),)
+    if case == "undo":
+        history = (on, off)
+    if case == "stale_before":
+        history = (on, on)
+    assert wifi_history_matches(history, enabled) is valid

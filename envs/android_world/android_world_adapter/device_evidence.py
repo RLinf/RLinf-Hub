@@ -147,6 +147,19 @@ def _selected(state, owner) -> bool | None:
     return nodes[0].is_selected
 
 
+def launch_activity(name: str, package: str | None = None) -> str | None:
+    """Bind execution and proof to one explicit component, never a default URI."""
+    from android_world.env import adb_utils
+
+    component = adb_utils.get_adb_activity(name)
+    if not component or "/" not in component:
+        return None
+    target, activity = component.split("/", 1)
+    if not target or not activity or (package is not None and package != target):
+        return None
+    return component
+
+
 def visual_candidate(action: Action, before, after) -> tuple | None:
     """Screen and forest evidence only. Never assign a reward from this result."""
     old, new = _active(before), _active(after)
@@ -160,12 +173,8 @@ def visual_candidate(action: Action, before, after) -> tuple | None:
             return None
         if owner and owner.checkable:
             return None
-        if action.type == "open_app":
-            from android_world.env import adb_utils
-
-            activity = adb_utils.get_adb_activity(action.app_name)
-            if not activity or adb_utils.extract_package_name(activity) != new[1]:
-                return None
+        if action.type == "open_app" and not launch_activity(action.app_name, new[1]):
+            return None
         labels = _labels(after, new[1])
         if not labels or (old[1] == new[1] and labels == _labels(before, old[1])):
             return None
@@ -264,14 +273,43 @@ def clicked_toggle(state, action: Action) -> tuple | None:
     if len(toggles) != 1:
         return None
     node = toggles[0]
-    if (
-        not node.is_enabled
-        or not node.view_id_resource_name
-        or not labels
-        or node.unique_id not in target.branch[: target.hops + 1]
-    ):
+    if not node.is_enabled or not node.view_id_resource_name or not labels:
         return None
     b = node.bounds_in_screen
+    if node.unique_id not in target.branch[: target.hops + 1]:
+        # AOSP preference rows route both a label and its passive switch to
+        # one owner. Never infer a tap from blank space or a separate button.
+        label = nodes[target.branch[0]]
+        row = nodes[target.owner]
+        left, top, right, bottom = target.bounds
+        if (
+            target.hops != 1
+            or label.class_name != "android.widget.TextView"
+            or node.class_name != "android.widget.Switch"
+            or not label.text.strip()
+            or label.child_ids
+            or node.child_ids
+            or node.is_clickable
+            or not (
+                label.bounds_in_screen.right <= b.left
+                or b.right <= label.bounds_in_screen.left
+            )
+            or set(row.child_ids) != {label.unique_id, node.unique_id}
+            or not (
+                left <= b.left < b.right <= right and top <= b.top < b.bottom <= bottom
+            )
+        ):
+            return None
+        center = resolve_click(
+            state.forest, (b.left + b.right) // 2, (b.top + b.bottom) // 2
+        )
+        if (
+            not center
+            or center.window != target.window
+            or center.owner != target.owner
+            or center.branch[0] != node.unique_id
+        ):
+            return None
     key = (
         active,
         target.bounds,

@@ -106,3 +106,32 @@ def test_failed_stream_is_not_a_stable_frame(tmp_path):
     video._run()
     with pytest.raises(RuntimeError, match="ended unexpectedly"):
         video.check()
+
+
+def test_history_keeps_contiguous_evidence_and_held_frame(tmp_path):
+    from android_world_adapter.video import retain_frame
+
+    history = EmulatorVideo(tmp_path, 0).history
+    a = np.zeros((2, 2, 3), np.uint8)
+    for i in range(901):
+        retain_frame(history, i / 15, a + (i == 500))
+    assert len(history) == 901
+    assert history[0][1] is history[1][1]
+    assert history[500][1].all()
+    retain_frame(history, 120.01, a)
+    assert history[0][0] == 30
+    for i in range(2000):
+        retain_frame(history, 121 + i / 100, a)
+    assert len(history) == 1440
+    assert history[0][0] == 126.6
+
+
+def test_post_limits_are_opt_in_and_cannot_shorten_quiet():
+    policy = Selection(post_search_timeout=60, post_pixel_quiet=3)
+    assert policy.observation_limits(False) == (30, 1.2)
+    assert policy.observation_limits(True) == (60, 3)
+    assert Selection().observation_limits(True) == (30, 1.2)
+    with pytest.raises(ValueError):
+        Selection(post_pixel_quiet=0.5)
+    with pytest.raises(ValueError):
+        Selection(post_search_timeout=20)

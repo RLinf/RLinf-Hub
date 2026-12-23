@@ -143,6 +143,9 @@ class AndroidWorldSession:
             raise ValueError("Missing accessibility forest windows")
         return state
 
+    def _initialize_task(self):
+        self.task.initialize_task(self.env)
+
     def reset(self, *, require_fresh: bool = False) -> "State":
         """Initialize once. Optionally reject a previously started episode."""
         if require_fresh and self._started:
@@ -154,7 +157,7 @@ class AndroidWorldSession:
                 self.env.hide_automation_ui()
                 from android_world.task_evals.single.system import SystemWifiTurnOn
 
-                self.task.initialize_task(self.env)
+                self._initialize_task()
                 if isinstance(self.task, SystemWifiTurnOn) and self.task.is_successful(
                     self.env
                 ):
@@ -167,6 +170,9 @@ class AndroidWorldSession:
         with self._operation("observation"):
             self._state = self._observe()
             return self._state
+
+    def _execute_action(self, action: "JSONAction") -> None:
+        self.env.execute_action(action)
 
     def step(self, action: "JSONAction") -> Transition:
         """Execute one parsed action and retain even identical frames."""
@@ -210,7 +216,7 @@ class AndroidWorldSession:
                         self.env.controller,
                     )
                 else:
-                    self.env.execute_action(action)
+                    self._execute_action(action)
             except ValueError as error:
                 # AndroidWorld resolves click indices against a fresh UI tree.
                 # Only these pre-dispatch rejections are safe to recover from.

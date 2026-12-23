@@ -97,7 +97,7 @@ On reset the session hides the Android pointer location overlay. Device polls do
 
 Keep `unchanged_checks` below `settle_checks` to allow stable no-ops; exhausting the budget while still waiting isolates the episode without a reward. Two consecutive frames must match in windows, controls and pixels. Use `ready` only to check page readiness. `AndroidWorldSession(..., wait_to_stabilize=False)` disables only the upstream wait.
 
-**Before dispatch**, the sampler checks device health, screen size and window IDs. Only `navigate_home` tolerates content changes within the same windows. For other actions and final reports, changed controls invalidate the reply. If only pixels differ, the sampler takes up to `pixel_rechecks=4` extra reads, 0.25 seconds apart. Two consecutive frames must match the original image and controls exactly. Set `pixel_rechecks=0` to reject a mismatch immediately.
+**Before dispatch**, the sampler checks device health, screen size and window IDs. By default, only `navigate_home` tolerates content changes within the same windows. For other actions and final reports, changed controls invalidate the reply. If only pixels differ, the sampler takes up to `pixel_rechecks=4` extra reads, 0.25 seconds apart. Two consecutive frames must match the original image and controls exactly. Set `pixel_rechecks=0` to reject a mismatch immediately.
 
 For a stale reply that has not been dispatched, the sampler requests a new decision on the settled screen at most once per episode by default (`max_replans=1`). Set `max_replans=0` to reject the episode instead. The sampler never retries a dispatched action.
 
@@ -170,11 +170,62 @@ for name, constrained, history, temperature, top_p in arms:
         break
 ```
 
-`sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch stops the group before sending the request or executing an action.
+`sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch blocks the request and the action.
 
-A mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Never replace a failed episode. Compare the starting state across arms separately.
+On a disposable Android 13 emulator with one SIM, `ColdVideoSession` sets the signal profile to 4 and uses the task's UTC start time (the AndroidWorld default if unspecified). Before starting the task, it waits up to 20 seconds for two consecutive readings with full signal and no active notifications. It never clears notifications.
+
+Check `start_conditions` events in `events.jsonl` for the observed signal level, notification count and device time. The sampler checks these conditions after task setup, during both reset probes and before each first-step request. Unexpected changes, clock drift or crossing the start minute quarantine the episode without a reward. Tasks that require an active notification or different radio conditions at startup need a separate fixture.
+
+For every first-step attempt, video sessions save the lossless PNG, prompt and ordered controls with the filename prefix `start-00` before comparing inputs. The number advances on a replan. Use the episode IDs in `start-00-diff.json` to locate both snapshots, the selected frame timestamps, the two tree reads and their hashes.
+
+The report separates prompt, control and pixel differences. The pixel bounding box excludes its right and bottom edges. A `null` match identifies the reference, and extra metadata in the raw trees is for diagnostics only.
+
+Keep all snapshots private, including rejected attempts. Count only `request` events as inference attempts.
+
+Read `matched` for the exact start check. The separate `semantic` field in `start-00-diff.json` diagnoses differences without authorizing inference, actions or training. A reference has no semantic verdict.
+
+An `edge_rounding` result requires the same reset fingerprint, prompt and ordered controls, two stable tree reads per start and matching full trees after validating and removing window IDs. Sparse, low-amplitude changes must lie on high-contrast edges away from interactive controls and labels. Overlapping visible children inside a clickable row produce `ambiguous_target` even if the images match.
+
+`identical` means the verified inputs also match pixel for pixel. Other results give the first failed check. Treat missing evidence and every `matched=false` attempt as ineligible for training.
+
+To replay a pair offline, set `REFERENCE` and `CANDIDATE` to the two private episode directories. Run from the repository root in the AndroidWorld environment.
+
+```bash
+PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REFERENCE" "$CANDIDATE"
+```
+
+The command checks the saved hashes and controls, then prints `matched`, `semantic` and `pixels`. Pass `--reference-index` or `--index` to select a first-step replan. Missing or modified inputs stop replay. Neither `identical` nor `edge_rounding` changes `matched`.
+
+By default, a mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Replacement is disabled by default. Compare the starting state across arms separately.
+
+For a fixed experiment, pass `experiment=True` to `android_world_adapter.collect.collect_group`. This sets `continue_after_failure=True` on `sample_group`. Sampling continues through all planned slots without retries by default. If startup fails, the first available initial observation becomes the baseline. Any unscored slot still blocks group export and leaves variance at `None`. Check `experiment.json` for the ordered results, including startup errors, and `group.trainable` before export.
+
+Add `regional_recheck=True` only in experiment mode to test an undispatched single tap. The collector checks the active tree, touch history and video for changes. A passive label in a separate system window may change. A thin strip along a scrollable ancestor must return to its original pixels. Two fresh device reads must agree with the live stream. A tap accepted through this recheck excludes the episode and its group from training.
+
+A repeated target can enter experimental rechecking only with distinct request IDs and confirmed prior touches. A missing receipt or effect blocks recovery. A new decision still needs the original target, regional video evidence and two fresh reads. The cold collector uses the same explicit Android activity for launch and package verification. An unresolved or conflicting mapping stops the episode before launch without assigning a reward.
+
+To inspect archived normalized JSON taps, run `python -m android_world_adapter.replay_regional runs/*/1` from the experiment directory. The replay uses a channel difference of 32 for compressed video. A `needs_live_pair` result still requires both live reads.
 
 `counts()` separates stale replies from retained replies. Parsed decisions include final reports, whereas transitions count device steps only. Repeats count identical consecutive device actions within an episode, not necessarily mistakes. Check `reports_correct` against `reports_checked`, and report incomplete groups separately.
+
+
+### Snapshot branches and limited replacement
+
+```python
+from android_world_adapter.collect import collect_group
+
+group = collect_group(
+    name, backend, source=source, folder=folder,
+    console_port=5556, grpc_port=8556, size=8,
+    snapshot=True, retry_environment=True,
+)
+```
+
+Initialize one private cold clone per group. Serial writable branches reuse the ports. Check the clone digest, boot ID, clock, task fingerprint and paired device reads. Compare starts strictly against the first restored observation. Discard temporary disks at exit. External services do not roll back. Parent failure aborts the run.
+
+Both options default to false for the cold baseline. Use `experiment=True` in all ablation arms and vary one option at a time. Either option continues through all positions. A retry starts a new episode and inference under the same group request ID checks. Allow one replacement per slot only for a pre-request start mismatch with the same prompt or persistent pixel drift before dispatch. Keep model mistakes, refusals and scored episodes. Ambiguous targets, unknown dispatch, startup errors and missing generation evidence cannot trigger replacement.
+
+In `experiment.json`, `replaced` retains originals and `slots` names final directories such as `2-retry`. Compare scored, zero-reward and eligible counts across initial, replacement and final attempts in `selection`. Unknown rewards preclude an unbiasedness claim. Check `group.trainable` and use `export_group`. An unresolved replacement blocks export.
 
 ## Temporary single-step VLM check
 
@@ -249,7 +300,11 @@ result = sample_trajectory(
 )
 ```
 
-The emulator streams RGB frames. The sampler reads the stream before MP4 compression. It waits for the main screen content to stay stable for 0.6 s and waits at least 0.9 s after an action, or 2 s if the screen looks unchanged. Two fresh device reads must agree with the selected pixels and with each other’s controls and windows. A stale reply can trigger a new decision within the replan budget. The sampler never retries a dispatched action.
+The model chooses the target, coordinates, next action and final report. The collector dispatches each authorized decision once. A fresh response can target a previously used control, for example to enter a repeated digit or turn a switch back off. The audit records the prior touch. By default, a reused response ID, lost acknowledgment or stale input stops the cold collector. It never substitutes another coordinate or retries an uncertain action.
+
+The live sampler compares the uncompressed RGB stream. By default, it requires 1.2 s of unchanged pixels. On a window change it also waits at least 8 s between observing the new window context and confirming it again. These are tunable delays for a slow emulator. The 30 s search allows up to 3 additional seconds to finish a second read if the first effect was confirmed in time. The sampler checks both screenshots, accessibility trees, controls and effect readings. A continuously changing screen can time out. A label and a passive switch must share a unique clickable row to qualify for sibling evidence. The switch center is inspected in the tree only. The device receives the original tap.
+
+The conditional Wi-Fi verifier checks that the observed switch history explains the final service state from the initial off state. Its current labels cover English AOSP Settings. A verified wrong completion can receive zero. Unresolved evidence leaves the episode unscored. An episode with a score still needs an archived initial fingerprint, matching generation records and a complete comparable group for export. Diagnostic recordings do not establish model accuracy. On Windows, the intent file is flushed but directory fsync is unavailable. After a crash, quarantine the interrupted run.
 
 Each episode saves `screen.mp4`, `events.jsonl`, numbered PNG inputs and text prompts. Keep the directory private. To replay a collection arranged as `collection/group/episode`, run the following command with the same `PYTHONPATH` as the tests.
 

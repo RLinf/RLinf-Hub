@@ -58,3 +58,17 @@ PYTHONPATH="$PWD/envs/android_world" python -m pytest -q envs/android_world/test
 ```
 
 All 80 focused tests passed on synthetic inputs. Raw videos and device logs stay local. The full offline suite passed 274 tests on macOS ARM with Python 3.11.18 and `android-env==1.2.3+rlinf.2`. It skipped 1 dedicated emulator test. The experiment did not run RLinf training or measure policy updates.
+
+## Snapshot and replacement pilot
+
+The run stopped after the first three tasks completed all three arms. Each cell represents eight fixed positions. The fourth task stopped during setup, before inference. Each arm used the same task parameters, first-attempt decoding seeds, 12-step limit, SGLang model and strict admission checks. Each snapshot group initialized its own parent. The arms ran serially in rotating order. Experimental regional rechecks were off.
+
+| Arm | Clock eligible | Contacts eligible | Gallery eligible | Exported groups | Eligible verified misses | Requests | Wall minutes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | 0 | 0 | 0 | 0/3 | 0/0 | 54 | 37.0 |
+| Snapshot | 4 | 0 | 0 | 0/3 | 3/3 | 140 | 36.1 |
+| Snapshot with one replacement allowed per slot | 8 | 0 | 0 | 1/3 | 5/5 | 172 | 42.2 |
+
+The single exported Clock group contained three successes and five verified misses. All eight passed on the first attempt. The other three eligible misses belonged to an incomplete group. Unknown outcomes have no reference reward, so the table cannot measure recall among interrupted episodes. Two cold starts failed to bind ports. Eleven more failed strict start comparison. Time includes setup and failed attempts and excludes model loading.
+
+Both replacements followed pre-dispatch pixel drift. Contacts and Gallery each used one replacement. They added seven model calls and 126 generated tokens. Neither produced a score. First and final eligible counts stayed at eight, with five misses. The sole exported group came from Clock. These observations do not establish a causal gain from replacement or rule out task selection bias. Keep originals, unknowns and replacements separate when auditing the ledger.

@@ -15,6 +15,7 @@
 """Emulator video capture, monotonic MP4 timestamps and causal frame selection."""
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -30,22 +31,9 @@ import numpy as np
 from .action_region import Rule, delta, point, select
 from .admission import Effect, claim, digest, encode, input_record
 from .click_target import resolve_click
+from .observations import same_context, same_controls
 from .session import AndroidWorldSession
 from .touch import TOUCH, owner_at, previous_touch
-
-
-def same_context(left, right):
-    def metadata(state):
-        for w in state.forest.windows:
-            copy = type(w)()
-            copy.CopyFrom(w)
-            copy.ClearField("tree")
-            yield copy
-            for node in w.tree.nodes:
-                if node.is_focused:
-                    yield node
-
-    return list(metadata(left)) == list(metadata(right))
 
 
 def region_image(rgb):
@@ -94,14 +82,49 @@ class Selection:
     quiet: float = 0.6
     action_guard: float = 0.9
     unchanged_guard: float = 2.0
+    pixel_quiet: float = 1.2
+    window_guard: float = 8.0
+    search_timeout: float = 30.0
+    post_search_timeout: float | None = None
+    post_pixel_quiet: float | None = None
 
     def __post_init__(self):
         if not 0 < self.quiet <= self.action_guard <= self.unchanged_guard < 30:
             raise ValueError("Invalid video timing thresholds")
+        if (
+            not 0 < self.pixel_quiet <= self.window_guard < self.search_timeout <= 120
+            or self.unchanged_guard >= self.search_timeout
+            or (
+                self.post_search_timeout is not None
+                and not self.search_timeout <= self.post_search_timeout <= 120
+            )
+            or (
+                self.post_pixel_quiet is not None
+                and not self.pixel_quiet <= self.post_pixel_quiet <= self.window_guard
+            )
+        ):
+            raise ValueError("Invalid pixel stability budget")
+
+    def observation_limits(self, after_action):
+        if after_action:
+            return (
+                self.post_search_timeout or self.search_timeout,
+                self.post_pixel_quiet or self.pixel_quiet,
+            )
+        return self.search_timeout, self.pixel_quiet
 
     def ready_at(self, start, last_change, responded):
         guard = self.action_guard if responded else self.unchanged_guard
         return max(start + guard, last_change + self.quiet)
+
+
+def retain_frame(history, stamp, image):
+    """Keep a contiguous 90 s suffix plus its held predecessor, subject to the hard cap."""
+    while len(history) > 1 and history[1][0] <= stamp - 90:
+        history.popleft()
+    if history and np.array_equal(history[-1][1], image):
+        image = history[-1][1]
+    history.append((stamp, image))
 
 
 class EmulatorVideo:
@@ -111,9 +134,11 @@ class EmulatorVideo:
         self.directory = Path(directory)
         self.port = port
         self.cv = threading.Condition()
-        self.history = deque(maxlen=480)
+        self.history = deque(maxlen=1440)
+        # Keep change times independently of the rolling thumbnail buffer.
+        self.pixel_changes = []
         self.latest = self.anchor = self.error = None
-        self.last_change = self.origin = None
+        self.last_change = self.last_pixel_change = self.origin = None
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -183,7 +208,12 @@ class EmulatorVideo:
                             if self.anchor is None or changed(self.anchor, thumb):
                                 self.anchor = thumb
                                 self.last_change = now
-                            self.history.append((now, region_image(rgb)))
+                            if self.latest is None or not np.array_equal(
+                                self.latest[1], rgb
+                            ):
+                                self.last_pixel_change = now
+                                self.pixel_changes.append(now - self.origin)
+                            retain_frame(self.history, now, region_image(rgb))
                             self.latest = (now, rgb, thumb)
                             self.cv.notify_all()
                         if pts > last:
@@ -222,6 +252,10 @@ class EmulatorVideo:
 class VideoSession(AndroidWorldSession):
     """Use with sample_trajectory or sample_group and a fresh recording path."""
 
+    experimental_recheck = False
+    requires_tree_digests = True
+    requires_initial_file = False
+
     def __init__(
         self,
         env,
@@ -247,17 +281,27 @@ class VideoSession(AndroidWorldSession):
         self.dispatch = None
         self.requests = 0
         self._check_forests = []
+        self._regional_reads = []
         self._touches = {}
         self.request_start = self.reply_time = None
 
     def __enter__(self):
-        import fcntl
-
         try:
             # Cooperating local collectors share a per-emulator advisory lock.
             path = Path(tempfile.gettempdir()) / f"android-world-{self.video.port}.lock"
             self._lease = path.open("a")
-            fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.name == "nt":
+                import msvcrt
+
+                self._lease.seek(0)
+                try:
+                    msvcrt.locking(self._lease.fileno(), msvcrt.LK_NBLCK, 1)
+                except PermissionError as exc:
+                    raise BlockingIOError("Emulator already leased") from exc
+            else:
+                import fcntl
+
+                fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.video.start()
             self.log("record_start", host_ns=time.time_ns(), pts_origin=0)
         except Exception:
@@ -302,20 +346,21 @@ class VideoSession(AndroidWorldSession):
         end = time.monotonic()
         if phase == "pre_dispatch" and self.request_start is not None:
             self._check_forests.append(state.forest)
+            if self.experimental_recheck:
+                self._regional_reads.append(state.pixels.copy())
         pts = self.video.latest[0] - self.video.origin
-        name = f"tree-{time.monotonic_ns()}.json"
-        (self.video.directory / name).write_text(
-            json.dumps(
-                MessageToDict(state.forest, preserving_proto_field_name=True),
-                ensure_ascii=False,
-            ),
-            encoding="utf8",
-        )
+        name = f"tree-{time.monotonic_ns()}-{uuid.uuid4().hex}.json"
+        payload = json.dumps(
+            MessageToDict(state.forest, preserving_proto_field_name=True),
+            ensure_ascii=False,
+        ).encode()
+        (self.video.directory / name).write_bytes(payload)
         self.last_tree = name
         self.log(
             "tree",
             phase=phase,
             path=name,
+            sha256=digest(payload),
             begin=begin - self.video.origin,
             end=end - self.video.origin,
             video_pts=pts,
@@ -326,16 +371,20 @@ class VideoSession(AndroidWorldSession):
         begin = time.monotonic()
         return self.capture_state(super()._observe(), begin, "observe")
 
+    def verify_start(self):
+        """Cold devices recheck external conditions before a first-step request."""
+
     def request_frame(self, png, prompt, frames=None):
         self.video.check()
         if self._pending or self._armed is not None:
             raise RuntimeError("Unconfirmed action")
         self._check_forests.clear()
+        self._regional_reads.clear()
         self.request_start = time.monotonic()
         self.reply_time = None
         n = self.requests
         (self.video.directory / f"{n:02}.png").write_bytes(png)
-        (self.video.directory / f"{n:02}.txt").write_text(prompt, encoding="utf8")
+        (self.video.directory / f"{n:02}.txt").write_bytes(prompt.encode("utf8"))
         if frames is None and not self.records:
             # Manual replay scripts have no training path.
             self.log("request", frame=n)
@@ -387,31 +436,38 @@ class VideoSession(AndroidWorldSession):
         Image.fromarray(state.pixels).save(self.video.directory / name)
         return {"tree": self.last_tree, "image": name}
 
-    def check_repeat(self, action, state):
-        """Veto an already dispatched control, including replans and recovered taps."""
-        if action.type not in TOUCH:
-            return None
-        owner = owner_at(state.forest, action)
-        if owner is None:
-            return None
-        prior = previous_touch(self._touches, owner)
-        if prior is not None:
-            self.exclusions.add("repeat_touch")
-            self.log(
-                "repeat_blocked",
-                frame=self.requests - 1,
-                prior=prior,
-                action=action.as_dict(),
-                owner=asdict(owner),
-            )
-            raise RuntimeError(f"Repeated control from frame {prior}")
-        return owner
+    def _execute_action(self, action):
+        if action.action_type != "open_app" or not self.requires_initial_file:
+            return super()._execute_action(action)
+        from android_world.env import adb_utils
+
+        adb_utils.start_activity(
+            self.records[-1]["component"], [], self.env.controller, timeout_sec=30
+        )
 
     def prepare(self, action, before):
         record = self.records[-1]
         if self._pending or "action" in record:
             raise RuntimeError("Decision already consumed")
-        owner = self.check_repeat(action, before)
+        if action.type == "open_app" and self.requires_initial_file:
+            from .device_evidence import launch_activity
+
+            params = self.task.params
+            bound = str(params.get("app", "")).casefold() == action.app_name.casefold()
+            component = launch_activity(
+                action.app_name, params.get("package") if bound else None
+            )
+            if not component or (
+                bound and getattr(self.task, "available", None) is False
+            ):
+                self.log(
+                    "launch_unresolved", frame=self.requests - 1, app=action.app_name
+                )
+                raise RuntimeError(
+                    "No verified application component for requested app"
+                )
+            record["component"] = component
+        owner = owner_at(before.forest, action)
         if action.type in TOUCH and not owner:
             raise RuntimeError("Unresolved control at dispatch")
         if owner:
@@ -465,10 +521,16 @@ class VideoSession(AndroidWorldSession):
             if mutations >= budget:
                 raise RuntimeError("Unexpected additional ADB actuation")
         if entry["actuation"] and not mutations:
-            self.video.check()
-            if not np.array_equal(self.video.latest[1], self._validated.pixels):
-                raise RuntimeError("Display changed before ADB handoff")
-            self.dispatch = time.monotonic()
+            # Preserve intervening changes even when the display returned to
+            # the validated pixels. This witness is for training admission only.
+            with self.video.cv:
+                self.video.check()
+                if not np.array_equal(self.video.latest[1], self._validated.pixels):
+                    raise RuntimeError("Display changed before ADB handoff")
+                stamp = self.video.last_pixel_change
+                if stamp is not None:
+                    entry["last_pixel_change"] = stamp - self.video.origin
+                self.dispatch = time.monotonic()
         calls.append(entry)
         entry["sent"] = time.monotonic() - self.video.origin
         try:
@@ -489,12 +551,16 @@ class VideoSession(AndroidWorldSession):
             raise RuntimeError("Missing or mismatched dispatch permit")
         record = self.records[-1]
         if armed.type in TOUCH:
-            owner = self.check_repeat(armed, self._validated)
+            owner = owner_at(self._validated.forest, armed)
             if not owner or asdict(owner) != record["owner"]:
                 raise RuntimeError("Control changed after validation")
+            # A new decision can intentionally target the same control. Record
+            # the overlap for audit, but enforce exactly-once per decision.
+            prior = previous_touch(self._touches, owner)
             self._touches[self.requests - 1] = owner
             self.log(
                 "touch_claim",
+                prior=prior,
                 frame=self.requests - 1,
                 owner=record["owner"],
                 tree=record["pre"]["tree"],
@@ -528,19 +594,169 @@ class VideoSession(AndroidWorldSession):
             if "receipt" not in record:
                 self.log("dispatch_unknown", action_id=action_id)
 
+    def _consume_reply(self):
+        """Both recovery modes get at most one attempt before dispatch."""
+        started, self.request_start = self.request_start, None
+        if (
+            started is not None
+            and self.dispatch is not None
+            and self.dispatch >= started
+        ):
+            return None, None
+        return started, self.reply_time
+
+    def recover_undispatched(self, size, expected, action, error, budget):
+        """Route a stale decision to the one applicable mode, without dispatching."""
+        from .sampling import ControlMismatch, PixelMismatch
+
+        self.log("stale", frame=self.requests - 1, reason=str(error))
+        if not budget:
+            return None
+        if self.requires_initial_file:
+            if not (
+                self.experimental_recheck
+                and action.type == "click"
+                and isinstance(error, (ControlMismatch, PixelMismatch))
+            ):
+                return None
+            live = self.recheck_experimental_tap(size, expected, action)
+            checks = len(self._check_forests) + 1
+        elif isinstance(error, PixelMismatch):
+            live = self.recover_click(size, expected, action)
+            checks = budget + 2
+        else:
+            return None
+        return (live, checks) if live is not None else None
+
+    def _recovery_reads(self, size):
+        from .sampling import _live_state
+
+        yield _live_state(self, size)
+        time.sleep(0.16)
+        yield _live_state(self, size)
+
+    def _finish_recovery(self, state, *, experimental=False, **data):
+        self.recovered = True
+        if experimental:
+            self.exclusions.add("experimental_recheck")
+        self.log(
+            "regional_recheck" if experimental else "recovered",
+            frame=self.requests - 1,
+            **data,
+        )
+        return state
+
+    def recheck_experimental_tap(self, size, expected, action):
+        """Revalidate one undispatched proposal on a disposable experiment device."""
+        from .regional import tap_region, tap_veto
+        from .sampling import same_observation
+
+        video = self.video
+        started, reply = self._consume_reply()
+
+        def reject(reason):
+            self.log("regional_rejected", frame=self.requests - 1, reason=reason)
+
+        if (
+            started is None
+            or reply is None
+            or not self._regional_reads
+            or self._pending
+            or self._armed is not None
+            or self._sending is not None
+            or "action_id" in self.records[-1]
+        ):
+            return reject("missing_or_consumed")
+        confirmed = frozenset(
+            i
+            for i, r in enumerate(self.records[:-1])
+            if r.get("action_id") == r.get("observation_id")
+            and r.get("action_id")
+            and "receipt" in r
+            and r.get("post")
+            and r.get("effect")
+        )
+        veto = tap_veto(
+            expected.forest,
+            action,
+            self._touches,
+            tuple(r.get("request_id") for r in self.records),
+            confirmed,
+        )
+        if veto:
+            return reject(veto)
+        selected = video.origin + self.selected["pts"]
+        if not selected <= started <= reply or time.monotonic() > reply + 3.5:
+            return reject("timing")
+        region = tap_region(expected.forest, self._check_forests, action, size)
+        if region is None:
+            return reject("controls")
+        reasons = [region.compare(expected.pixels, rgb) for rgb in self._regional_reads]
+        if not set(reasons) <= {"same", "passive", "transient"} or set(reasons) == {
+            "same"
+        }:
+            return reject("unexplained_change")
+        # Never dispatch on a persistent scroll indicator, even outside the tap.
+        pair = []
+        for i, state in enumerate(self._recovery_reads(size)):
+            with video.cv:
+                video.check()
+                aligned = np.array_equal(video.latest[1], state.pixels)
+            match = region.compare(expected.pixels, state.pixels)
+            same_tree = state.forest == self._check_forests[0]
+            self.log(
+                "regional_read",
+                frame=self.requests - 1,
+                aligned=aligned,
+                same_tree=same_tree,
+                pixels=match,
+                **self.snapshot(state, f"regional-{i}"),
+            )
+            if not same_tree or match not in ("same", "passive"):
+                return reject("changed_on_probe")
+            if not aligned:
+                return reject("stream_device_mismatch")
+            pair.append(state)
+        if not same_observation(*pair):
+            return reject("unstable")
+        with video.cv:
+            video.check()
+            history = list(video.history)
+        if (
+            not history
+            or history[0][0] > selected + 1e-6
+            or not any(abs(t - selected) <= 1e-6 for t, _ in history)
+        ):
+            return reject("history_gap")
+        ref = region_image(expected.pixels)
+        if any(
+            region.compare(ref, img) not in ("same", "transient", "passive")
+            for t, img in history
+            if t >= selected - 1e-6
+        ):
+            return reject("video_conflict")
+        with video.cv:
+            video.check()
+            if (
+                video.latest[0] != history[-1][0]
+                or time.monotonic() > reply + 3.5
+                or not np.array_equal(video.latest[1], state.pixels)
+            ):
+                return reject("stream_advanced_or_timeout")
+        return self._finish_recovery(
+            state,
+            experimental=True,
+            changes=reasons,
+            passive=region.passive,
+            transient=region.transient,
+        )
+
     def recover_click(self, size, expected, action):
         """One bounded attempt, only after a pre-dispatch pixel rejection."""
-        from .sampling import _live_state, same_windows
 
-        started, reply = self.request_start, self.reply_time
-        self.request_start = None
+        started, reply = self._consume_reply()
         target = tap(action, size)
-        if (
-            not target
-            or started is None
-            or reply is None
-            or (self.dispatch is not None and self.dispatch >= started)
-        ):
+        if not target or started is None or reply is None:
             return None
         xy = point(target)
         rule = Rule()
@@ -582,15 +798,8 @@ class VideoSession(AndroidWorldSession):
                 if video.history[-1][0] > reply and now >= reply + rule.verify:
                     break
                 video.cv.wait(min(0.1, limit - now))
-        for i in range(2):
-            if i:
-                time.sleep(0.16)
-            state = _live_state(self, size)
-            if (
-                not same_windows(state, expected)
-                or not same_context(state, expected)
-                or state.ui_elements != expected.ui_elements
-            ):
+        for state in self._recovery_reads(size):
+            if not same_controls(state, expected):
                 return reject("controls_changed")
             if resolve_click(state.forest, action.x, action.y) != owner:
                 return reject("target_changed")
@@ -627,17 +836,16 @@ class VideoSession(AndroidWorldSession):
             return reject("video_change_or_gap")
         if not np.array_equal(history[-1][1], current):
             return reject("stream_device_mismatch")
-        self.log(
-            "recovered", frame=self.requests - 1, pts=history[-1][0] - video.origin
-        )
-        return state
+        return self._finish_recovery(state, pts=history[-1][0] - video.origin)
 
     def check_terminal_video(self, expected):
         with self.video.cv:
             self.video.check()
-            if self.video.last_change > self.video.origin + self.selected[
-                "verified"
-            ] or not np.array_equal(self.video.latest[1], expected.pixels):
+            if max(
+                self.video.last_change, self.video.last_pixel_change or 0
+            ) > self.video.origin + self.selected["verified"] or not np.array_equal(
+                self.video.latest[1], expected.pixels
+            ):
                 raise RuntimeError("Display changed during terminal verification")
 
     def stable_score(self, expected, size):
@@ -692,7 +900,11 @@ class VideoSession(AndroidWorldSession):
         baseline = thumbnail(before.pixels) if before is not None else None
         target = tap(action, size) if before is not None else None
         rule = Rule(guard=self.selection.action_guard, quiet=self.selection.quiet)
-        deadline = time.monotonic() + 12
+        # Only post-action observation may wait longer. Never extend a reply lease.
+        budget, quiet = self.selection.observation_limits(before is not None)
+        deadline = time.monotonic() + budget
+        window_sample = None
+        window_since = None
         while time.monotonic() < deadline:
             with video.cv:
                 video.check()
@@ -700,6 +912,17 @@ class VideoSession(AndroidWorldSession):
                 responded = baseline is None or changed(baseline, thumb)
                 ready = self.selection.ready_at(start, video.last_change, responded)
                 now = time.monotonic()
+                # A fading scrollbar or late spinner can survive the thumbnail
+                # heuristic. Wait before inference, never rewrite the input.
+                if video.last_pixel_change is not None:
+                    stable_at = video.last_pixel_change + quiet
+                    if window_since is not None:
+                        stable_at = max(
+                            stable_at, window_since + self.selection.window_guard
+                        )
+                    if now < stable_at:
+                        video.cv.wait(min(stable_at - now, deadline - now))
+                        continue
                 if target:
                     history = list(video.history)
                     if not history or history[0][0] > start - rule.lookback:
@@ -733,7 +956,21 @@ class VideoSession(AndroidWorldSession):
                 ):
                     time.sleep(0.16)
                     continue
+                # New windows often continue drawing after both the first
+                # screenshot and the accessibility tree appear ready.
+                if before is not None and not same_windows(before, state):
+                    if window_sample is None or not same_context(window_sample, state):
+                        window_sample = state
+                        window_since = time.monotonic()
+                        continue
+                else:
+                    window_sample = window_since = None
                 first_tree = self.last_tree
+                first_state = (
+                    replace(state, pixels=state.pixels.copy())
+                    if before is not None
+                    else None
+                )
                 effect = self._probe(policy, action, before, state)
                 if before is not None and policy.effect is not None and effect is None:
                     time.sleep(0.16)
@@ -746,21 +983,24 @@ class VideoSession(AndroidWorldSession):
                     # A frame held from before actuation is not evidence of change.
                     time.sleep(0.12)
                     continue
+                # Only a confirmed first effect within budget may finish its
+                # second read late. Never start another candidate in grace time.
+                if time.monotonic() > deadline:
+                    break
+                pair_deadline = deadline + (
+                    3 if effect and effect.verdict == "changed" else 0
+                )
                 # Accessibility may still describe the departing activity.
                 time.sleep(0.16)
                 latest = self.refresh()
                 _validate(latest, size)
-                if (
-                    not same_windows(state, latest)
-                    or not same_context(state, latest)
-                    or (policy.ready is not None and not policy.ready(latest))
-                    or state.ui_elements != latest.ui_elements
-                    or not np.array_equal(rgb, latest.pixels)
+                if not same_controls(state, latest, policy.ready) or not np.array_equal(
+                    rgb, latest.pixels
                 ):
                     continue
                 if (
                     self._probe(policy, action, before, latest) != effect
-                    or time.monotonic() > deadline
+                    or time.monotonic() > pair_deadline
                 ):
                     continue
                 state = latest
@@ -769,6 +1009,10 @@ class VideoSession(AndroidWorldSession):
                     if (
                         not np.array_equal(video.latest[1], rgb)
                         or video.last_change > ts
+                        or (
+                            video.last_pixel_change is not None
+                            and video.last_pixel_change > ts
+                        )
                         or (
                             target
                             and any(
@@ -781,18 +1025,22 @@ class VideoSession(AndroidWorldSession):
                         )
                     ):
                         continue
+                    last_pixels = video.last_pixel_change
+                    verified = time.monotonic()
                 self._state = replace(state, pixels=rgb)
                 self.selected = {
                     "pts": ts - video.origin,
                     "tree": self.last_tree,
                     "first_tree": first_tree,
                     "held": ts < start,
-                    "verified": time.monotonic() - video.origin,
+                    "verified": verified - video.origin,
                 }
                 if before is not None and self.records:
                     record = self.records[-1]
                     record["post"] = dict(
-                        self.selected, image=self.snapshot(state, "post")["image"]
+                        self.selected,
+                        first_image=self.snapshot(first_state, "first-post")["image"],
+                        image=self.snapshot(state, "post")["image"],
                     )
                     if effect:
                         record["effect"] = {
@@ -800,7 +1048,19 @@ class VideoSession(AndroidWorldSession):
                             "evidence": effect.evidence,
                         }
                     self._pending = False
-                self.log("selected", **self.selected)
+                self.log(
+                    "selected",
+                    **self.selected,
+                    quiet_required=quiet,
+                    window_seconds=verified - window_since
+                    if window_since is not None
+                    else None,
+                    quiet_seconds=verified - last_pixels
+                    if last_pixels is not None
+                    else None,
+                )
                 return self._state
             time.sleep(0.08)
-        raise RuntimeError("No verified stable video frame within 12 seconds")
+        raise RuntimeError(
+            "No stable frame confirmed within the search and bounded second read"
+        )

@@ -27,6 +27,7 @@ import numpy as np
 
 from .admission import digest, encode, file_digest
 from .launcher import emulator
+from .start_conditions import StartConditions
 from .video import VideoSession
 
 
@@ -134,6 +135,7 @@ class ColdVideoSession(VideoSession):
         probe: Callable,
         console_port: int,
         grpc_port: int,
+        snapshot_home: Path | None = None,
     ):
         from android_world.env import env_launcher
 
@@ -151,7 +153,7 @@ class ColdVideoSession(VideoSession):
             self.resources.callback(np.random.set_state, np.random.get_state())
             random.seed(seed)
             np.random.seed(seed)
-            home = Path(
+            home = snapshot_home or Path(
                 self.resources.enter_context(
                     tempfile.TemporaryDirectory(prefix="aw-clone-")
                 )
@@ -160,19 +162,48 @@ class ColdVideoSession(VideoSession):
             task = task_factory()
             ports = {"console_port": console_port, "grpc_port": grpc_port}
             adb = self.resources.enter_context(
-                emulator(avd=source.stem, avd_home=home, timeout=240, **ports)
+                emulator(
+                    avd=source.stem,
+                    avd_home=home,
+                    timeout=240,
+                    snapshot="create" if snapshot_home else None,
+                    **ports,
+                )
             )
             env = env_launcher.load_and_setup_env(adb_path=adb, **ports)
+            self.conditions = StartConditions(adb, console_port, self.log)
+
+            def checked_probe(session):
+                witness = probe(session)
+                if (
+                    not isinstance(witness, dict)
+                    or not witness
+                    or "start_conditions" in witness
+                ):
+                    raise ValueError("Invalid task reset witness")
+                return {
+                    **witness,
+                    "start_conditions": self.conditions.verify("witness"),
+                }
+
             super().__init__(
                 env,
                 task,
                 directory=directory,
                 grpc_port=grpc_port,
-                fingerprint=lambda s: fingerprint(s, image, seed, probe),
+                fingerprint=lambda s: fingerprint(s, image, seed, checked_probe),
             )
         except BaseException:
             self.resources.close()
             raise
+
+    def _initialize_task(self):
+        self.conditions.prepare(self.env, self.task)
+        super()._initialize_task()
+        self.conditions.verify("initialized")
+
+    def verify_start(self):
+        self.conditions.verify("request")
 
     def close(self) -> None:
         try:

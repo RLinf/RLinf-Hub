@@ -47,15 +47,17 @@ class GroupResult:
     reward_variance: float | None = None
 
     requested_size: int | None = None
+    replaced: tuple[tuple[int, TrajectoryResult], ...] = ()
 
     @property
     def exclusions(self) -> tuple[str, ...]:
         issues = {reason for ep in self.episodes for reason in ep.exclusions}
         if self.status != "contrast":
             issues.add(self.status)
+        rewards = {ep.reward for ep in self.episodes}
         if self.requested_size != len(self.episodes) or len(self.episodes) < 2:
             issues.add("incomplete_group")
-        if len({ep.reward for ep in self.episodes}) < 2:
+        elif None not in rewards and len(rewards) == 1:
             issues.add("no_advantage")
         audits = [ep.admission for ep in self.episodes if ep.admission]
         if len({a.cohort for a in audits}) > 1:
@@ -124,6 +126,35 @@ class GroupResult:
         }
 
 
+def replaceable(ep: TrajectoryResult) -> bool:
+    """Never infer contamination from missing reward, error text or model outcome."""
+    if (
+        ep.reward is not None
+        or ep.discarded
+        or ep.admission
+        or ep.termination
+        or not ep.steps
+    ):
+        return False
+    last = ep.steps[-1]
+    if ep.environment_fault == "start_drift":
+        return (
+            ep.status == "different_start_error"
+            and ep.label == "inconsistent_start"
+            and len(ep.steps) == 1
+            and last.output is None
+        )
+    return (
+        ep.environment_fault == "undispatched_pixel_drift"
+        and ep.status == "dispatch_error"
+        and ep.label == "sampling_drift"
+        and last.output is not None
+        and last.action is not None
+        and last.transition is None
+        and bool(last.stale_reason)
+    )
+
+
 def sample_group(
     make_session: Callable[[], AndroidWorldSession],
     infer: InferenceBackend,
@@ -136,21 +167,29 @@ def sample_group(
     allowed_apps: tuple[str, ...] = (),
     scenario: Scenario = "available",
     verify: Verifier | None = None,
+    continue_after_failure: bool = False,
+    replacement: Callable[[int], AndroidWorldSession] | None = None,
 ) -> GroupResult:
-    """Compare one fixed group without replacing failed or low-reward episodes.
+    """Compare a fixed group. Only explicit environment faults permit one replacement.
 
     The factory must recreate the same task parameters and hidden device state.
     The factory owns partial resources until it returns a session. Only the
     initial prompt, controls and screenshot can be checked here.
+    Share request IDs and the same start reference across every attempt.
+    An unresolved replacement still disqualifies the group.
     """
     if type(group_size) is not int or group_size < 2:
         raise ValueError("Comparisons require at least two episodes")
+    if type(continue_after_failure) is not bool:
+        raise ValueError("Expected a boolean continuation policy")
     episodes = []
-    rewards = []
+    start = failure = None
     seen = set()
-    for _ in range(group_size):
+    replaced = []
+
+    def attempt(factory):
         try:
-            session = make_session()
+            session = factory()
         except (
             OSError,
             ValueError,
@@ -159,38 +198,51 @@ def sample_group(
             AndroidEnvError,
             subprocess.SubprocessError,
         ) as exc:
-            episodes.append(
-                TrajectoryResult(
-                    "session_error", scenario, (), detail=f"{type(exc).__name__}: {exc}"
-                )
+            result = TrajectoryResult(
+                "session_error", scenario, (), detail=f"{type(exc).__name__}: {exc}"
             )
-            return GroupResult("unscored", tuple(episodes), requested_size=group_size)
-        result = sample_trajectory(
-            session,
-            infer,
-            max_steps=max_steps,
-            codec=codec,
-            policy=policy,
-            constrained=constrained,
-            allowed_apps=allowed_apps,
-            scenario=scenario,
-            verify=verify,
-            seen_request_ids=seen,
-            expected_start=episodes[0].steps[0] if episodes else None,
-        )
+        else:
+            result = sample_trajectory(
+                session,
+                infer,
+                max_steps=max_steps,
+                codec=codec,
+                policy=policy,
+                constrained=constrained,
+                allowed_apps=allowed_apps,
+                scenario=scenario,
+                verify=verify,
+                seen_request_ids=seen,
+                expected_start=start,
+            )
+        return result
+
+    for position in range(1, group_size + 1):
+        result = attempt(make_session)
+        if start is None and result.steps:
+            start = result.steps[0]
+        if replacement is not None and replaceable(result):
+            replaced.append((position, result))
+            result = attempt(lambda position=position: replacement(position))
         episodes.append(result)
-        if result.status == "duplicate_response_error":
-            return GroupResult(
-                "duplicate_response", tuple(episodes), requested_size=group_size
-            )
-        if result.status == "different_start_error":
-            return GroupResult(
-                "different_start", tuple(episodes), requested_size=group_size
-            )
-        if result.reward is None:
-            return GroupResult("unscored", tuple(episodes), requested_size=group_size)
-        rewards.append(result.reward)
-    variance = pvariance(rewards)
+        if result.status in ("duplicate_response_error", "different_start_error"):
+            failure = failure or result.status.removesuffix("_error")
+        elif result.reward is None:
+            failure = failure or "unscored"
+        if failure and not continue_after_failure and replacement is None:
+            break
+    if failure:
+        return GroupResult(
+            failure,
+            tuple(episodes),
+            requested_size=group_size,
+            replaced=tuple(replaced),
+        )
+    variance = pvariance([result.reward for result in episodes])
     return GroupResult(
-        "contrast" if variance else "uniform", tuple(episodes), variance, group_size
+        "contrast" if variance else "uniform",
+        tuple(episodes),
+        variance,
+        group_size,
+        tuple(replaced),
     )

@@ -21,8 +21,10 @@ from itertools import count
 
 import numpy as np
 import pytest
+
 from android_world_adapter.admission import (
     Effect,
+    check_evidence,
     claim,
     digest,
     encode,
@@ -30,11 +32,14 @@ from android_world_adapter.admission import (
     input_record,
     protocol,
 )
-from android_world_adapter.groups import sample_group
+from android_world_adapter.groups import GroupResult, sample_group
 from android_world_adapter.sampling import Action, ModelOutput, StaleObservation
-from android_world_adapter.trajectory import ObservationPolicy, sample_trajectory
+from android_world_adapter.trajectory import (
+    ObservationPolicy,
+    TrajectoryResult,
+    sample_trajectory,
+)
 from android_world_adapter.video import Selection, VideoSession, region_image, thumbnail
-
 from tests.test_session import WifiDevice, WifiTask
 from tests.test_video_recovery import make_tree
 
@@ -57,6 +62,10 @@ class Device(WifiDevice):
 
     def execute_action(self, action):
         super().execute_action(action)
+        # The synthetic video must advance past dispatch even on coarse clocks.
+        stamp = time.monotonic()
+        while time.monotonic() == stamp:
+            time.sleep(0.001)
         self.publish()
 
 
@@ -65,13 +74,19 @@ def session(path):
     device.logical_screen_size = (216, 480)
     task = WifiTask()
     task.goal = "Enable switch"
+
+    def fingerprint(_):
+        data = encode({"fixture": "wifi", "seed": 9})
+        (path / "initial.json").write_bytes(data)
+        return digest(data)
+
     s = VideoSession(
         device,
         task,
         directory=path,
         grpc_port=0,
-        fingerprint=lambda _: "fixture-seed-9",
-        selection=Selection(0.001, 0.002, 0.003),
+        fingerprint=fingerprint,
+        selection=Selection(0.001, 0.002, 0.003, pixel_quiet=0.003, window_guard=0.01),
     )
     v = s.video
 
@@ -80,7 +95,7 @@ def session(path):
         rgb = device.get_state().pixels
         v.history.append((stamp, region_image(rgb)))
         v.latest = stamp, rgb, thumbnail(rgb)
-        v.last_change = stamp
+        v.last_change = v.last_pixel_change = stamp
 
     def start():
         path.mkdir()
@@ -96,6 +111,7 @@ def session(path):
             return
         with av.open(str(path / "screen.mp4"), "w") as mux:
             stream = mux.add_stream("libx264", rate=15)
+            stream.options = {"tune": "zerolatency", "preset": "ultrafast"}
             stream.width, stream.height = 216, 480
             unit = Fraction(1, 1000000)
             stream.codec_context.time_base = unit
@@ -167,6 +183,53 @@ def test_export_complete_group_only(tmp_path):
     export_group(group, tmp_path / "group.json")
     assert len(json.loads((tmp_path / "group.json").read_text())["members"]) == 2
     a, b = group.episodes
+    root = a.admission.directory
+    manifest = json.loads((root / "episode.json").read_bytes())
+    events = [
+        json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()
+    ]
+    record = manifest["records"][0]
+    files = manifest["files"]
+    post = record["post"]
+    assert check_evidence(events, record, 0, files)
+    # A different PTS in the same recording is still the wrong observation.
+    assert record["selected"]["pts"] != post["pts"]
+    for source, other in ((record["selected"], post), (post, record["selected"])):
+        moved = [
+            dict(e, pts=other["pts"])
+            if e["event"] == "selected" and e["tree"] == source["tree"]
+            else e
+            for e in events
+        ]
+        assert not check_evidence(moved, record, 0, files)
+    assert all(
+        e["quiet_seconds"] >= e["quiet_required"]
+        for e in events
+        if e["event"] == "selected"
+    )
+    # A duplicate tree, a backdated probe or a rewritten coordinate must not pass.
+    tree = next(e for e in events if e["event"] == "tree")
+    assert not check_evidence(events + [tree], record, 0, files)
+    early = [dict(e, t=0) if e["event"] == "effect_read" else e for e in events]
+    assert not check_evidence(early, record, 0, files)
+    late = [
+        dict(e, t=post["verified"] + 1) if e["event"] == "receipt" else e
+        for e in events
+    ]
+    assert not check_evidence(late, record, 0, files)
+    for field in ("text", "request_id", "proposed", "observation_id"):
+        assert not check_evidence(events, dict(record, **{field: "wrong"}), 0, files)
+    assert not check_evidence(events, dict(record, training_trace={}), 0, files)
+    changed = dict(record, action=dict(record["action"], x=76))
+    assert not check_evidence(events, changed, 0, files)
+    corrupt = dict(files, **{post["first_image"]: "changed"})
+    assert not check_evidence(events, record, 0, corrupt)
+    for first in (None, post["image"], "missing.png", record["pre"]["image"]):
+        bad = dict(record, post=dict(post, first_image=first))
+        assert not check_evidence(events, bad, 0, files)
+    assert (root / post["first_image"]).read_bytes() == (
+        root / post["image"]
+    ).read_bytes()
     assert not replace(group, requested_size=3).trainable
     assert not replace(group, episodes=(a, a)).trainable
     assert not replace(
@@ -183,6 +246,9 @@ def test_export_complete_group_only(tmp_path):
             export_group(
                 replace(group, episodes=(excluded, b)), tmp_path / "excluded.json"
             )
+    swapped = replace(a, admission=replace(a.admission, episode_id="other"))
+    with pytest.raises(ValueError, match="admission mismatch"):
+        export_group(replace(group, episodes=(swapped, b)), tmp_path / "swapped.json")
     (a.admission.directory / "00.png").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Artifact"):
         export_group(group, tmp_path / "excluded.json")
@@ -357,3 +423,200 @@ def test_missing_pts_and_corrupt_recording(tmp_path):
     )
     (p / "screen.mp4").write_bytes(b"invalid")
     assert not recording_covers(p / "screen.mp4", events)
+
+
+@pytest.mark.parametrize(
+    "flag", ["rewritten_reply", "missing_provenance", "declared_recovery"]
+)
+def test_only_evidence_backed_clean_samples_can_train(tmp_path, flag):
+    s = session(tmp_path / flag)
+    if flag == "missing_provenance":
+        s.fingerprint = lambda session: "unbacked-fingerprint"
+    elif flag == "declared_recovery":
+        s.recovered = True
+    else:
+        original = s.log
+
+        def tamper(kind, **fields):
+            if kind == "reply":
+                fields["text"] = '{"type":"unavailable"}'
+            original(kind, **fields)
+
+        s.log = tamper
+    result = sample_trajectory(
+        s,
+        lambda image, prompt: output(image, prompt, '{"type":"completed"}', 1),
+        max_steps=1,
+        verify=lambda *_: "miss",
+    )
+    assert not result.trainable
+    if flag == "rewritten_reply":
+        assert result.status == "audit_error" and result.reward is None
+    else:
+        assert result.reward == 0
+        assert (
+            "missing_initial_file" if flag == "missing_provenance" else "recovered"
+        ) in result.exclusions
+
+
+def test_new_window_guard_applies_before_publishing_to_model(tmp_path):
+    s = session(tmp_path / "new-window")
+    original = s.env.get_state
+
+    def read(*args, **kwargs):
+        state = original(*args, **kwargs)
+        if s.env.wifi:
+            window = state.forest.windows[0]
+            window.id = 9
+            for node in window.tree.nodes:
+                node.window_id = 9
+        return state
+
+    s.env.get_state = read
+    result = sample_trajectory(
+        s,
+        lambda image, prompt: output(
+            image, prompt, '{"type":"click","x":75,"y":101}', 1
+        ),
+        max_steps=1,
+        verify=lambda *_: "completed",
+        policy=ObservationPolicy(effect=lambda *_: Effect("changed", "device")),
+    )
+    events = [
+        json.loads(line)
+        for line in (s.video.directory / "events.jsonl").read_bytes().splitlines()
+    ]
+    selected = [e for e in events if e["event"] == "selected"]
+    assert selected[-1]["window_seconds"] >= s.selection.window_guard, result.detail
+    assert selected[-1]["quiet_seconds"] >= s.selection.pixel_quiet
+    assert s.env.taps == [(75, 101)]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"pixel_quiet": 0},
+        {"pixel_quiet": 3, "window_guard": 1},
+        {"search_timeout": float("nan")},
+        {"window_guard": 30, "search_timeout": 30},
+    ],
+)
+def test_invalid_sampling_budgets(kwargs):
+    with pytest.raises(ValueError):
+        Selection(**kwargs)
+
+
+@pytest.mark.parametrize("change", ["input", "native", "drop_hash", "drop_selection"])
+def test_capture_must_survive_until_sealing(tmp_path, change):
+    s = session(tmp_path / change)
+    log = s.log
+
+    def corrupt(kind, **fields):
+        if kind == "tree":
+            path = s.video.directory / fields["path"]
+            assert digest(path.read_bytes()) == fields["sha256"]
+            if change == "drop_hash":
+                del fields["sha256"]
+        if kind == "selected" and change == "drop_selection":
+            return
+        if kind == "selected" and change == "input":
+            # Even a semantically equivalent rewrite breaks capture identity.
+            path = s.video.directory / fields["first_tree"]
+            path.write_bytes(path.read_bytes() + b" ")
+        if kind == "native_read" and change == "native":
+            (s.video.directory / fields["tree"]).write_bytes(b"{}")
+        log(kind, **fields)
+
+    s.log = corrupt
+    result = sample_trajectory(
+        s,
+        lambda png, prompt: output(png, prompt, '{"type":"completed"}', 1),
+        max_steps=1,
+        verify=lambda *_: "miss",
+    )
+    assert result.status == "audit_error" and result.label == "unverified_evidence"
+    assert result.reward is None and not result.trainable
+    assert "incomplete_evidence" in result.detail
+
+
+@pytest.mark.parametrize(
+    "rewards,expected",
+    [((None, None), False), ((None, 0), False), ((0,), False), ((0, 0), True)],
+)
+def test_only_complete_scored_groups_can_be_uniform(rewards, expected):
+    episodes = tuple(
+        TrajectoryResult(
+            "scored" if r is not None else "unscored", "available", (), reward=r
+        )
+        for r in rewards
+    )
+    group = GroupResult("contrast", episodes, requested_size=2)
+    assert ("no_advantage" in group.exclusions) is expected
+    assert not group.trainable
+
+
+def test_historical_selection_reuses_live_control_comparison(tmp_path):
+    from google.protobuf.json_format import MessageToJson
+
+    from android_world_adapter.observations import Evidence
+
+    selected = {"tree": "b", "first_tree": "a", "pts": 0, "held": True, "verified": 4}
+    events = [
+        {"event": "tree", "path": "a", "begin": 0, "end": 1},
+        {"event": "tree", "path": "b", "begin": 2, "end": 3},
+        {"event": "selected", "t": 4, **selected},
+    ]
+    evidence = Evidence(events)
+    forest = make_tree()
+    first = MessageToJson(forest).encode()
+    (tmp_path / "a").write_bytes(first)
+    # Legacy files can differ on a node that the live control list omits.
+    forest.windows[0].tree.nodes.add(unique_id=123, is_visible_to_user=False)
+    for changed in (False, True):
+        if changed:
+            forest.windows[0].tree.nodes[2].text = "another target"
+        last = MessageToJson(forest).encode()
+        (tmp_path / "b").write_bytes(last)
+        files = {"a": digest(first), "b": digest(last)}
+        assert first != last and evidence.captures_match(files, False)
+        assert not evidence.captures_match(files, True)
+        assert evidence.confirms(selected, files, tmp_path) is not changed
+
+
+def test_export_eight_only_with_full_replacement_evidence(tmp_path):
+    """Synthetic backend. The original slot must never enter the export."""
+    positions = count(1)
+    ids = count(1)
+    replies = iter(
+        ['{"type":"click","x":75,"y":101}', '{"type":"completed"}']
+        + ['{"type":"unavailable"}'] * 7
+    )
+
+    def original():
+        i = next(positions)
+        s = session(tmp_path / str(i))
+        if i == 2:
+            s.env.target = "Other network"
+        return s
+
+    group = sample_group(
+        original,
+        lambda image, prompt: output(image, prompt, next(replies), next(ids)),
+        replacement=lambda i: session(tmp_path / f"{i}-retry"),
+        group_size=8,
+        max_steps=2,
+        policy=ObservationPolicy(effect=lambda *_: Effect("changed", "stable")),
+        verify=lambda s, _: "completed" if s.env.wifi else "miss",
+    )
+    assert [(i, ep.environment_fault) for i, ep in group.replaced] == [
+        (2, "start_drift")
+    ]
+    assert [ep.reward for ep in group.episodes] == [1] + [0] * 7
+    assert group.trainable
+    export_group(group, tmp_path / "export.json")
+    members = json.loads((tmp_path / "export.json").read_text())["members"]
+    assert len(members) == 8
+    assert members[1]["manifest"] == str(tmp_path / "2-retry/episode.json")
+    (tmp_path / "2-retry/initial.json").write_bytes(b"tampered")
+    with pytest.raises(ValueError):
+        export_group(group, tmp_path / "tampered.json")
