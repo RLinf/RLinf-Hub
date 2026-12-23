@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .click_target import contains, index_tree, subtree
+
 if TYPE_CHECKING:
     from .trajectory import Decision
 
@@ -47,29 +49,18 @@ def _canonical(forest):
             return None
         active += w.is_active
         seen.add(w.id)
-        nodes = {n.unique_id: n for n in w.tree.nodes}
-        if not nodes or len(nodes) != len(w.tree.nodes):
+        index = index_tree(w)
+        if index is None:
             return None
-        children = set()
+        nodes, parents = index
+        (root,) = nodes.keys() - parents.keys()
+        # A disconnected cycle has no second root, so check reachability too.
+        if sum(1 for _ in subtree(nodes, root)) != len(nodes):
+            return None
         for node in w.tree.nodes:
             if node.window_id != w.id:
                 return None
             node.ClearField("window_id")
-            for key in node.child_ids:
-                if key not in nodes or key in children:
-                    return None
-                children.add(key)
-        roots = nodes.keys() - children
-        if len(roots) != 1:
-            return None
-        pending = list(roots)
-        reached = 0
-        while pending:
-            reached += 1
-            key = pending.pop()
-            pending.extend(nodes[key].child_ids)
-        if reached != len(nodes):
-            return None
         w.ClearField("id")
     return clone if active == 1 else None
 
@@ -98,21 +89,16 @@ def _ambiguous(forest):
     return False
 
 
-def _contains(obj, x, y):
-    b = obj.bounds_in_screen
-    return b.left <= x < b.right and b.top <= y < b.bottom
-
-
 def _background(forest, x, y):
     """Require a single chain of inert containers, with no hit on a leaf."""
-    windows = [w for w in forest.windows if _contains(w, x, y)]
+    windows = [w for w in forest.windows if contains(w, x, y)]
     if len(windows) != 1 or not windows[0].is_active:
         return False
     nodes = windows[0].tree.nodes
     parents = {child: n.unique_id for n in nodes for child in n.child_ids}
     hits = set()
     for n in nodes:
-        if not n.is_visible_to_user or not _contains(n, x, y):
+        if not n.is_visible_to_user or not contains(n, x, y):
             continue
         if (
             not n.child_ids

@@ -15,18 +15,32 @@
 
 """Index an episode once and bind observations to their original captures."""
 
+import json
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 
 
+def read_events(root: Path) -> list[dict]:
+    """Read the recorder's JSON lines as bytes, independent of the host locale."""
+    return [
+        json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()
+    ]
+
+
 def read_forest(path):
+    return parse_forest(path.read_bytes())
+
+
+def parse_forest(data: bytes):
+    """Decode the same bytes whose hash was checked by the caller."""
     from android_env.proto.a11y.android_accessibility_forest_pb2 import (
         AndroidAccessibilityForest,
     )
     from google.protobuf.json_format import Parse, ParseError
 
     try:
-        return Parse(path.read_bytes(), AndroidAccessibilityForest())
+        return Parse(data, AndroidAccessibilityForest())
     except ParseError as exc:
         raise ValueError("Invalid accessibility tree") from exc
 

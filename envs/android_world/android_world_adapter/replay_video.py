@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .observations import read_events
 from .video import Selection, changed, thumbnail
 
 
@@ -62,9 +63,7 @@ def decode(root):
 def replay(root, policy, offset, frames=None):
     from PIL import Image
 
-    events = [
-        json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()
-    ]
+    events = read_events(root)
     start_event = next(e for e in events if e["event"] == "record_start")
     origin = start_event.get("pts_origin", start_event["t"])
     if frames is None:

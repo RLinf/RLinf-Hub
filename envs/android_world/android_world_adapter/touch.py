@@ -60,25 +60,18 @@ def owner_at(forest: Any, action: Action) -> Owner | None:
     target = resolve_click(forest, action.x, action.y)
     if target is None:
         return None
-    windows = [w for w in forest.windows if w.id == target.window]
-    if len(windows) != 1:
+    nodes = target.visible_nodes(forest)
+    if not nodes:
         return None
-    nodes = {n.unique_id: n for n in windows[0].tree.nodes}
     owner = nodes[target.owner]
-    labels = set()
-    checkable = False
-    pending = [target.owner]
-    while pending:
-        node = nodes[pending.pop()]
-        pending.extend(node.child_ids)
-        if not node.is_visible_to_user:
-            continue
-        if node.package_name != owner.package_name:
-            return None
-        checkable |= node.is_checkable
-        labels.update(
-            v.strip() for v in (node.text, node.content_description) if v.strip()
-        )
+    if any(n.package_name != owner.package_name for n in nodes.values()):
+        return None
+    labels = {
+        v.strip()
+        for n in nodes.values()
+        for v in (n.text, n.content_description)
+        if v.strip()
+    }
     return Owner(
         target.window,
         owner.package_name,
@@ -86,7 +79,7 @@ def owner_at(forest: Any, action: Action) -> Owner | None:
         owner.view_id_resource_name,
         target.bounds,
         tuple(sorted(labels)),
-        checkable,
+        any(n.is_checkable for n in nodes.values()),
     )
 
 

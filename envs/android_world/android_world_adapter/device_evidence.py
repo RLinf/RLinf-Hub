@@ -252,24 +252,11 @@ def clicked_toggle(state, action: Action) -> tuple | None:
     active = _active(state)
     if not target or not active or target.window != active[0]:
         return None
-    windows = [w for w in state.forest.windows if w.id == target.window]
-    if len(windows) != 1:
+    nodes = target.visible_nodes(state.forest)
+    if any(n.package_name != active[1] for n in nodes.values()):
         return None
-    nodes = {n.unique_id: n for n in windows[0].tree.nodes}
-    pending = [target.owner]
-    toggles = []
-    labels = []
-    while pending:
-        n = nodes[pending.pop()]
-        pending.extend(n.child_ids)
-        if not n.is_visible_to_user:
-            continue
-        if n.package_name != active[1]:
-            return None
-        if n.is_checkable:
-            toggles.append(n)
-        if n.text:
-            labels.append(n.text)
+    toggles = [n for n in nodes.values() if n.is_checkable]
+    labels = [n.text for n in nodes.values() if n.text]
     if len(toggles) != 1:
         return None
     node = toggles[0]

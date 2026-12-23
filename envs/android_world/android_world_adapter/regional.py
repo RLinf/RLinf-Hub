@@ -21,7 +21,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .click_target import resolve_click
+from .click_target import resolve_click, subtree
 from .sampling import Action
 from .touch import Owner, owner_at
 
@@ -103,12 +103,8 @@ def _scroll_edges(window, target, point, size):
     root = nodes[target.owner]
     if not root.child_ids or root.is_checkable or root.is_editable:
         protected.append(_box(root))
-    pending = list(root.child_ids)
-    while pending:
-        node = nodes[pending.pop()]
-        if node.is_visible_to_user:
-            protected.append(_box(node))
-        pending.extend(node.child_ids)
+    for child in root.child_ids:
+        protected.extend(_box(n) for n in subtree(nodes, child) if n.is_visible_to_user)
     # Do not mask an adjacent actionable control in the same scrolling window.
     protected.extend(
         _box(n)

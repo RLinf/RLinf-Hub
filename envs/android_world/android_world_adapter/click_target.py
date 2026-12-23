@@ -14,6 +14,7 @@
 
 """Resolve taps through Android accessibility edges, scoped to one window."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +31,46 @@ class ClickTarget:
     def owner(self) -> int:
         return self.branch[self.hops]
 
+    def visible_nodes(self, forest: Any) -> dict[int, Any]:
+        """Visible descendants of the resolved owner, including the owner."""
+        windows = [w for w in forest.windows if w.id == self.window]
+        if len(windows) != 1:
+            return {}
+        nodes = {n.unique_id: n for n in windows[0].tree.nodes}
+        return {
+            n.unique_id: n for n in subtree(nodes, self.owner) if n.is_visible_to_user
+        }
+
+
+def contains(obj: Any, x: int, y: int) -> bool:
+    b = obj.bounds_in_screen
+    return b.left <= x < b.right and b.top <= y < b.bottom
+
+
+def index_tree(window: Any) -> tuple[dict, dict] | None:
+    """Require unique IDs, one parent per child and a single root."""
+    nodes = {n.unique_id: n for n in window.tree.nodes}
+    if len(nodes) != len(window.tree.nodes):
+        return None
+    parents = {}
+    for key, node in nodes.items():
+        for child in node.child_ids:
+            if child not in nodes or child in parents:
+                return None
+            parents[child] = key
+    if len(nodes) - len(parents) != 1:
+        return None
+    return nodes, parents
+
+
+def subtree(nodes: dict, root: int) -> Iterator[Any]:
+    """Walk descendants of a rooted node after index_tree checked parentage."""
+    pending = [root]
+    while pending:
+        node = nodes[pending.pop()]
+        yield node
+        pending.extend(node.child_ids)
+
 
 def resolve_click(forest: Any, x: int, y: int) -> ClickTarget | None:
     """Return the nearest enabled clickable ancestor or self on one visible path.
@@ -38,27 +79,15 @@ def resolve_click(forest: Any, x: int, y: int) -> ClickTarget | None:
     overlapping paths, a broken edge or an obscured window vetoes recovery.
     """
 
-    def contains(obj):
-        b = obj.bounds_in_screen
-        return b.left <= x < b.right and b.top <= y < b.bottom
-
-    windows = [w for w in forest.windows if contains(w)]
+    windows = [w for w in forest.windows if contains(w, x, y)]
     if len(windows) != 1:
         return None
     window = windows[0]
-    nodes = {n.unique_id: n for n in window.tree.nodes}
-    if not nodes or len(nodes) != len(window.tree.nodes):
+    index = index_tree(window)
+    if index is None:
         return None
-    parents = {}
-    for key, node in nodes.items():
-        for child in node.child_ids:
-            if child not in nodes or child in parents:
-                return None
-            parents[child] = key
-    roots = nodes.keys() - parents.keys()
-    if len(roots) != 1:
-        return None
-    hits = {k for k, n in nodes.items() if n.is_visible_to_user and contains(n)}
+    nodes, parents = index
+    hits = {k for k, n in nodes.items() if n.is_visible_to_user and contains(n, x, y)}
     # All visible hits must belong to the same branch. Do not select the
     # largest enclosing rectangle or arbitrate between siblings by area.
     tips = hits - {parents[k] for k in hits if k in parents}
@@ -77,26 +106,15 @@ def resolve_click(forest: Any, x: int, y: int) -> ClickTarget | None:
     if hits:
         return None
     for hops, key in enumerate(path):
-        owner = nodes[key]
-        if owner.is_clickable:
-            b = owner.bounds_in_screen
-            # A sibling label or state value can change the meaning of a row.
-            subtree = set()
-            pending = [key]
-            while pending:
-                child = pending.pop()
-                if child in subtree:
-                    return None
-                subtree.add(child)
-                pending.extend(nodes[child].child_ids)
-            return ClickTarget(
-                window.id,
-                tuple(path),
-                hops,
-                (b.left, b.top, b.right, b.bottom),
-                tuple(
-                    nodes[i].SerializeToString(deterministic=True)
-                    for i in sorted(subtree.union(path))
-                ),
-            )
+        if not nodes[key].is_clickable:
+            continue
+        b = nodes[key].bounds_in_screen
+        # Sibling labels can change the meaning of a row. Bind the entire row
+        # and its ancestors to the decision, in a deterministic order.
+        ids = set(path).union(n.unique_id for n in subtree(nodes, key))
+        signature = tuple(
+            nodes[i].SerializeToString(deterministic=True) for i in sorted(ids)
+        )
+        bounds = (b.left, b.top, b.right, b.bottom)
+        return ClickTarget(window.id, tuple(path), hops, bounds, signature)
     return None

@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from .admission import digest, encode
+from .observations import parse_forest, read_events
 from .semantic_start import assess_start
 from .start_evidence import _controls, compare_start
 from .trajectory import Decision
@@ -33,10 +34,9 @@ def _source(path, index):
         if source["index"] != index:
             raise ValueError("Unexpected snapshot index")
         return source
-    events = (path / "events.jsonl").read_bytes().splitlines()
     snapshots = [
         e
-        for e in map(json.loads, events)
+        for e in read_events(path)
         if e["event"] == "start_snapshot" and e["source"]["index"] == index
     ]
     if (
@@ -49,12 +49,8 @@ def _source(path, index):
 
 def load_start(path: Path, index: int = 0) -> Decision:
     """Load a trusted episode directory or an exported snapshot descriptor."""
-    from android_env.proto.a11y.android_accessibility_forest_pb2 import (
-        AndroidAccessibilityForest,
-    )
     from android_world.env.interface import State
     from android_world.env.representation_utils import forest_to_ui_elements
-    from google.protobuf.json_format import Parse
     from PIL import Image
 
     source = _source(path, index)
@@ -83,9 +79,7 @@ def load_start(path: Path, index: int = 0) -> Decision:
         pixels = np.asarray(img)
     selected = source["selected"]
     checked(selected["first_tree"], source["trees"]["first_tree"])
-    forest = Parse(
-        checked(selected["tree"], source["trees"]["tree"]), AndroidAccessibilityForest()
-    )
+    forest = parse_forest(checked(selected["tree"], source["trees"]["tree"]))
     state = State(
         pixels=pixels,
         forest=forest,

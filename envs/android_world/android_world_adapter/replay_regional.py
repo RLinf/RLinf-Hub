@@ -18,20 +18,16 @@ import argparse
 import json
 from pathlib import Path
 
+from .observations import read_events, read_forest
 from .regional import tap_region, tap_veto
 from .sampling import Action, normalize_action, parse_json
 from .touch import owner_at
 
 
 def _tree(root, path):
-    from android_env.proto.a11y.android_accessibility_forest_pb2 import (
-        AndroidAccessibilityForest,
-    )
-    from google.protobuf.json_format import Parse
-
     if Path(path).name != path:
         raise ValueError("Expected a local tree filename")
-    return Parse((root / path).read_text(), AndroidAccessibilityForest())
+    return read_forest(root / path)
 
 
 def replay(root: Path, threshold: int = 32) -> list[dict]:
@@ -39,9 +35,7 @@ def replay(root: Path, threshold: int = 32) -> list[dict]:
     import av
     from PIL import Image
 
-    events = [
-        json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()
-    ]
+    events = read_events(root)
     if len({e["episode_id"] for e in events}) != 1:
         raise ValueError("Mixed or missing episode")
     results = []
