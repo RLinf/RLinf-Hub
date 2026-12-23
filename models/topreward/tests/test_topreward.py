@@ -315,6 +315,8 @@ def test_the_shipped_config_composes_on_the_rlinf_wan_recipe(
         "success_prob_threshold": 0.46,
         "window_frames": 16,
         "fps": 2.0,
+        "dtype": "bfloat16",
+        "attn_implementation": "eager",
     }
     assert cfg.runner.logger.experiment_name == experiment
     assert (cfg.actor.model.model_path, train.wan_wm_hf_ckpt_path) == (
@@ -326,7 +328,11 @@ def test_the_shipped_config_composes_on_the_rlinf_wan_recipe(
         backend_module, "TOPRewardModel", lambda **kwargs: built.update(kwargs)
     )
     backend_module.WanTopRewardBackend.load_reward_model(train)
-    assert built["model_path"] == "/vlm"
+    assert (built["model_path"], built["dtype"], built["attn_implementation"]) == (
+        "/vlm",
+        "bfloat16",
+        "eager",
+    )
 
 
 def test_a_restarted_slot_drops_its_cached_frames(backend_module):
