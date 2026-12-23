@@ -112,7 +112,7 @@ The tests cover:
 - **Validation:** invalid settings, initial windows, action shapes and truncated server videos are rejected with expected-vs-found errors.
 - **Integration:** the launch command's overrides compose on RLinf's BWM recipe into a working backend, and a smoke test loads the backend through `RLINF_EXT_MODULE=wm_remote` and steps RLinf's `WorldModelEnv` once against the fake server.
 
-Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `41 passed`.
+Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `42 passed`.
 
 GPU checks, from RLinf#1567 and not re-run for this move (AMD Instinct MI325X, ROCm 7.2, vLLM-Omni serving BWM):
 

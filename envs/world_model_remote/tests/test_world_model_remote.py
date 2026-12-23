@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -535,28 +536,47 @@ def test_ext_module_registers_the_backend_and_the_env_steps_against_the_server(
     assert [r["path"] for r in server.requests] == ["/v1/videos/sync"]
 
 
-def test_the_shipped_config_composes_on_the_rlinf_bwm_recipe(monkeypatch):
+def _readme_launch_overrides(readme: Path) -> list[str]:
+    """The Hydra overrides of the README's launch command, placeholders filled in."""
+    text = readme.read_text(encoding="utf-8")
+    block = re.search(
+        r'python "\$EMBODIED_PATH/train_embodied_agent\.py" \\\n(.*?)\n```',
+        text,
+        re.DOTALL,
+    ).group(1)
+    overrides = []
+    for line in block.splitlines():
+        arg = line.strip().rstrip("\\").strip().strip('"')
+        if arg.startswith(("--config-path", "--config-name")):
+            continue
+        arg = arg.replace("$PWD/envs/world_model_remote", str(readme.parent))
+        overrides.append(arg.replace("<served_model_id>", "bwm"))
+    return overrides
+
+
+@pytest.mark.parametrize("readme", ["README.md", "README.zh-CN.md"])
+def test_the_readme_launch_command_composes_on_the_rlinf_bwm_recipe(
+    readme, monkeypatch
+):
     import rlinf
     from hydra import compose, initialize_config_dir
 
     embodied = Path(rlinf.__file__).resolve().parents[1] / "examples" / "embodiment"
     monkeypatch.setenv("EMBODIED_PATH", str(embodied))
     monkeypatch.setattr(remote, "RobotwinActionBridge", _HalfActionBridge)
-    configs = Path(__file__).resolve().parents[1] / "configs"
-    # The overrides of the README's launch command.
+    overrides = _readme_launch_overrides(Path(__file__).resolve().parents[1] / readme)
+    assert len(overrides) == 13
     with initialize_config_dir(config_dir=str(embodied / "config"), version_base="1.1"):
         cfg = compose(
             config_name="bwm_robotwin_adjust_bottle_ppo_openpi_pi05",
-            overrides=[
-                f"hydra.searchpath=[file://{configs}]",
-                "+remote@env.train.remote=bwm_robotwin_adjust_bottle",
-                "env.train.backend=remote",
-                "env.train.remote.server_urls=[http://127.0.0.1:8010]",
-                "env.train.remote.model=bwm",
-            ],
+            overrides=overrides,
         )
 
+    for key, value in (o.split("=", 1) for o in overrides):
+        if not key.startswith(("hydra.", "+")) and not value.startswith("["):
+            assert OmegaConf.select(cfg, key, throw_on_missing=True) == value, key
     train = cfg.env.train
+    assert list(train.remote.server_urls) == ["http://127.0.0.1:8010"]
     assert (train.backend, train.remote.reward_backend) == ("remote", "bwm")
     backend = RemoteWorldModelBackend(train, torch.device("cpu"))
     assert (backend.chunk, backend.condition_frame_length, backend.num_frames) == (
