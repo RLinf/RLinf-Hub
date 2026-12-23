@@ -42,13 +42,11 @@ def test_recheck(kind, monkeypatch, tmp_path):
         "time",
         NS(monotonic=lambda: 6 if kind == "missing" else 4.6, sleep=lambda _: None),
     )
-    session = object.__new__(video.VideoSession)
-    session.video = video.EmulatorVideo(tmp_path, 0)
+    session = video.VideoSession(None, None, directory=tmp_path, grpc_port=0)
     session.video.origin = 0
     session.capture_state = lambda state, *args: state
     session.log = lambda *args, **kw: None
     session.requests = 1
-    session._check_forests = []
     session.requires_initial_file = kind == "cold_stale"
     session.request_start = 1
     session.reply_time = 2 if kind == "missing" else 3
@@ -101,8 +99,7 @@ def test_tree_recording(tmp_path):
 
     from google.protobuf.struct_pb2 import Struct
 
-    session = object.__new__(video.VideoSession)
-    session.video = video.EmulatorVideo(tmp_path, 0)
+    session = video.VideoSession(None, None, directory=tmp_path, grpc_port=0)
     session.video.origin = time.monotonic()
     session.video.latest = (session.video.origin, None, None)
     forest = Struct()

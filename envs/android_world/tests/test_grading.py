@@ -24,12 +24,13 @@ import pytest
 from android_world_adapter.admission import Effect, verify_claims, verify_terminal
 from android_world_adapter.device_evidence import visual_candidate
 from android_world_adapter.grading import Finding, grade
+from android_world_adapter.observations import read_events
 from android_world_adapter.sampling import Action, ModelOutput
 from android_world_adapter.touch import owner_at, previous_touch
 from android_world_adapter.trajectory import ObservationPolicy, sample_trajectory
 from android_world_adapter.view_state import selected_view
 
-from tests.test_admission import output, session
+from tests.test_admission import CLICK, DONE, session, traced_episode
 from tests.test_video_recovery import make_tree
 
 
@@ -109,12 +110,7 @@ def test_unreliable_label_never_becomes_negative(tmp_path, case):
             {"observed": next(facts) if case == "verifier" else 1},
         )
 
-    r = sample_trajectory(
-        s,
-        lambda img, p: output(img, p, '{"type":"completed"}', 1),
-        max_steps=1,
-        verify=check,
-    )
+    r = traced_episode(s, DONE, verify=check)
     assert not r.trainable and r.reward is None
     if case == "omitted":
         assert r.label == "unclear_instruction" and r.label_status == "needs_review"
@@ -137,10 +133,9 @@ def test_clean_zero_or_refusal_survives_audit(
     tmp_path, scenario, reply, outcome, expected
 ):
     s = session(tmp_path / "session")
-    r = sample_trajectory(
+    r = traced_episode(
         s,
-        lambda img, p: output(img, p, json.dumps({"type": reply}), 1),
-        max_steps=1,
+        json.dumps({"type": reply}),
         scenario=scenario,
         verify=lambda sess, _: Finding(
             outcome, sess.task.goal, {"reachable": outcome != "blocked"}
@@ -149,9 +144,7 @@ def test_clean_zero_or_refusal_survives_audit(
     assert r.label_status == "verified" and r.reward == expected and r.trainable
     manifest = json.loads((s.video.directory / "episode.json").read_bytes())
     assert manifest["label"] == r.label and manifest["reward"] == expected
-    events = list(
-        map(json.loads, (s.video.directory / "events.jsonl").read_text().splitlines())
-    )
+    events = read_events(s.video.directory)
     assert verify_terminal(events, manifest["files"], r)
     first = next(e for e in events if e["event"] == "native_read")
     first["score"] = 1
@@ -173,9 +166,7 @@ def test_same_response_never_dispatches_twice(tmp_path, kind):
         max_steps=2,
         policy=ObservationPolicy(effect=lambda *_: Effect("changed", "confirmed")),
     )
-    events = list(
-        map(json.loads, (s.video.directory / "events.jsonl").read_text().splitlines())
-    )
+    events = read_events(s.video.directory)
     assert r.status == "duplicate_response_error"
     assert r.reward is None and not r.trainable
     assert (
@@ -190,21 +181,11 @@ def test_same_response_never_dispatches_twice(tmp_path, kind):
 
 def test_two_decisions_can_toggle_back_without_harness_correction(tmp_path):
     s = session(tmp_path / "undo")
-    replies = iter(
-        [
-            '{"type":"click","x":75,"y":101}',
-            '{"type":"click","x":65,"y":96}',
-            '{"type":"completed"}',
-        ]
-    )
-
-    def infer(png, prompt):
-        return output(png, prompt, next(replies), s.requests)
-
-    result = sample_trajectory(
+    result = traced_episode(
         s,
-        infer,
-        max_steps=3,
+        CLICK,
+        '{"type":"click","x":65,"y":96}',
+        DONE,
         verify=lambda session, _: "completed" if session.env.wifi else "miss",
         policy=ObservationPolicy(
             effect=lambda session, *_: Effect("changed", str(session.env.wifi))
@@ -212,10 +193,7 @@ def test_two_decisions_can_toggle_back_without_harness_correction(tmp_path):
     )
     assert s.env.taps == [(75, 101), (65, 96)]
     assert result.label == "false_completion" and result.reward == 0, result.detail
-    events = [
-        json.loads(line)
-        for line in (s.video.directory / "events.jsonl").read_bytes().splitlines()
-    ]
+    events = read_events(s.video.directory)
     assert [e["prior"] for e in events if e["event"] == "touch_claim"] == [None, 0]
     assert verify_claims(s.records, events, s.video.directory)
     claims = [e for e in events if e["event"] == "touch_claim"]
@@ -306,10 +284,9 @@ def test_failed_final_evidence_audit_cannot_publish_a_zero(tmp_path, monkeypatch
     monkeypatch.setattr(
         "android_world_adapter.admission.recording_covers", lambda *_: False
     )
-    r = sample_trajectory(
+    r = traced_episode(
         s,
-        lambda img, p: output(img, p, '{"type":"completed"}', 1),
-        max_steps=1,
+        DONE,
         verify=lambda sess, _: Finding("miss", sess.task.goal, {"reachable": True}),
     )
     assert r.label == "unverified_evidence" and "unmatched_video_pts" in r.detail

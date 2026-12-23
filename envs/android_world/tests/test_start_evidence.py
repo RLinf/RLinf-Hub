@@ -20,26 +20,24 @@ from hashlib import sha256
 
 import numpy as np
 import pytest
+from android_world_adapter.observations import read_events
 from android_world_adapter.trajectory import sample_trajectory
 from PIL import Image
 
 from tests.test_admission import output, session
 
 
-def _reference(path):
+def _reference(path, expected=None):
     result = sample_trajectory(
         session(path),
-        lambda image, prompt: output(image, prompt, '{"type":"unavailable"}', 1),
+        lambda image, prompt: output(
+            image, prompt, '{"type":"unavailable"}', 1 if expected is None else 2
+        ),
         max_steps=2,
+        expected_start=expected,
     )
     assert result.steps[0].output is not None, result.detail
     return result.steps[0]
-
-
-def _log(path):
-    return [
-        json.loads(line) for line in (path / "events.jsonl").read_bytes().splitlines()
-    ]
 
 
 @pytest.mark.parametrize("change", ["pixel", "control", "prompt", "all"])
@@ -67,7 +65,7 @@ def test_mismatch_survives_before_request(tmp_path, change):
     assert result.status == "different_start_error"
     assert result.reward is None and not result.trainable
     assert result.steps[0].output is None and not (path / "00.png").exists()
-    events = _log(path)
+    events = read_events(path)
     names = [e["event"] for e in events]
     assert (
         names.index("start_snapshot")
@@ -112,25 +110,15 @@ def test_raw_tree_metadata_never_changes_the_gate(tmp_path):
     ref = _reference(tmp_path / "base")
     ref.observation.forest.windows[0].id += 100
     path = tmp_path / "same"
-    turn = _reference_with_start(path, ref)
+    turn = _reference(path, ref)
     report = json.loads((path / "start-00-diff.json").read_bytes())
     assert (
         report["matched"] and report["tree_changes"] and not report["control_changes"]
     )
     assert turn.output is not None
-    names = [e["event"] for e in _log(path)]
+    names = [e["event"] for e in read_events(path)]
     assert names.index("start_comparison") < names.index("request")
     assert (path / "start-00.png").read_bytes() == (path / "00.png").read_bytes()
-
-
-def _reference_with_start(path, ref):
-    result = sample_trajectory(
-        session(path),
-        lambda image, prompt: output(image, prompt, '{"type":"unavailable"}', 2),
-        max_steps=2,
-        expected_start=ref,
-    )
-    return result.steps[0]
 
 
 def test_failure_to_persist_prevents_inference(tmp_path):
@@ -152,7 +140,7 @@ def test_failure_to_persist_prevents_inference(tmp_path):
         and not result.trainable
     )
     assert (path / "start-00.png").read_bytes() == b"existing"
-    assert not any(e["event"] == "request" for e in _log(path))
+    assert not any(e["event"] == "request" for e in read_events(path))
 
 
 def test_first_replan_keeps_both_inputs_and_sends_only_the_first(tmp_path):
@@ -168,7 +156,7 @@ def test_first_replan_keeps_both_inputs_and_sends_only_the_first(tmp_path):
     assert result.status == "different_start_error", result.detail
     assert len(result.discarded) == 1 and result.steps[0].output is None
     assert result.reward is None and not live.env.taps
-    events = _log(path)
+    events = read_events(path)
     assert [e["matched"] for e in events if e["event"] == "start_comparison"] == [
         True,
         False,

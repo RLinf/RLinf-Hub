@@ -32,6 +32,7 @@ from android_world_adapter.admission import (
     protocol,
 )
 from android_world_adapter.groups import GroupResult, sample_group
+from android_world_adapter.observations import read_events
 from android_world_adapter.sampling import Action, ModelOutput, StaleObservation
 from android_world_adapter.trajectory import (
     ObservationPolicy,
@@ -152,14 +153,29 @@ def output(png, prompt, text, i):
     )
 
 
-def test_export_complete_group_only(tmp_path):
-    prompts = iter(
-        [
-            '{"type":"click","x":75,"y":101}',
-            '{"type":"completed"}',
-            '{"type":"unavailable"}',
-        ]
+CLICK = '{"type":"click","x":75,"y":101}'
+DONE = '{"type":"completed"}'
+UNAVAILABLE = '{"type":"unavailable"}'
+
+
+def traced_backend(*replies):
+    """Return one trace bound to the actual request for each scripted response."""
+    turns = enumerate(replies, 1)
+
+    def infer(image, prompt):
+        request_id, text = next(turns)
+        return output(image, prompt, text, request_id)
+
+    return infer
+
+
+def traced_episode(s, *replies, **options):
+    return sample_trajectory(
+        s, traced_backend(*replies), max_steps=len(replies), **options
     )
+
+
+def test_export_complete_group_only(tmp_path):
     seq = count()
     reads = iter(
         [
@@ -172,7 +188,7 @@ def test_export_complete_group_only(tmp_path):
     )
     group = sample_group(
         lambda: session(tmp_path / str(next(seq))),
-        lambda image, prompt: output(image, prompt, next(prompts), next(seq)),
+        traced_backend(CLICK, DONE, UNAVAILABLE),
         group_size=2,
         max_steps=2,
         policy=ObservationPolicy(effect=lambda *_: next(reads)),
@@ -186,9 +202,7 @@ def test_export_complete_group_only(tmp_path):
     a, b = group.episodes
     root = a.admission.directory
     manifest = json.loads((root / "episode.json").read_bytes())
-    events = [
-        json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()
-    ]
+    events = read_events(root)
     record = manifest["records"][0]
     files = manifest["files"]
     post = record["post"]
@@ -305,9 +319,7 @@ def test_uncertain_dispatch_never_retries(tmp_path, failure):
             raise TimeoutError("receipt lost")
 
     env.execute_action = execute
-    result = sample_trajectory(
-        s, lambda *_: ModelOutput('{"type":"click","x":75,"y":101}'), max_steps=2
-    )
+    result = sample_trajectory(s, lambda *_: ModelOutput(CLICK), max_steps=2)
     assert result.reward is None and not result.trainable
     assert len(env.taps) == int(failure in ("duplicate", "lost_ack"))
     assert "dispatch_unknown" in (s.video.directory / "events.jsonl").read_text()
@@ -317,27 +329,19 @@ def test_uncertain_dispatch_never_retries(tmp_path, failure):
 def test_device_changes_before_touch_while_video_lags(tmp_path, kind):
     s = session(tmp_path / "run")
     s.requires_initial_file = True
-    execute = s._execute_action
+    read = s.env.get_state
 
-    def switch_window(action):
-        # The device already shows another window. The stream still holds
-        # the validated frame until the next display update.
-        read = s.env.get_state
-
-        def moved(**kwargs):
-            state = read(**kwargs)
+    def moved(**kwargs):
+        state = read(**kwargs)
+        # The device changes after dispatch intent, before the stream catches up.
+        if any(s.video.directory.glob("*.sending")):
             state.forest.windows[0].id += 1
             state.pixels.fill(100)
-            return state
+        return state
 
-        s.env.get_state = moved
-        execute(action)
-
-    s._execute_action = switch_window
+    s.env.get_state = moved
     reply = json.dumps({"type": kind, "x": 75, "y": 101})
-    result = sample_trajectory(
-        s, lambda png, prompt: output(png, prompt, reply, 1), max_steps=1
-    )
+    result = traced_episode(s, reply)
     assert result.status == "dispatch_error" and "windows" in result.detail
     assert result.reward is None and result.environment_fault is None
     assert not s.records[0]["calls"] and not s.env.taps
@@ -388,12 +392,10 @@ def test_verified_wait_needs_no_actuation(tmp_path):
 
     s = session(tmp_path / "wait")
     s.requires_initial_file = True
-    replies = iter(['{"type":"wait"}', '{"type":"completed"}'])
-    ids = count()
-    result = sample_trajectory(
+    result = traced_episode(
         s,
-        lambda image, prompt: output(image, prompt, next(replies), next(ids)),
-        max_steps=2,
+        '{"type":"wait"}',
+        DONE,
         verify=lambda s, _: Finding("miss", s.task.goal, {"enabled": s.env.wifi}),
         policy=ObservationPolicy(effect=_probe),
     )
@@ -435,12 +437,9 @@ def test_click_with_unchanged_state_requires_evidence(tmp_path):
         return response
 
     s.env.execute_adb_call = ignored
-    result = sample_trajectory(
+    result = traced_episode(
         s,
-        lambda image, prompt: output(
-            image, prompt, '{"type":"click","x":75,"y":101}', 1
-        ),
-        max_steps=1,
+        CLICK,
         verify=lambda *_: "miss",
         policy=ObservationPolicy(
             effect=lambda *_: Effect("no_effect", "verified disabled")
@@ -459,7 +458,7 @@ def test_unknown_effect_cannot_trigger_followup(tmp_path):
 
     result = sample_trajectory(
         s,
-        lambda *_: ModelOutput('{"type":"click","x":75,"y":101}'),
+        lambda *_: ModelOutput(CLICK),
         max_steps=3,
         verify=lambda *_: "miss",
         policy=ObservationPolicy(effect=fail),
@@ -502,12 +501,7 @@ def test_only_evidence_backed_clean_samples_can_train(tmp_path, flag):
             original(kind, **fields)
 
         s.log = tamper
-    result = sample_trajectory(
-        s,
-        lambda image, prompt: output(image, prompt, '{"type":"completed"}', 1),
-        max_steps=1,
-        verify=lambda *_: "miss",
-    )
+    result = traced_episode(s, DONE, verify=lambda *_: "miss")
     assert not result.trainable
     if flag == "rewritten_reply":
         assert result.status == "audit_error" and result.reward is None
@@ -532,19 +526,13 @@ def test_new_window_guard_applies_before_publishing_to_model(tmp_path):
         return state
 
     s.env.get_state = read
-    result = sample_trajectory(
+    result = traced_episode(
         s,
-        lambda image, prompt: output(
-            image, prompt, '{"type":"click","x":75,"y":101}', 1
-        ),
-        max_steps=1,
+        CLICK,
         verify=lambda *_: "completed",
         policy=ObservationPolicy(effect=lambda *_: Effect("changed", "device")),
     )
-    events = [
-        json.loads(line)
-        for line in (s.video.directory / "events.jsonl").read_bytes().splitlines()
-    ]
+    events = read_events(s.video.directory)
     selected = [e for e in events if e["event"] == "selected"]
     assert selected[-1]["window_seconds"] >= s.selection.window_guard, result.detail
     assert selected[-1]["quiet_seconds"] >= s.selection.pixel_quiet
@@ -587,12 +575,7 @@ def test_capture_must_survive_until_sealing(tmp_path, change):
         log(kind, **fields)
 
     s.log = corrupt
-    result = sample_trajectory(
-        s,
-        lambda png, prompt: output(png, prompt, '{"type":"completed"}', 1),
-        max_steps=1,
-        verify=lambda *_: "miss",
-    )
+    result = traced_episode(s, DONE, verify=lambda *_: "miss")
     assert result.status == "audit_error" and result.label == "unverified_evidence"
     assert result.reward is None and not result.trainable
     assert "incomplete_evidence" in result.detail
@@ -644,13 +627,7 @@ def test_historical_selection_reuses_live_control_comparison(tmp_path):
 @pytest.mark.parametrize("changed_policy", [False, True])
 def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_policy):
     sessions = []
-    replies = iter(
-        [
-            '{"type":"click","x":75,"y":101}',
-            '{"type":"completed"}',
-            '{"type":"unavailable"}',
-        ]
-    )
+    replies = iter((CLICK, DONE, UNAVAILABLE))
 
     def make(slot=None):
         s = session(tmp_path / str(len(sessions)))
@@ -693,11 +670,6 @@ def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_poli
 def test_export_eight_only_with_full_replacement_evidence(tmp_path):
     """Synthetic backend. The original slot must never enter the export."""
     positions = count(1)
-    ids = count(1)
-    replies = iter(
-        ['{"type":"click","x":75,"y":101}', '{"type":"completed"}']
-        + ['{"type":"unavailable"}'] * 7
-    )
 
     def original():
         i = next(positions)
@@ -708,7 +680,7 @@ def test_export_eight_only_with_full_replacement_evidence(tmp_path):
 
     group = sample_group(
         original,
-        lambda image, prompt: output(image, prompt, next(replies), next(ids)),
+        traced_backend(CLICK, DONE, *([UNAVAILABLE] * 7)),
         replacement=lambda i: session(tmp_path / f"{i}-retry"),
         group_size=8,
         max_steps=2,

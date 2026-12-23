@@ -21,10 +21,11 @@ import pytest
 from android_world.env import device_constants
 from android_world.utils import datetime_utils
 from android_world_adapter import start_conditions as conditions
+from android_world_adapter.observations import read_events
 from android_world_adapter.trajectory import sample_trajectory
 
 from tests.test_admission import session
-from tests.test_start_evidence import _log, _reference
+from tests.test_start_evidence import _reference
 
 TARGET = device_constants.DT + datetime.timedelta(hours=5)
 EPOCH = int(TARGET.timestamp())
@@ -208,7 +209,7 @@ def test_late_drift_blocks_a_pixel_identical_request_and_keeps_evidence(
     )
     assert result.status == "initialization_error"
     assert result.reward is None and not result.trainable
-    ev = _log(path)
+    ev = read_events(path)
     assert [e["matched"] for e in ev if e["event"] == "start_comparison"] == [True]
     assert not any(e["event"] in ("request", "dispatch") for e in ev)
     assert ev[-1]["label"] == "inconsistent_start"

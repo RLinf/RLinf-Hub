@@ -255,35 +255,24 @@ def test_sglang_sampling(monkeypatch):
     assert infer(b"image", "tap") == vlm_step.ModelOutput("[867,548]", "length")
 
 
-def test_anr_during_inference_stops_before_dispatch(tmp_path):
+@pytest.mark.parametrize(
+    "target,reply,error",
+    [
+        ("Settings isn’t responding", "[15, 0]", "application error dialog"),
+        ("Network details", "[12, 3]", "Observation changed"),
+    ],
+)
+def test_screen_change_during_inference_stops_dispatch(tmp_path, target, reply, error):
     device = WifiDevice()
     device.logical_screen_size = (16, 8)
 
     def infer(png, prompt):
-        device.target = "Settings isn’t responding"
-        return vlm_step.ModelOutput("[15, 0]")
+        device.target = target
+        return vlm_step.ModelOutput(reply)
 
     with AndroidWorldSession(device, WifiTask()) as session:
         state = session.reset()
-        with pytest.raises(ValueError, match="application error dialog"):
-            vlm_step.run_visual_step(
-                session, state.pixels, "wifi", infer, tmp_path / "run"
-            )
-
-    assert device.taps == []
-
-
-def test_single_step_does_not_tap_a_changed_page(tmp_path):
-    device = WifiDevice()
-    device.logical_screen_size = (16, 8)
-
-    def infer(png, prompt):
-        device.target = "Network details"
-        return vlm_step.ModelOutput("[12, 3]")
-
-    with AndroidWorldSession(device, WifiTask()) as session:
-        state = session.reset()
-        with pytest.raises(ValueError, match="Observation changed"):
+        with pytest.raises(ValueError, match=error):
             vlm_step.run_visual_step(
                 session, state.pixels, "wifi", infer, tmp_path / "run"
             )

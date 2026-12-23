@@ -18,7 +18,8 @@ import io
 import json
 
 import pytest
-from android_world_adapter import AndroidWorldSession
+from android_world_adapter import AndroidWorldSession, collect, snapshot
+from android_world_adapter.admission import export_group
 from android_world_adapter.groups import replaceable, sample_group
 from android_world_adapter.sampling import Action, ModelOutput, decode_action
 from android_world_adapter.trajectory import (
@@ -26,6 +27,7 @@ from android_world_adapter.trajectory import (
     ObservationPolicy,
     sample_trajectory,
 )
+from android_world_adapter.vlm_step import SGLangBackend
 from PIL import Image
 
 from tests.test_admission import output as traced_output
@@ -303,22 +305,34 @@ def test_partial_native_progress_is_not_a_binary_miss():
     assert result.native_score == 0.5 and result.reward is None
 
 
-def test_sglang_missing_finish_reason_cannot_trigger_a_tap(monkeypatch):
+def chat_replies(monkeypatch, *replies, status=200, finish="stop"):
+    """Record actual HTTP payloads and return one response per scripted turn."""
     import requests
-    from android_world_adapter.vlm_step import SGLangBackend
+
+    calls = []
+    remaining = iter(replies)
 
     def post(url, **kwargs):
-        assert kwargs["json"]["max_tokens"] == 128
+        calls.append(kwargs["json"])
+        choice = {"message": {"content": next(remaining)}}
+        if finish is not None:
+            choice["finish_reason"] = finish
         response = requests.Response()
-        response.status_code = 200
-        response._content = b'{"choices":[{"message":{"content":"[12,3]"}}]}'
+        response.status_code = status
+        response._content = json.dumps({"choices": [choice]}).encode()
         return response
 
     monkeypatch.setattr(requests, "post", post)
+    return calls
+
+
+def test_sglang_missing_finish_reason_cannot_trigger_a_tap(monkeypatch):
+    calls = chat_replies(monkeypatch, "[12,3]", finish=None)
     session = episode()
     result = sample_trajectory(
         session, SGLangBackend("served-model", max_tokens=128), max_steps=2
     )
+    assert calls[0]["max_tokens"] == 128
     assert result.status == "inference_error" and not result.trainable
     assert not session.env.taps and session.env.closed
 
@@ -514,22 +528,8 @@ def test_only_stale_undispatched_decisions_can_be_resampled(changes_again):
 def test_constrained_chat_uses_device_contract_for_every_decision(
     monkeypatch, normalized
 ):
-    import requests
-    from android_world_adapter.vlm_step import SGLangBackend
-
-    payloads = []
     click = '{"type":"click","x":750,"y":375}' if normalized else CLICK
-    replies = iter([click, DONE])
-
-    def post(url, **kwargs):
-        payloads.append(kwargs["json"])
-        response = requests.Response()
-        response.status_code = 200
-        choice = {"message": {"content": next(replies)}, "finish_reason": "stop"}
-        response._content = json.dumps({"choices": [choice]}).encode()
-        return response
-
-    monkeypatch.setattr(requests, "post", post)
+    payloads = chat_replies(monkeypatch, click, DONE)
     session = episode()
     backend = SGLangBackend("served-model", temperature=0.7, top_p=0.95, max_tokens=128)
     result = sample_trajectory(
@@ -574,20 +574,7 @@ def test_constrained_chat_uses_device_contract_for_every_decision(
 def test_constraint_rejection_never_retries_or_relaxes_validation(
     monkeypatch, status, reply, stage
 ):
-    import requests
-    from android_world_adapter.vlm_step import SGLangBackend
-
-    calls = []
-
-    def post(url, **kwargs):
-        calls.append(kwargs["json"])
-        response = requests.Response()
-        response.status_code = status
-        choice = {"message": {"content": reply}, "finish_reason": "stop"}
-        response._content = json.dumps({"choices": [choice]}).encode()
-        return response
-
-    monkeypatch.setattr(requests, "post", post)
+    calls = chat_replies(monkeypatch, reply, status=status)
     session = episode()
     result = sample_trajectory(
         session, SGLangBackend("served-model"), max_steps=3, constrained=True
@@ -854,8 +841,6 @@ def test_insufficient_grace_budget_does_not_publish_a_still_pending_tap():
 
 
 def test_experiment_keeps_every_slot_and_first_failure(tmp_path):
-    from android_world_adapter.admission import export_group
-
     starts = []
     replies = []
 
@@ -906,9 +891,19 @@ def test_experiment_keeps_every_slot_and_first_failure(tmp_path):
         export_group(result, tmp_path / "group.json")
 
 
-def test_experiment_records_all_startup_errors(monkeypatch, tmp_path):
-    from android_world_adapter import collect
+def collect_offline(tmp_path, name, backend=None, **options):
+    return collect.collect_group(
+        name,
+        backend,
+        source=tmp_path,
+        folder=tmp_path / "out",
+        console_port=6000,
+        grpc_port=8000,
+        **options,
+    )
 
+
+def test_experiment_records_all_startup_errors(monkeypatch, tmp_path):
     starts = []
 
     def offline(**options):
@@ -918,17 +913,8 @@ def test_experiment_records_all_startup_errors(monkeypatch, tmp_path):
         raise TimeoutError("fixture unavailable")
 
     monkeypatch.setattr(collect, "ColdVideoSession", offline)
-    folder = tmp_path / "group"
-    result = collect.collect_group(
-        "timer",
-        None,
-        source=tmp_path,
-        folder=folder,
-        console_port=6000,
-        grpc_port=8000,
-        size=8,
-        experiment=True,
-    )
+    folder = tmp_path / "out"
+    result = collect_offline(tmp_path, "timer", size=8, experiment=True)
     assert starts == [(str(i + 1), 6000 + 2 * i, 9127) for i in range(8)]
     ledger = json.loads((folder / "experiment.json").read_text())
     assert [r["position"] for r in ledger["slots"]] == list(range(1, 9))
@@ -939,19 +925,9 @@ def test_experiment_records_all_startup_errors(monkeypatch, tmp_path):
 
 
 def test_region_requires_explicit_experiment(tmp_path):
-    from android_world_adapter.collect import collect_group
-
     with pytest.raises(ValueError, match="experiment mode"):
-        collect_group(
-            "timer",
-            None,
-            source=tmp_path,
-            folder=tmp_path / "failure",
-            console_port=6000,
-            grpc_port=8000,
-            regional_recheck=True,
-        )
-    assert not (tmp_path / "failure").exists()
+        collect_offline(tmp_path, "timer", regional_recheck=True)
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("repeat_fault", [False, True])
@@ -1051,8 +1027,6 @@ def test_general_codec_still_dispatches_double_tap():
 
 
 def test_malformed_request_id_preserves_group_failure(tmp_path):
-    from android_world_adapter.admission import export_group
-
     group = sample_group(
         episode,
         lambda *_: ModelOutput(DONE, request_id=["bad"]),
@@ -1091,8 +1065,6 @@ def test_replacement_keeps_ids_from_quarantined_attempt():
 
 
 def test_missing_launch_mapping_is_not_offered_in_either_scenario(monkeypatch):
-    from android_world_adapter import collect
-
     monkeypatch.setattr(
         "android_world.env.adb_utils.get_adb_activity",
         lambda name: None if name == "gallery" else "com.android.settings/.Settings",
@@ -1103,8 +1075,6 @@ def test_missing_launch_mapping_is_not_offered_in_either_scenario(monkeypatch):
 
 
 def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
-    from android_world_adapter import collect, snapshot
-
     parents = []
 
     def parent(home, *args, **kwargs):
@@ -1118,54 +1088,37 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
             s.env.target = "different"
         return s
 
-    class Local:
-        def with_schema(self, schema):
-            kinds = {
-                kind
-                for choice in schema["anyOf"]
-                for kind in choice["properties"]["type"]["enum"]
-            }
-            assert kinds == {
-                "click",
-                "long_press",
-                "navigate_back",
-                "navigate_home",
-                "open_app",
-                "wait",
-                "completed",
-                "unavailable",
-            }
-            return self
-
-        def __call__(self, image, prompt):
-            assert not any(
-                kind in prompt
-                for kind in (
-                    "double_tap",
-                    "scroll",
-                    "swipe",
-                    "keyboard_enter",
-                    "input_text",
-                )
-            )
-            return ModelOutput(DONE)
-
-        infer_with_history = __call__
-
+    calls = chat_replies(monkeypatch, DONE, DONE)
     monkeypatch.setattr(snapshot, "Snapshot", parent)
     monkeypatch.setattr(snapshot, "Branch", branch)
     monkeypatch.setattr(collect, "_verify", lambda *_: "miss")
-    g = collect.collect_group(
+    g = collect_offline(
+        tmp_path,
         "clock-available",
-        Local(),
-        source=tmp_path,
-        folder=tmp_path / "out",
-        console_port=5556,
-        grpc_port=8556,
+        SGLangBackend("served-model"),
         snapshot=True,
         retry_environment=True,
     )
     ledger = json.loads((tmp_path / "out/experiment.json").read_text())
+    assert len(calls) == 2
+    for payload in calls:
+        schema = payload["response_format"]["json_schema"]["schema"]
+        kinds = {k for c in schema["anyOf"] for k in c["properties"]["type"]["enum"]}
+        assert kinds == {
+            "click",
+            "long_press",
+            "navigate_back",
+            "navigate_home",
+            "open_app",
+            "wait",
+            "completed",
+            "unavailable",
+        }
+        prompt = next(
+            c["text"] for c in payload["messages"][0]["content"] if c["type"] == "text"
+        )
+        excluded = ("double_tap", "scroll", "swipe", "keyboard_enter", "input_text")
+        assert not any(kind in prompt for kind in excluded)
     assert not parents[0].exists() and len(parents) == 1
     assert [s["directory"] for s in ledger["slots"]] == ["1", "2-retry"]
     assert ledger["replaced"][0]["environment_fault"] == "start_drift"
@@ -1175,8 +1128,6 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
 
 
 def test_failed_parent_aborts_without_substituting_cold_starts(monkeypatch, tmp_path):
-    from android_world_adapter import collect, snapshot
-
     def fail(*args, **kwargs):
         raise TimeoutError("not quiet")
 
@@ -1185,16 +1136,8 @@ def test_failed_parent_aborts_without_substituting_cold_starts(monkeypatch, tmp_
         collect, "ColdVideoSession", lambda **kw: pytest.fail("fallback")
     )
     with pytest.raises(TimeoutError):
-        collect.collect_group(
-            "clock-available",
-            None,
-            source=tmp_path,
-            folder=tmp_path / "out",
-            console_port=5556,
-            grpc_port=8556,
-            snapshot=True,
-            retry_environment=True,
-            size=8,
+        collect_offline(
+            tmp_path, "clock-available", snapshot=True, retry_environment=True, size=8
         )
     ledger = json.loads((tmp_path / "out/experiment.json").read_text())
     assert ledger["group_status"] == "parent_error" and not ledger["trainable"]

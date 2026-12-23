@@ -26,29 +26,29 @@ from android_world_adapter.vlm_step import SGLangBackend
 
 
 @pytest.mark.parametrize(
-    "fault",
+    "fault,error",
     [
-        "ok",
-        "history",
-        "missing",
-        "token",
-        "prob",
-        "seed",
-        "policy",
-        "schema",
-        "count",
-        "id",
-        "late",
-        "config",
-        "retraction",
-        "short_processor",
-        "bad_processor",
-        "mask",
-        "reported_probability",
-        "malformed_logprobs",
+        ("ok", None),
+        ("history", "Invalid worker trace"),
+        ("missing", "Invalid worker trace"),
+        ("token", "Token accounting mismatch"),
+        ("prob", "Invalid behavior probability"),
+        ("seed", "Unverified sampling configuration"),
+        ("policy", "Invalid worker trace"),
+        ("schema", "Decoding configuration"),
+        ("count", "Decoding configuration"),
+        ("id", "Invalid worker trace"),
+        ("late", "Invalid worker trace"),
+        ("config", "Decoding configuration"),
+        ("retraction", "Unverified sampling configuration"),
+        ("short_processor", "Incomplete processor IDs"),
+        ("bad_processor", "Incomplete processor IDs"),
+        ("mask", "Incomplete processor IDs"),
+        ("reported_probability", "inconsistent behavior logprobs"),
+        ("malformed_logprobs", "inconsistent behavior logprobs"),
     ],
 )
-def test_traced_request(tmp_path, monkeypatch, fault):
+def test_traced_request(tmp_path, monkeypatch, fault, error):
     recipe = {k: k + "-id" for k in ("policy", "processor", "tokenizer", "template")}
     monkeypatch.setenv("AW_TRACE_ROOT", str(tmp_path))
     (tmp_path / "recipe.json").write_text(json.dumps(recipe))
@@ -75,9 +75,9 @@ def test_traced_request(tmp_path, monkeypatch, fault):
         )
         if fault == "config":
             conf.top_p = 0.9
-        if fault == "seed":
+        elif fault == "seed":
             conf.sampling_seed += 1
-        if fault == "schema":
+        elif fault == "schema":
             conf.json_schema = "{}"
         req = NS(
             rid=p["rid"],
@@ -101,54 +101,43 @@ def test_traced_request(tmp_path, monkeypatch, fault):
         }
         if fault == "token":
             raw["output_ids"][1] = 18
-        if fault == "prob":
+        elif fault == "prob":
             raw["meta_info"]["output_token_logprobs"][0][0] = float("nan")
-        if fault == "retraction":
+        elif fault == "retraction":
             raw["meta_info"]["num_retractions"] = 1
+        elif fault == "history":
+            p["messages"][0]["content"][1]["text"] = "{}"
         trace = sglang_trace.finish(p, raw)
         assert trace["processor_ids"] == [1, 2]
-        if fault == "history":
-            p["messages"][0]["content"][1]["text"] = "{}"
-        if fault == "history":
-            trace = sglang_trace.finish(p, raw)
         if fault == "policy":
             trace["policy"] = "different"
-        if fault == "short_processor":
+        elif fault == "short_processor":
             trace["processor_ids"].pop()
-        if fault == "bad_processor":
+        elif fault == "bad_processor":
             trace["processor_ids"][0] = -1
-        if fault == "mask":
+        elif fault == "mask":
             trace["loss_mask"][1] = 0
-        if fault == "missing":
+        elif fault == "missing":
             trace = None
-        if fault == "late":
+        elif fault == "late":
             output = '{"type":"wait"}'
+        reported = -0.1 if fault == "reported_probability" else -0.25
+        choice = {
+            "message": {"content": output},
+            "finish_reason": "stop",
+            "logprobs": {"content": [{"logprob": reported}, {"logprob": 0.0}]},
+        }
+        if fault == "malformed_logprobs":
+            choice["logprobs"] = [-0.25, 0.0]
         result = {
-            "id": p["rid"] if fault != "id" else "old",
+            "id": "old" if fault == "id" else p["rid"],
             "training_trace": trace,
-            "choices": [
-                {
-                    "message": {"content": output},
-                    "finish_reason": "stop",
-                    "logprobs": {
-                        "content": [
-                            {
-                                "logprob": -0.1
-                                if fault == "reported_probability"
-                                else -0.25
-                            },
-                            {"logprob": 0.0},
-                        ]
-                    },
-                }
-            ],
+            "choices": [choice],
             "usage": {
                 "completion_tokens": 2,
                 "prompt_tokens": 3 if fault == "count" else 2,
             },
         }
-        if fault == "malformed_logprobs":
-            result["choices"][0]["logprobs"] = [-0.25, 0.0]
         return NS(status_code=200, json=lambda: result)
 
     monkeypatch.setattr("requests.post", post)
@@ -156,12 +145,12 @@ def test_traced_request(tmp_path, monkeypatch, fault):
     def run():
         return engine.infer_with_history(b"now", "go", ((b"previous", Action("wait")),))
 
-    if fault == "ok":
+    if error is None:
         result = run()
         assert result.training_trace["output_ids"] == [13, 17]
         assert result.training_trace["logprobs"] == [-0.25, 0.0]
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=error):
             run()
 
 

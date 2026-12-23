@@ -146,18 +146,10 @@ def test_cold_experimental_recheck(case, monkeypatch, tmp_path):
             monotonic_ns=lambda: 1,
         ),
     )
-    s = object.__new__(video.VideoSession)
-    s.video = video.EmulatorVideo(tmp_path, 0)
+    s = video.VideoSession(None, None, directory=tmp_path, grpc_port=0)
     s.video.origin = 0
-    s.episode_id = "test"
     s.requires_initial_file = True
     s.experimental_recheck = case != "strict"
-    s._check_forests = []
-    s._regional_reads = []
-    s._pending = False
-    s._armed = s._sending = None
-    s._touches = {}
-    s.exclusions = set()
     s.records = [{}]
     s.requests = 1
     s.selected = {"pts": 1}
@@ -322,7 +314,7 @@ def test_edge_excludes_neighboring_input():
         ("org.target/.Home", True),
     ],
 )
-def test_explicit_launch(monkeypatch, mapped, available):
+def test_explicit_launch(monkeypatch, tmp_path, mapped, available):
     from android_world.env import adb_utils
     from android_world_adapter.device_evidence import launch_activity
 
@@ -331,13 +323,13 @@ def test_explicit_launch(monkeypatch, mapped, available):
     monkeypatch.setattr(
         adb_utils, "start_activity", lambda component, *a, **kw: calls.append(component)
     )
-    s = object.__new__(video.VideoSession)
+    task = NS(params={"app": "Example", "package": "org.target"}, available=available)
+    s = video.VideoSession(
+        NS(controller=object()), task, directory=tmp_path, grpc_port=0
+    )
     s.requires_initial_file = True
-    s.task = NS(params={"app": "Example", "package": "org.target"}, available=available)
     s.records = [{"observation_id": "q"}]
     s.requests = 1
-    s._pending = False
-    s.env = NS(controller=object())
     s.log = lambda *a, **kw: None
     s.snapshot = lambda *a: {}
     action = Action("open_app", app_name="example")
