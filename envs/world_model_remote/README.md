@@ -41,7 +41,7 @@ rlinf install embodied --model openpi --env robotwin && source .venv/bin/activat
 
 `requests` and `imageio[ffmpeg]` come with RLinf's embodied install; `requirements.txt` adds nothing. The offline tests need only RLinf, `pytest`, `requests` and `imageio[ffmpeg]`, for example the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image.
 
-The world model runs in a vLLM-Omni server built from [vLLM-Omni#4904](https://github.com/vllm-project/vllm-omni/pull/4904), which serves BWM on `/v1/videos/sync`. Prepare the BWM serving weights as that PR describes, then start the server:
+The world model runs in a vLLM-Omni server built from [vLLM-Omni#4904](https://github.com/vllm-project/vllm-omni/pull/4904), which serves BWM on `/v1/videos/sync`. The server has its own environment, separate from RLinf's `.venv`. Prepare the BWM serving weights as that PR describes, then start the server in that environment:
 
 ```bash
 vllm serve <path-to-bwm-serving-weights> --omni --port 8010
@@ -51,7 +51,7 @@ Note the model id the server lists at `GET /v1/models`; that id is `<served_mode
 
 ## Usage
 
-From the RLinf-Hub root, export the module so RLinf registers the backend in the driver and every Ray worker:
+In a shell with RLinf's `.venv` active, from the RLinf-Hub root, export the module so RLinf registers the backend in the driver and every Ray worker:
 
 ```bash
 export PYTHONPATH="$PWD/envs/world_model_remote${PYTHONPATH:+:$PYTHONPATH}"
@@ -86,7 +86,7 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
 | Key | Default | Meaning |
 |---|---|---|
 | `server_urls` | — | non-empty list; the env worker with rank `r` uses `server_urls[r % len]` |
-| `adapter` | `videos_sync` | request format, registered with `register_wm_adapter` |
+| `adapter` | `videos_sync` | request format, registered with `wm_remote.backend.register_wm_adapter` |
 | `model` | — | required; served model id, as `GET /v1/models` lists it |
 | `prompt`, `fps` | `""`, `24` | generation parameters sent with each request |
 | `num_inference_steps` | `env.train.num_inference_steps` | denoising steps sent with each request |
@@ -105,13 +105,20 @@ export RLINF_PATH=<path-to-rlinf>
 PYTHONPATH="$PWD/envs/world_model_remote:$RLINF_PATH" pytest -q envs/world_model_remote/tests
 ```
 
-They cover the request a step sends (fields, mp4 window, action history), padding to the 4n+1 latent grid, retries resending the same step, exhausted retries leaving the session unchanged, server selection by rank, the action bridge, and scorer borrowing. They also check that invalid settings, initial windows, action shapes and truncated server videos are rejected with expected-vs-found errors, that a failed slot leaves the whole batch unadvanced, and that the launch command's overrides compose on RLinf's BWM recipe into a working backend. The smoke test loads the backend through `RLINF_EXT_MODULE=wm_remote` and steps RLinf's `WorldModelEnv` once against the fake server. Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `41 passed`.
+The tests cover:
+
+- **Requests:** the fields, mp4 window and action history a step sends, padding to the 4n+1 latent grid, server selection by rank, the action bridge, and scorer borrowing.
+- **Retries:** a retry resends the same step; exhausted retries leave the session unchanged, and a failed slot leaves the whole batch unadvanced.
+- **Validation:** invalid settings, initial windows, action shapes and truncated server videos are rejected with expected-vs-found errors.
+- **Integration:** the launch command's overrides compose on RLinf's BWM recipe into a working backend, and a smoke test loads the backend through `RLINF_EXT_MODULE=wm_remote` and steps RLinf's `WorldModelEnv` once against the fake server.
+
+Result on RLinf `2596b45` in the `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` image (CPU): `41 passed`.
 
 GPU checks, from RLinf#1567 and not re-run for this move (AMD Instinct MI325X, ROCm 7.2, vLLM-Omni serving BWM):
 
 | Check | Result |
 |---|---|
-| One fixed chunk, local `bwm` vs remote | both `[1, 3, 50, 480, 640]` float32 in [-1, 1]; actions sent equal the local input (max abs diff 0) |
+| One fixed chunk, local `bwm` vs remote | both `[1, 3, 50, 480, 640]` float32 in `[-1, 1]`; actions sent equal the local input (max abs diff 0) |
 | One PPO step of BWM RoboTwin `adjust_bottle` with pi0.5, 2 envs | exit 0; 8 of 8 requests answered 200; T5 scorer ran; losses finite; a policy weight changed |
 
 These check the integration path, not generation quality, learning, or speed. The local-vs-remote comparison covers shape, dtype, range, and actions, not pixels.

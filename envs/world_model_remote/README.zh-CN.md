@@ -20,7 +20,7 @@ envs/world_model_remote/
 ├── requirements.txt
 ├── configs/
 │   └── remote/
-│       └── bwm_robotwin_adjust_bottle.yaml   # RLinf BWM 配方的 env.train.remote
+│       └── bwm_robotwin_adjust_bottle.yaml   # RLinf BWM 训练配置的 env.train.remote
 ├── wm_remote/
 │   ├── __init__.py        # register()：注册 remote 后端
 │   ├── backend.py         # RemoteWorldModelBackend 与 videos_sync 适配器
@@ -41,7 +41,7 @@ rlinf install embodied --model openpi --env robotwin && source .venv/bin/activat
 
 `requests` 和 `imageio[ffmpeg]` 已包含在 RLinf 的 embodied 安装中，`requirements.txt` 不需要额外装包。离线测试只依赖 RLinf、`pytest`、`requests` 和 `imageio[ffmpeg]`，例如 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像就能运行。
 
-世界模型跑在 vLLM-Omni 服务里。用 [vLLM-Omni#4904](https://github.com/vllm-project/vllm-omni/pull/4904) 的代码在 `/v1/videos/sync` 上托管 BWM。按该 PR 准备 BWM 服务端权重，然后启动服务：
+世界模型跑在 vLLM-Omni 服务里。用 [vLLM-Omni#4904](https://github.com/vllm-project/vllm-omni/pull/4904) 的代码在 `/v1/videos/sync` 上托管 BWM。服务端使用自己的环境，与 RLinf 的 `.venv` 分开。按该 PR 准备 BWM 服务端权重，然后在该环境中启动服务：
 
 ```bash
 vllm serve <path-to-bwm-serving-weights> --omni --port 8010
@@ -51,7 +51,7 @@ vllm serve <path-to-bwm-serving-weights> --omni --port 8010
 
 ## 使用
 
-在 RLinf-Hub 根目录下导出模块，RLinf 会在 driver 和每个 Ray worker 中注册这个后端：
+在已激活 RLinf `.venv` 的终端中，于 RLinf-Hub 根目录下导出模块，RLinf 会在 driver 和每个 Ray worker 中注册这个后端：
 
 ```bash
 export PYTHONPATH="$PWD/envs/world_model_remote${PYTHONPATH:+:$PYTHONPATH}"
@@ -60,7 +60,7 @@ export RLINF_PATH=<path-to-rlinf>
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 ```
 
-启动命令运行 RLinf 的 `bwm_robotwin_adjust_bottle_ppo_openpi_pi05` 配方，把训练环境切到 `backend: remote`，并把 `configs/remote/bwm_robotwin_adjust_bottle.yaml` 加为 `env.train.remote`。这个文件写的是 `reward_backend: bwm`，所以本地仍会读取配方中 pi0.5 权重、初始帧、动作转换和 T5 奖励模型的 `/path/to/...` 占位路径，BWM 权重路径则不会被读取。按 BWM 示例下载这些文件，然后在 RLinf-Hub 根目录下启动：
+启动命令运行 RLinf 的 `bwm_robotwin_adjust_bottle_ppo_openpi_pi05` 训练配置，把训练环境切到 `backend: remote`，并把 `configs/remote/bwm_robotwin_adjust_bottle.yaml` 加为 `env.train.remote`。这个文件写的是 `reward_backend: bwm`，所以本地仍会读取训练配置中 pi0.5 权重、初始帧、动作转换和 T5 奖励模型的 `/path/to/...` 占位路径，BWM 权重路径则不会被读取。按 BWM 示例下载这些文件，然后在 RLinf-Hub 根目录下启动：
 
 ```bash
 python "$EMBODIED_PATH/train_embodied_agent.py" \
@@ -86,7 +86,7 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
 | 配置项 | 默认值 | 含义 |
 |---|---|---|
 | `server_urls` | — | 非空列表；rank 为 `r` 的 env worker 使用 `server_urls[r % len]` |
-| `adapter` | `videos_sync` | 请求格式，用 `register_wm_adapter` 注册 |
+| `adapter` | `videos_sync` | 请求格式，用 `wm_remote.backend.register_wm_adapter` 注册 |
 | `model` | — | 必填；服务端模型 id，取 `GET /v1/models` 列出的值 |
 | `prompt`、`fps` | `""`、`24` | 每个请求附带的生成参数 |
 | `num_inference_steps` | `env.train.num_inference_steps` | 每个请求的去噪步数 |
@@ -105,13 +105,20 @@ export RLINF_PATH=<path-to-rlinf>
 PYTHONPATH="$PWD/envs/world_model_remote:$RLINF_PATH" pytest -q envs/world_model_remote/tests
 ```
 
-测试覆盖一步发出的请求（表单字段、mp4 窗口、动作历史）、补齐到 4n+1 的 latent 网格、重试时重发同一步、重试用尽后 session 不变、按 rank 选服务端、动作转换，以及复用本地判分器。测试还检查非法配置、初始窗口不对、动作形状不对和服务端视频帧数不足时都会报错，并给出期望值与实际值；一个 slot 失败时整批 session 都不前移；启动命令里的覆盖项能在 RLinf 的 BWM 配方上组合出可用的后端。冒烟测试经 `RLINF_EXT_MODULE=wm_remote` 加载后端，让 RLinf 的 `WorldModelEnv` 对模拟服务端执行一步。在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`41 passed`。
+测试覆盖以下内容：
 
-GPU 检查来自 RLinf#1567，这次迁移没有重跑（AMD Instinct MI325X，ROCm 7.2，vLLM-Omni 托管 BWM）：
+- **请求**：一步发出的表单字段、mp4 窗口和动作历史，补齐到 4n+1 的 latent 网格，按 rank 选服务端，动作转换，以及复用本地判分器。
+- **重试**：重试时重发同一步；重试用尽后 session 不变，一个 slot 失败时整批 session 都不前移。
+- **校验**：非法配置、初始窗口不对、动作形状不对和服务端视频帧数不足时都会报错，并给出期望值与实际值。
+- **集成**：启动命令里的覆盖项能在 RLinf 的 BWM 训练配置上组合出可用的后端；冒烟测试经 `RLINF_EXT_MODULE=wm_remote` 加载后端，让 RLinf 的 `WorldModelEnv` 对模拟服务端执行一步。
+
+在 `rlinf/rlinf:agentic-rlinf0.4-maniskill_libero-rocm7.2` 镜像中用 RLinf `2596b45` 运行（CPU）：`41 passed`。
+
+GPU 验证结果来自 RLinf#1567，这次迁移没有重跑（AMD Instinct MI325X，ROCm 7.2，vLLM-Omni 托管 BWM）：
 
 | 检查 | 结果 |
 |---|---|
-| 同一个固定 chunk，本地 `bwm` 对比 remote | 都是 `[1, 3, 50, 480, 640]` float32，取值在 [-1, 1]；发出的动作与本地输入一致（最大绝对差 0） |
+| 同一个固定 chunk，本地 `bwm` 对比 remote | 都是 `[1, 3, 50, 480, 640]` float32，取值在 `[-1, 1]`；发出的动作与本地输入一致（最大绝对差 0） |
 | BWM RoboTwin `adjust_bottle` 配 pi0.5 跑一步 PPO，2 个 env | 退出码 0；8 个请求都返回 200；T5 判分器正常运行；loss 无 NaN/Inf；policy 权重有变化 |
 
-这些检查只验证接入路径，不涉及生成质量、学习效果或速度。本地与 remote 的对比只看形状、dtype、取值范围和动作，不比像素。
+这些 GPU 验证只覆盖接入路径，不涉及生成质量、学习效果或速度。本地与 remote 的对比只看形状、dtype、取值范围和动作，不比像素。
