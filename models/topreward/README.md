@@ -31,28 +31,33 @@ models/topreward/
 
 ## Install
 
-Install RLinf with the Wan world model and OpenVLA-OFT, from an RLinf checkout:
+Install RLinf with the Wan world model and OpenVLA-OFT, from an RLinf checkout, and activate the virtual environment the script creates there:
 
 ```bash
 bash requirements/install.sh embodied --model openvla-oft --env wan
+source .venv/bin/activate
 ```
 
-Then, from the RLinf-Hub root, upgrade transformers in that environment for Qwen3-VL:
+Then, in the same shell and from the RLinf-Hub root, upgrade transformers in that environment for Qwen3-VL:
 
 ```bash
 python -m pip install -r models/topreward/requirements.txt
 ```
 
-Download the Wan checkpoint and the OpenVLA-OFT SFT checkpoint of the suite as in RLinf's [Wan example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/wan.html), and [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) from Hugging Face.
+Download the Wan checkpoint and the OpenVLA-OFT SFT checkpoint of the suite as in RLinf's [Wan example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/wan.html), and [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) from Hugging Face:
+
+```bash
+hf download Qwen/Qwen3-VL-8B-Instruct --local-dir /path/to/Qwen3-VL-8B-Instruct
+```
 
 ## Usage
 
-From the RLinf-Hub root, export the module so RLinf registers the backend in the driver and every Ray worker:
+From the RLinf-Hub root, put the module and RLinf on `PYTHONPATH` so RLinf registers the backend in the driver and every Ray worker. RLinf's Docker images do not install the `rlinf` package, so `$RLINF_PATH` has to be on the path there too:
 
 ```bash
-export PYTHONPATH="$PWD/models/topreward${PYTHONPATH:+:$PYTHONPATH}"
-export RLINF_EXT_MODULE=topreward
 export RLINF_PATH=/path/to/RLinf
+export PYTHONPATH="$PWD/models/topreward:$RLINF_PATH${PYTHONPATH:+:$PYTHONPATH}"
+export RLINF_EXT_MODULE=topreward
 export EMBODIED_PATH="$RLINF_PATH/examples/embodiment"
 ```
 
@@ -75,15 +80,17 @@ python "$EMBODIED_PATH/train_embodied_agent.py" \
 
 | Key | Default | Meaning |
 |---|---|---|
-| `from_pretrained` | — | Qwen3-VL path |
+| `from_pretrained` | — | Qwen3-VL local directory or Hugging Face repo ID |
 | `success_prob_threshold` | `0.46` | `exp(log P(" True"))` at or above this is a success |
 | `window_frames` | `16` | frames per call, ending at the chunk boundary |
 | `fps` | `2.0` | passed to the processor's `video_metadata`; it drives the temporal encoding |
+| `dtype` | `bfloat16` | torch dtype name the VLM is loaded in |
+| `attn_implementation` | `eager` | attention implementation passed to `from_pretrained` |
 
 Two things to know before tuning:
 
-- **The window is the sensitive knob, not the threshold.** Scoring one action chunk alone loses the separation between succeeding and failing episodes; letting the call also see the previous chunk restores it. The backend drops a slot's cached frames when the env restarts that slot, so a window never spans two episodes.
-- **The prompt asserts, it does not ask.** A question-style prompt scored an unrelated instruction higher than the correct one on the same frames.
+- **Tune the window first.** Scores of one action chunk alone barely separate succeeding from failing episodes; a window that also covers the previous chunk separates them again, while moving the threshold changes little. The backend drops a slot's cached frames when the env restarts that slot, so a window always stays inside one episode.
+- **The built-in prompt is a statement.** `TOPRewardModel` tells the VLM that the video completes the task instruction and reads the probability of `True`; the prompt is fixed in the code and has no config key. A question-style prompt scored an unrelated instruction higher than the correct one on the same frames.
 
 ## Verification and Results
 
@@ -102,4 +109,4 @@ Task-level results, from RLinf#1554 and not re-run for this move: `Wan + OpenVLA
 | Spatial | `44.8%` | `57.4%` | `56.0%` |
 | Object | `34.2%` | `36.8%` | `34.8%` |
 
-Both gaps between the two scorers sit inside the 3.1-point standard error. The object row reuses the threshold and window calibrated on spatial. On object both scorers gain little over the base, so that row shows the scorer transfers across suites, not that the recipe is strong on object. Cost is one VLM forward per env slot per action chunk.
+Both gaps between the two scorers sit inside the 3.1-point standard error. The object row reuses the threshold and window calibrated on spatial. On object both scorers gain little over the base, so that row shows only that the scorer transfers across suites. Cost is one VLM forward per env slot per action chunk.
