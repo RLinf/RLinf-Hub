@@ -46,7 +46,7 @@ from android_world_adapter.sampling import (
     validate_dispatch_state,
 )
 
-from .admission import Admission, Effect, encode, seal_episode
+from .admission import Admission, Effect, encode, input_record, seal_episode
 from .grading import Finding, Outcome, grade
 from .start_evidence import capture_start, compare_start, record_comparison
 from .video import VideoSession
@@ -133,6 +133,7 @@ class Decision:
     dispatch_rechecks: int | None = None
     stale_reason: str = ""
     start_source: dict | None = field(default=None, compare=False, repr=False)
+    inputs: dict | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -388,6 +389,9 @@ class _Episode:
         self.stage = "inference"
         if isinstance(self.session, VideoSession):
             self.session.request_frame(image, turn.prompt, frames)
+            inputs = self.session.records[-1]["inputs"]
+        else:
+            inputs = input_record(image, turn.prompt, frames)
         output = (
             infer.infer_with_history(image, turn.prompt, tuple(frames))
             if frames
@@ -398,7 +402,7 @@ class _Episode:
         if isinstance(self.session, VideoSession):
             self.session.reply_time = time.monotonic()
             self.session.reply(output)
-        self.record(output=output)
+        self.record(output=output, inputs=inputs)
         request_id = output.request_id
         if request_id is not None:
             if not isinstance(request_id, str) or not request_id.strip():

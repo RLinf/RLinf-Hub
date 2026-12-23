@@ -18,8 +18,6 @@ import io
 import json
 
 import pytest
-from PIL import Image
-
 from android_world_adapter import AndroidWorldSession
 from android_world_adapter.groups import replaceable, sample_group
 from android_world_adapter.sampling import Action, ModelOutput, decode_action
@@ -28,6 +26,9 @@ from android_world_adapter.trajectory import (
     ObservationPolicy,
     sample_trajectory,
 )
+from PIL import Image
+
+from tests.test_admission import output as traced_output
 from tests.test_session import WifiDevice, WifiTask
 
 
@@ -304,7 +305,6 @@ def test_partial_native_progress_is_not_a_binary_miss():
 
 def test_sglang_missing_finish_reason_cannot_trigger_a_tap(monkeypatch):
     import requests
-
     from android_world_adapter.vlm_step import SGLangBackend
 
     def post(url, **kwargs):
@@ -473,7 +473,10 @@ def test_dispatch_requires_stable_recovery_before_reusing_reply(frames, restored
         assert result.steps[0].dispatch_rechecks is None
         reads = 2 if frames[1] in "cwe" else 5
         assert device.pending == frames[reads:]
-        assert replaceable(result) == (frames in ("bbbbbs", "bsbbb"))
+        assert (result.environment_fault == "undispatched_pixel_drift") == (
+            frames in ("bbbbbs", "bsbbb")
+        )
+        assert not replaceable(result)  # No generation evidence.
 
 
 @pytest.mark.parametrize("changes_again", [True, False])
@@ -512,7 +515,6 @@ def test_constrained_chat_uses_device_contract_for_every_decision(
     monkeypatch, normalized
 ):
     import requests
-
     from android_world_adapter.vlm_step import SGLangBackend
 
     payloads = []
@@ -573,7 +575,6 @@ def test_constraint_rejection_never_retries_or_relaxes_validation(
     monkeypatch, status, reply, stage
 ):
     import requests
-
     from android_world_adapter.vlm_step import SGLangBackend
 
     calls = []
@@ -995,23 +996,48 @@ def test_no_retry_for_invalid_generation():
     assert not group.replaced and group.episodes[0].reward == 0
 
 
-def test_replacement_keeps_ids_from_quarantined_attempt():
-    class Device(WifiDevice):
-        drift = False
+class PixelDriftDevice(WifiDevice):
+    drift = False
 
-        def get_state(self, wait_to_stabilize=False):
-            state = super().get_state(wait_to_stabilize)
-            if self.drift:
-                state.pixels[2:7, -1] = 128
-            return state
+    def get_state(self, wait_to_stabilize=False):
+        state = super().get_state(wait_to_stabilize)
+        if self.drift:
+            state.pixels[2:7, -1] = 128
+        return state
 
-    device = Device()
-    sessions = iter([episode(device), episode()])
-    ids = iter(["original", "original", "next"])
 
-    def infer(*_):
+@pytest.mark.parametrize(
+    "case", ["completed", "unavailable", "wrong_input", "prior_missing"]
+)
+def test_pixel_drift_cannot_replace_reports_or_unverified_history(case):
+    device = PixelDriftDevice()
+
+    def infer(png, prompt):
+        if case == "prior_missing" and not device.taps:
+            return ModelOutput(CLICK, request_id="first")
         device.drift = True
-        return ModelOutput(DONE, request_id=next(ids))
+        action = {"completed": DONE, "unavailable": BLOCKED}.get(case, CLICK)
+        return traced_output(
+            b"other" if case == "wrong_input" else png, prompt, action, 2
+        )
+
+    result = sample_trajectory(
+        episode(device), infer, max_steps=2, policy=ObservationPolicy(max_replans=0)
+    )
+    assert result.environment_fault == "undispatched_pixel_drift"
+    assert result.reward is None and not replaceable(result)
+    assert device.taps == ([(12, 3)] if case == "prior_missing" else [])
+
+
+def test_replacement_keeps_ids_from_quarantined_attempt():
+    device = PixelDriftDevice()
+    sessions = iter([episode(device), episode()])
+    replies = iter([(CLICK, 1), (DONE, 1), (DONE, 2)])
+
+    def infer(png, prompt):
+        device.drift = True
+        action, request_id = next(replies)
+        return traced_output(png, prompt, action, request_id)
 
     group = sample_group(
         lambda: next(sessions),

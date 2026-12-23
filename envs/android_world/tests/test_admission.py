@@ -21,7 +21,6 @@ from itertools import count
 
 import numpy as np
 import pytest
-
 from android_world_adapter.admission import (
     Effect,
     check_evidence,
@@ -40,6 +39,7 @@ from android_world_adapter.trajectory import (
     sample_trajectory,
 )
 from android_world_adapter.video import Selection, VideoSession, region_image, thumbnail
+
 from tests.test_session import WifiDevice, WifiTask
 from tests.test_video_recovery import make_tree
 
@@ -62,10 +62,6 @@ class Device(WifiDevice):
 
     def execute_action(self, action):
         super().execute_action(action)
-        # The synthetic video must advance past dispatch even on coarse clocks.
-        stamp = time.monotonic()
-        while time.monotonic() == stamp:
-            time.sleep(0.001)
         self.publish()
 
 
@@ -91,7 +87,12 @@ def session(path):
     v = s.video
 
     def publish():
-        stamp = time.monotonic() if v.history else v.origin
+        stamp = v.origin
+        if v.history:
+            # Both injected pulses and post-dispatch frames need distinct MP4 timestamps.
+            start = time.monotonic()
+            while (stamp := time.monotonic()) == start:
+                time.sleep(0.001)
         rgb = device.get_state().pixels
         v.history.append((stamp, region_image(rgb)))
         v.latest = stamp, rgb, thumbnail(rgb)
@@ -556,9 +557,8 @@ def test_only_complete_scored_groups_can_be_uniform(rewards, expected):
 
 
 def test_historical_selection_reuses_live_control_comparison(tmp_path):
-    from google.protobuf.json_format import MessageToJson
-
     from android_world_adapter.observations import Evidence
+    from google.protobuf.json_format import MessageToJson
 
     selected = {"tree": "b", "first_tree": "a", "pts": 0, "held": True, "verified": 4}
     events = [

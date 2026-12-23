@@ -24,6 +24,7 @@ import grpc
 from android_env.components.errors import AndroidEnvError
 
 from android_world_adapter import AndroidWorldSession
+from android_world_adapter.admission import protocol
 from android_world_adapter.sampling import InferenceBackend
 from android_world_adapter.trajectory import (
     JsonActionCodec,
@@ -148,10 +149,23 @@ def replaceable(ep: TrajectoryResult) -> bool:
         ep.environment_fault == "undispatched_pixel_drift"
         and ep.status == "dispatch_error"
         and ep.label == "sampling_drift"
-        and last.output is not None
         and last.action is not None
+        and not last.action.terminal
         and last.transition is None
         and bool(last.stale_reason)
+        # A replacement discards the whole attempt, not just the stale turn.
+        and all(
+            step.output is not None
+            and step.inputs is not None
+            and protocol(
+                step.output.training_trace,
+                step.output.request_id,
+                step.output.text,
+                step.inputs,
+            )
+            is not None
+            for step in ep.steps
+        )
     )
 
 

@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import pytest
-
 from android_world_adapter.group_acceptance import summarize
 
 
