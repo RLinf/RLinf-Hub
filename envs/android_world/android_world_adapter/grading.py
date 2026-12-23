@@ -14,6 +14,7 @@
 
 """Separate the task verdict from collection integrity and group eligibility."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -40,6 +41,26 @@ class Finding:
     outcome: Outcome
     clause: str
     facts: dict
+
+    def supported_by(self, goal: str, prompts: Iterable[str]) -> Outcome:
+        """Check that the evidence refers to a clause visible on every turn."""
+        if self.outcome in ("unknown", "unclear_instruction", "partial", "unsupported"):
+            return self.outcome
+        clause = self.clause
+        if not (
+            isinstance(clause, str)
+            and clause.strip()
+            and clause in goal
+            and all(clause in prompt for prompt in prompts)
+        ):
+            return "unclear_instruction"
+        if (
+            not isinstance(self.facts, dict)
+            or not self.facts
+            or any(v is None for v in self.facts.values())
+        ):
+            return "unknown"
+        return self.outcome
 
 
 @dataclass(frozen=True)

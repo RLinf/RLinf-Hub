@@ -14,19 +14,18 @@
 
 """Serial, fixed-policy comparisons of independent Android episodes."""
 
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 from statistics import pvariance
 
-import grpc
-from android_env.components.errors import AndroidEnvError
-
 from android_world_adapter import AndroidWorldSession
 from android_world_adapter.admission import protocol
 from android_world_adapter.sampling import InferenceBackend
 from android_world_adapter.trajectory import (
+    DEFAULT_CODEC,
+    DEFAULT_POLICY,
+    SESSION_ERRORS,
     JsonActionCodec,
     ObservationPolicy,
     Scenario,
@@ -34,9 +33,6 @@ from android_world_adapter.trajectory import (
     Verifier,
     sample_trajectory,
 )
-
-_DEFAULT_CODEC = JsonActionCodec()
-_DEFAULT_POLICY = ObservationPolicy()
 
 
 @dataclass(frozen=True)
@@ -190,8 +186,8 @@ def sample_group(
     *,
     group_size: int,
     max_steps: int,
-    codec: JsonActionCodec = _DEFAULT_CODEC,
-    policy: ObservationPolicy = _DEFAULT_POLICY,
+    codec: JsonActionCodec = DEFAULT_CODEC,
+    policy: ObservationPolicy = DEFAULT_POLICY,
     constrained: bool = False,
     allowed_apps: tuple[str, ...] = (),
     scenario: Scenario = "available",
@@ -216,35 +212,26 @@ def sample_group(
     seen = set()
     replaced = []
 
-    def attempt(factory):
+    def attempt(factory, *args):
         try:
-            session = factory()
-        except (
-            OSError,
-            ValueError,
-            RuntimeError,
-            grpc.RpcError,
-            AndroidEnvError,
-            subprocess.SubprocessError,
-        ) as exc:
-            result = TrajectoryResult(
+            session = factory(*args)
+        except SESSION_ERRORS as exc:
+            return TrajectoryResult(
                 "session_error", scenario, (), detail=f"{type(exc).__name__}: {exc}"
             )
-        else:
-            result = sample_trajectory(
-                session,
-                infer,
-                max_steps=max_steps,
-                codec=codec,
-                policy=policy,
-                constrained=constrained,
-                allowed_apps=allowed_apps,
-                scenario=scenario,
-                verify=verify,
-                seen_request_ids=seen,
-                expected_start=start,
-            )
-        return result
+        return sample_trajectory(
+            session,
+            infer,
+            max_steps=max_steps,
+            codec=codec,
+            policy=policy,
+            constrained=constrained,
+            allowed_apps=allowed_apps,
+            scenario=scenario,
+            verify=verify,
+            seen_request_ids=seen,
+            expected_start=start,
+        )
 
     for position in range(1, group_size + 1):
         result = attempt(make_session)
@@ -252,7 +239,7 @@ def sample_group(
             start = result.steps[0]
         if replacement is not None and replaceable(result):
             replaced.append((position, result))
-            result = attempt(lambda position=position: replacement(position))
+            result = attempt(replacement, position)
         episodes.append(result)
         if result.status in ("duplicate_response_error", "different_start_error"):
             failure = failure or result.status.removesuffix("_error")
@@ -260,18 +247,6 @@ def sample_group(
             failure = failure or "unscored"
         if failure and not continue_after_failure and replacement is None:
             break
-    if failure:
-        return GroupResult(
-            failure,
-            tuple(episodes),
-            requested_size=group_size,
-            replaced=tuple(replaced),
-        )
-    variance = pvariance([result.reward for result in episodes])
-    return GroupResult(
-        "contrast" if variance else "uniform",
-        tuple(episodes),
-        variance,
-        group_size,
-        tuple(replaced),
-    )
+    variance = None if failure else pvariance([ep.reward for ep in episodes])
+    status = failure or ("contrast" if variance else "uniform")
+    return GroupResult(status, tuple(episodes), variance, group_size, tuple(replaced))

@@ -16,7 +16,7 @@
 
 import json
 import tempfile
-from contextlib import ExitStack
+from contextlib import nullcontext
 from pathlib import Path
 
 from android_world.task_evals.single.clock import ClockTimerEntry
@@ -29,7 +29,7 @@ from .grading import Finding
 from .groups import GroupResult, sample_group
 from .phone_tasks import WifiAndApp, _wifi_enabled, verify_wifi_app
 from .sampling import InferenceBackend
-from .trajectory import JsonActionCodec, ObservationPolicy
+from .trajectory import JsonActionCodec, ObservationPolicy, TrajectoryResult
 
 
 def _witness(s):
@@ -98,6 +98,40 @@ def _fixture(name):
     )
 
 
+def _write_ledger(folder: Path, **ledger) -> None:
+    with (folder / "experiment.json").open("x", encoding="utf-8") as f:
+        json.dump(ledger, f, ensure_ascii=False, indent=2)
+
+
+def _entry(i: int, ep: TrajectoryResult, retry: bool = False) -> dict:
+    return {
+        "position": i,
+        "directory": f"{i}-retry" if retry else str(i),
+        "status": ep.status,
+        "label": ep.label,
+        "reward": ep.reward,
+        "detail": ep.detail,
+        "exclusions": ep.exclusions,
+        "eligible": ep.trainable,
+        "replies": sum(step.output is not None for step in ep.steps),
+        "environment_fault": ep.environment_fault,
+    }
+
+
+def _stats(episodes) -> dict:
+    attempts = list(episodes)
+    rewards = [ep.reward for ep in attempts if ep.reward is not None]
+    eligible = [ep.reward for ep in attempts if ep.trainable]
+    return {
+        "attempts": len(attempts),
+        "scored": len(rewards),
+        "negative": rewards.count(0),
+        "eligible_negative": eligible.count(0),
+        "eligible": len(eligible),
+        "unscored": len(attempts) - len(rewards),
+    }
+
+
 def collect_group(
     name: str,
     backend: InferenceBackend,
@@ -140,16 +174,21 @@ def collect_group(
         "seed": seed,
         "probe": _witness,
     }
-    with ExitStack() as stack:
+    plan = {
+        "requested": size,
+        "snapshot": snapshot,
+        "retry_environment": retry_environment,
+    }
+    storage = (
+        tempfile.TemporaryDirectory(prefix="aw-parent-") if snapshot else nullcontext()
+    )
+    with storage as home:
         if snapshot:
             from .snapshot import Branch, Snapshot
 
-            home = Path(
-                stack.enter_context(tempfile.TemporaryDirectory(prefix="aw-parent-"))
-            )
             try:
                 parent = Snapshot(
-                    home,
+                    Path(home),
                     folder / "parent",
                     policy,
                     console_port=console_port,
@@ -158,21 +197,15 @@ def collect_group(
                 )
             except Exception as exc:
                 # No candidate was sampled. Keep this group in the denominator.
-                with (folder / "experiment.json").open("x", encoding="utf-8") as f:
-                    json.dump(
-                        {
-                            "requested": size,
-                            "snapshot": True,
-                            "retry_environment": retry_environment,
-                            "group_status": "parent_error",
-                            "trainable": False,
-                            "detail": f"{type(exc).__name__}: {exc}",
-                            "slots": [],
-                            "replaced": [],
-                        },
-                        f,
-                        indent=2,
-                    )
+                _write_ledger(
+                    folder,
+                    **plan,
+                    group_status="parent_error",
+                    trainable=False,
+                    detail=f"{type(exc).__name__}: {exc}",
+                    slots=[],
+                    replaced=[],
+                )
                 raise
 
         def make(position=None):
@@ -210,53 +243,21 @@ def collect_group(
     if experiment or snapshot or retry_environment:
         originals = dict(group.replaced)
 
-        def entry(i, ep, retry=False):
-            return {
-                "position": i,
-                "directory": f"{i}-retry" if retry else str(i),
-                "status": ep.status,
-                "label": ep.label,
-                "reward": ep.reward,
-                "detail": ep.detail,
-                "exclusions": ep.exclusions,
-                "eligible": ep.trainable,
-                "replies": sum(step.output is not None for step in ep.steps),
-                "environment_fault": ep.environment_fault,
-            }
-
-        def stats(episodes):
-            episodes = list(episodes)
-            return {
-                "attempts": len(episodes),
-                "scored": sum(ep.reward is not None for ep in episodes),
-                "negative": sum(ep.reward == 0 for ep in episodes),
-                "eligible_negative": sum(
-                    ep.reward == 0 and ep.trainable for ep in episodes
-                ),
-                "eligible": sum(ep.trainable for ep in episodes),
-                "unscored": sum(ep.reward is None for ep in episodes),
-            }
-
-        ledger = {
-            "selection": {
-                "first": stats(
-                    originals.get(i, ep) for i, ep in enumerate(group.episodes, 1)
-                ),
-                "replacement": stats(group.episodes[i - 1] for i in originals),
-                "final": stats(group.episodes),
+        episodes = group.episodes
+        first = (originals.get(i, ep) for i, ep in enumerate(episodes, 1))
+        _write_ledger(
+            folder,
+            **plan,
+            selection={
+                "first": _stats(first),
+                "replacement": _stats(episodes[i - 1] for i in originals),
+                "final": _stats(episodes),
             },
-            "requested": size,
-            "snapshot": snapshot,
-            "retry_environment": retry_environment,
-            "regional_recheck": regional_recheck,
-            "group_status": group.status,
-            "exclusions": group.exclusions,
-            "trainable": group.trainable,
-            "replaced": [entry(i, ep) for i, ep in group.replaced],
-            "slots": [
-                entry(i, ep, i in originals) for i, ep in enumerate(group.episodes, 1)
-            ],
-        }
-        with (folder / "experiment.json").open("x", encoding="utf-8") as f:
-            json.dump(ledger, f, ensure_ascii=False, indent=2)
+            regional_recheck=regional_recheck,
+            group_status=group.status,
+            exclusions=group.exclusions,
+            trainable=group.trainable,
+            replaced=[_entry(i, ep) for i, ep in group.replaced],
+            slots=[_entry(i, ep, i in originals) for i, ep in enumerate(episodes, 1)],
+        )
     return group

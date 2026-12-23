@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .observations import Evidence, indexed, read_forest
+from .observations import Evidence, indexed, read_events, read_forest
 
 
 def digest(data):
@@ -458,9 +458,7 @@ def _verify_turn(session, result, evidence, files, i, reasons):
         and not session.recovered
     ):
         reasons.add("pre_dispatch_mismatch")
-    if not hasattr(session.video, "pixel_changes") or not _stable_until_handoff(
-        record, session.video.pixel_changes
-    ):
+    if not _stable_until_handoff(record, session.video.pixel_changes):
         reasons.add("unverified_display_window")
     if not check_evidence(evidence, record, i, files, root):
         reasons.add("incomplete_evidence")
@@ -472,10 +470,7 @@ def _verify_turn(session, result, evidence, files, i, reasons):
         ):
             reasons.add("transition_mismatch")
     recipe = protocol(
-        record.get("training_trace"),
-        record.get("request_id"),
-        record["text"],
-        inputs,
+        record.get("training_trace"), record.get("request_id"), record["text"], inputs
     )
     if recipe is None or record["finish_reason"] != "stop":
         reasons.add("missing_or_invalid_generation")
@@ -483,9 +478,9 @@ def _verify_turn(session, result, evidence, files, i, reasons):
     if "action_id" in record:
         if not record.get("receipt") or f"{record['action_id']}.sending" not in files:
             reasons.add("missing_receipt")
-        if getattr(
-            session, "requires_initial_file", False
-        ) and not verify_device_witnesses(record, i, evidence, root):
+        if session.requires_initial_file and not verify_device_witnesses(
+            record, i, evidence, root
+        ):
             reasons.add("unverified_device_effect")
         if record.get("effect", {}).get("verdict") == "changed":
             sent = [c["sent"] for c in record["calls"] if c["actuation"]]
@@ -530,18 +525,12 @@ def seal_episode(session, result, goal):
         for k in ("screen.mp4", "events.jsonl")
     ):
         reasons.add("missing_recording")
-    if (
-        "initial.json" in files or getattr(session, "requires_initial_file", False)
-    ) and (
+    if ("initial.json" in files or session.requires_initial_file) and (
         "initial.json" not in files
         or files["initial.json"] != session.initial_fingerprint
     ):
         reasons.add("initial_evidence_mismatch")
-    events = (
-        [json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()]
-        if "events.jsonl" in files
-        else []
-    )
+    events = read_events(root) if "events.jsonl" in files else []
     evidence = Evidence(events)
     if not recording_covers(root / "screen.mp4", evidence.by_kind["selected"]):
         reasons.add("unmatched_video_pts")
@@ -555,9 +544,7 @@ def seal_episode(session, result, goal):
         or any(e.get("episode_id") != session.episode_id for e in events)
     ):
         reasons.add("incomplete_log")
-    if not evidence.captures_match(
-        files, getattr(session, "requires_tree_digests", False)
-    ):
+    if not evidence.captures_match(files, session.requires_tree_digests):
         reasons.add("incomplete_evidence")
     if not verify_terminal(evidence, files, result):
         reasons.add("unverified_terminal")
@@ -599,12 +586,7 @@ def seal_episode(session, result, goal):
             "files": files,
             "records": records,
             "native_score": result.native_score,
-            "report_correct": result.report_correct,
-            "label": result.label,
-            "label_status": result.label_status,
-            "outcome": result.outcome,
-            "reward": result.reward,
-            "termination": result.termination,
+            **result.assessment(),
             "exclusions": reasons,
         }
     )

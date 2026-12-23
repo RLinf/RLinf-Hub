@@ -20,7 +20,7 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from time import sleep
 from typing import TYPE_CHECKING, Literal
 
@@ -55,6 +55,14 @@ from .video import VideoSession
 if TYPE_CHECKING:
     from android_world.env.interface import State
 
+SESSION_ERRORS = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    grpc.RpcError,
+    AndroidEnvError,
+    subprocess.SubprocessError,
+)
 Scenario = Literal["available", "recoverable", "unavailable"]
 Verifier = Callable[[AndroidWorldSession, tuple[Transition, ...]], Outcome | Finding]
 
@@ -93,25 +101,18 @@ class JsonActionCodec:
     ) -> str:
         """Expose only the task, action contract and prior device decisions."""
         units = "integers 0 to 999 per axis" if self.normalized else "integer pixels"
-        apps = (
-            f"open_app with app_name in {json.dumps(allowed_apps)}. "
-            if allowed_apps
-            else ""
-        )
-        touches = (
-            "click or long_press"
-            if self.verified_only
-            else "click, long_press or double_tap"
-        )
-        extra = (
-            ""
-            if self.verified_only
-            else (
+        apps = ""
+        if allowed_apps:
+            apps = f"open_app with app_name in {json.dumps(allowed_apps)}. "
+        touches = "click or long_press"
+        extra = enter = ""
+        if not self.verified_only:
+            touches = "click, long_press or double_tap"
+            enter = "keyboard_enter "
+            extra = (
                 "scroll or swipe with direction up, down, left or right. "
                 "input_text with printable ASCII text in the focused field (submits with Enter). "
             )
-        )
-        enter = "" if self.verified_only else "keyboard_enter "
         previous = ""
         if self.include_history:
             actions = json.dumps([action.as_dict() for action in history])
@@ -173,6 +174,17 @@ class TrajectoryResult:
     admission: Admission | None = None
     label: str = "unresolved"
     environment_fault: str | None = None
+
+    def assessment(self) -> dict:
+        """Fields shared by the evaluation event and the sealed episode."""
+        return {
+            "label": self.label,
+            "label_status": self.label_status,
+            "outcome": self.outcome,
+            "termination": self.termination,
+            "report_correct": self.report_correct,
+            "reward": self.reward,
+        }
 
     @property
     def label_status(self) -> str:
@@ -285,28 +297,10 @@ def _judge(
             raise SessionFailure("Verifier encountered a failed session")
         finding = raw if isinstance(raw, Finding) else Finding(raw, "", {})
         outcome = finding.outcome
-        needs_basis = isinstance(raw, Finding) or getattr(
-            session, "requires_initial_file", False
-        )
-        if needs_basis and outcome not in (
-            "unknown",
-            "unclear_instruction",
-            "partial",
-            "unsupported",
-        ):
-            if (
-                not isinstance(finding.clause, str)
-                or not finding.clause.strip()
-                or finding.clause not in session.task.goal
-                or not all(finding.clause in step.prompt for step in result.steps)
-            ):
-                outcome = "unclear_instruction"
-            elif (
-                not isinstance(finding.facts, dict)
-                or not finding.facts
-                or any(v is None for v in finding.facts.values())
-            ):
-                outcome = "unknown"
+        if isinstance(raw, Finding) or getattr(session, "requires_initial_file", False):
+            outcome = finding.supported_by(
+                session.task.goal, (step.prompt for step in result.steps)
+            )
         proof = {"outcome": outcome, "clause": finding.clause, "facts": finding.facts}
         answers.append(encode(proof))
         if recorded:
@@ -314,16 +308,8 @@ def _judge(
     if answers[0] != answers[-1]:
         raise ValueError("Conflicting independent verifier reads")
     verdict = grade(outcome, result.termination, result.native_score, result.scenario)
-    if verdict.reward is None:
-        return replace(result, outcome=outcome, label=verdict.label)
-    return replace(
-        result,
-        status="scored",
-        outcome=outcome,
-        label=verdict.label,
-        report_correct=verdict.report_correct,
-        reward=verdict.reward,
-    )
+    status = "scored" if verdict.reward is not None else result.status
+    return replace(result, status=status, outcome=outcome, **asdict(verdict))
 
 
 def _check_options(
@@ -377,48 +363,51 @@ class _Episode:
     steps: list[Decision] = field(default_factory=list)
     discarded: list[Decision] = field(default_factory=list)
 
-    def record(self, **fields) -> None:
+    @property
+    def recording(self) -> VideoSession | None:
+        return self.session if isinstance(self.session, VideoSession) else None
+
+    def record(self, **fields) -> Decision:
         self.steps[-1] = replace(self.steps[-1], **fields)
+        return self.steps[-1]
+
+    def check_start(self, image: bytes) -> None:
+        turn = self.steps[-1]
+        expected = self.expected_start
+        video = self.recording
+        if video:
+            self.stage = "audit"
+            turn = self.record(start_source=capture_start(video, turn, image))
+        comparison = {"matched": None}
+        if expected is not None:
+            self.stage = "different_start"
+            comparison = compare_start(expected, turn)
+        if video:
+            self.stage = "audit"
+            record_comparison(video, turn, expected, comparison)
+            self.stage = "initialization"
+            video.verify_start()
+            baseline = expected.start_source if expected is not None else None
+            if baseline and baseline["fingerprint"] != turn.start_source["fingerprint"]:
+                raise ValueError("Group initialization fingerprint changed")
+        if comparison["matched"] is False:
+            self.stage = "different_start"
+            error = ValueError("Group initial prompt or observation changed")
+            if comparison["prompt_equal"] and not self.discarded:
+                self.retry_error = error
+            raise error
 
     def request(
         self, infer: InferenceBackend, image: bytes, frames: deque[tuple[bytes, Action]]
     ) -> str:
-        expected_start = self.expected_start
-        turn = self.steps[-1]
         if len(self.steps) == 1:
-            video = isinstance(self.session, VideoSession)
-            if video:
-                self.stage = "audit"
-                self.record(start_source=capture_start(self.session, turn, image))
-                turn = self.steps[-1]
-            comparison = {"matched": None}
-            if expected_start is not None:
-                self.stage = "different_start"
-                comparison = compare_start(expected_start, turn)
-            if video:
-                self.stage = "audit"
-                record_comparison(self.session, turn, expected_start, comparison)
-                self.stage = "initialization"
-                self.session.verify_start()
-                if (
-                    expected_start is not None
-                    and expected_start.start_source
-                    and (
-                        expected_start.start_source["fingerprint"]
-                        != turn.start_source["fingerprint"]
-                    )
-                ):
-                    raise ValueError("Group initialization fingerprint changed")
-            if comparison["matched"] is False:
-                self.stage = "different_start"
-                error = ValueError("Group initial prompt or observation changed")
-                if comparison["prompt_equal"] and not self.discarded:
-                    self.retry_error = error
-                raise error
+            self.check_start(image)
+        turn = self.steps[-1]
         self.stage = "inference"
-        if isinstance(self.session, VideoSession):
-            self.session.request_frame(image, turn.prompt, frames)
-            inputs = self.session.records[-1]["inputs"]
+        video = self.recording
+        if video:
+            video.request_frame(image, turn.prompt, frames)
+            inputs = video.records[-1]["inputs"]
         else:
             inputs = input_record(image, turn.prompt, frames)
         output = (
@@ -428,9 +417,9 @@ class _Episode:
         )
         if not isinstance(output, ModelOutput) or not isinstance(output.text, str):
             raise TypeError("Invalid model response")
-        if isinstance(self.session, VideoSession):
-            self.session.reply_time = time.monotonic()
-            self.session.reply(output)
+        if video:
+            video.reply_time = time.monotonic()
+            video.reply(output)
         self.record(output=output, inputs=inputs)
         request_id = output.request_id
         if request_id is not None:
@@ -459,8 +448,8 @@ class _Episode:
             )
         except StaleObservation as exc:
             recovery = None
-            if isinstance(self.session, VideoSession):
-                recovery = self.session.recover_undispatched(
+            if video := self.recording:
+                recovery = video.recover_undispatched(
                     size, turn.observation, turn.action, exc, budget
                 )
             if recovery is None:
@@ -484,20 +473,141 @@ class _Episode:
     ) -> "State":
         self.stage = "settle"
         action = self.steps[-1].action if before is not None else None
-        if isinstance(self.session, VideoSession):
-            state = self.session.select_frame(size, before, self.policy, action)
+        if video := self.recording:
+            state = video.select_frame(size, before, self.policy, action)
+            if before is None:
+                # A discarded reply must not overwrite the last verified endpoint.
+                return state
         else:
             state = self.policy.settle(
                 self.session, size, previous, before=before, action=action
             )
-        # Keep the original verified endpoint if a video reply is discarded.
-        if self.steps and (
-            before is not None or not isinstance(self.session, VideoSession)
-        ):
+        if self.steps:
             self.record(
                 transition=replace(self.steps[-1].transition, next_observation=state)
             )
         return state
+
+    def run(
+        self,
+        state: "State",
+        size: tuple[int, int],
+        goal: str,
+        infer: InferenceBackend,
+        codec: JsonActionCodec,
+        allowed_apps: tuple[str, ...],
+        max_steps: int,
+    ) -> tuple["State", str]:
+        """Return the last settled state and the reason the decision loop stopped."""
+        from PIL import Image
+
+        video = self.recording
+        frames: deque[tuple[bytes, Action]] = deque(maxlen=codec.history_frames)
+        while len(self.steps) < max_steps:
+            self.stage = "observation"
+            png = io.BytesIO()
+            Image.fromarray(state.pixels).save(png, format="PNG")
+            image = png.getvalue()
+            self.stage = "adapter"
+            history = tuple(step.action for step in self.steps)
+            prompt = codec.prompt(
+                goal, size, history, max_steps - len(history), allowed_apps
+            )
+            self.steps.append(Decision(state, prompt))
+            text = self.request(infer, image, frames)
+            self.stage = "adapter"
+            action = normalize_action(
+                codec.parse(text),
+                size,
+                normalized=codec.normalized,
+                allowed_apps=allowed_apps,
+            )
+            self.record(action=action)
+            if video:
+                video.records[-1]["proposed"] = action.as_dict()
+            before = self.check_freshness(size)
+            if before is None:
+                state = self.settle(size)
+                continue
+            if video:
+                video.prepare(action, before)
+            if action.terminal:
+                return state, action.type
+            transition = checked_step(self.session, action, size)
+            self.record(transition=transition)
+            state = self.settle(
+                size,
+                transition.next_observation,
+                before=None if action.type == "wait" and not video else before,
+            )
+            frames.append((image, action))
+        return state, "step_limit"
+
+    def failure(self, exc, scenario, termination, score) -> TrajectoryResult:
+        recording = self.recording
+        detail = f"{type(exc).__name__}: {exc}"
+        if exc.__cause__:
+            detail += f": {exc.__cause__}"
+        notes = getattr(exc, "__notes__", ())
+        for note in notes:
+            detail += f"; {note}"
+        # Cleanup can replace the original exception or annotate it. Neither
+        # failure may inherit permission to retry a stale observation.
+        fault = None
+        if self.retry_error is not None:
+            if self.retry_error is not exc or notes:
+                self.stage = "cleanup"
+            elif recording is None or not recording.recovered:
+                fault = (
+                    "undispatched_pixel_drift"
+                    if isinstance(exc, PixelMismatch)
+                    else "start_drift"
+                )
+        failure_label = {
+            "terminal_consistency": "sampling_drift",
+            "settle": "unconfirmed_effect",
+            "verification": "inconsistent_verification",
+            "dispatch": "unconfirmed_dispatch",
+            "different_start": "inconsistent_start",
+            "inference": "invalid_generation",
+            "initialization": "inconsistent_start",
+            "cleanup": "cleanup_failure",
+            "audit": "unverified_evidence",
+            "evaluation": "evaluation_failure",
+        }.get(self.stage, "unresolved")
+        if isinstance(exc, StaleObservation):
+            failure_label = (
+                "ambiguous_target"
+                if str(exc).startswith("Unresolved")
+                else "sampling_drift"
+            )
+        if recording is not None and recording.video.origin is not None:
+            try:
+                recording.log(
+                    "quarantined",
+                    stage=self.stage,
+                    detail=detail,
+                    label=failure_label,
+                    reward=None,
+                )
+            except OSError as log_error:
+                fault = None
+                detail += f" (audit unavailable {log_error})"
+        return TrajectoryResult(
+            f"{self.stage}_error",
+            scenario,
+            tuple(self.steps),
+            termination,
+            score,
+            detail=detail,
+            label=failure_label,
+            environment_fault=fault,
+            discarded=tuple(self.discarded),
+        )
+
+
+DEFAULT_CODEC = JsonActionCodec()
+DEFAULT_POLICY = ObservationPolicy()
 
 
 def sample_trajectory(
@@ -505,8 +615,8 @@ def sample_trajectory(
     infer: InferenceBackend,
     *,
     max_steps: int,
-    codec: JsonActionCodec = JsonActionCodec(),
-    policy: ObservationPolicy = ObservationPolicy(),
+    codec: JsonActionCodec = DEFAULT_CODEC,
+    policy: ObservationPolicy = DEFAULT_POLICY,
     constrained: bool = False,
     allowed_apps: tuple[str, ...] = (),
     scenario: Scenario = "available",
@@ -525,21 +635,19 @@ def sample_trajectory(
     """
     seen = set() if seen_request_ids is None else seen_request_ids
     episode = _Episode(session, policy, seen, expected_start)
-    frames: deque[tuple[bytes, Action]] = deque(maxlen=codec.history_frames)
+    video = episode.recording
     score = termination = None
     try:
         with session:
-            from PIL import Image
-
             _check_options(session, max_steps, scenario, verify, allowed_apps)
             state = session.reset(require_fresh=True)
             size = tuple(session.env.logical_screen_size)
             _validate(state, size)
             state = episode.settle(size, state)
-            if isinstance(session, VideoSession) and session.fingerprint is not None:
+            if video and video.fingerprint is not None:
                 episode.stage = "initialization"
-                session.initial_fingerprint = session.fingerprint(session)
-                session.log("initialization", fingerprint=session.initial_fingerprint)
+                video.initial_fingerprint = video.fingerprint(video)
+                video.log("initialization", fingerprint=video.initial_fingerprint)
                 # The probe can take time. Never issue a request on its stale input.
                 state = episode.settle(size, state)
             episode.stage = "precheck"
@@ -548,57 +656,11 @@ def sample_trajectory(
             episode.stage = "adapter"
             infer = _prepare_backend(infer, constrained, codec, size, allowed_apps)
             goal = session.task.goal
-            while len(episode.steps) < max_steps:
-                episode.stage = "observation"
-                png = io.BytesIO()
-                Image.fromarray(state.pixels).save(png, format="PNG")
-                image = png.getvalue()
-                episode.stage = "adapter"
-                history = tuple(step.action for step in episode.steps)
-                prompt = codec.prompt(
-                    goal, size, history, max_steps - len(history), allowed_apps
-                )
-                episode.steps.append(Decision(state, prompt))
-                text = episode.request(infer, image, frames)
-                episode.stage = "adapter"
-                action = normalize_action(
-                    codec.parse(text),
-                    size,
-                    normalized=codec.normalized,
-                    allowed_apps=allowed_apps,
-                )
-                episode.record(action=action)
-                if isinstance(session, VideoSession):
-                    session.records[-1]["proposed"] = action.as_dict()
-                before = episode.check_freshness(size)
-                if before is None:
-                    state = episode.settle(size)
-                    continue
-                if isinstance(session, VideoSession):
-                    session.prepare(action, before)
-                if action.terminal:
-                    termination = action.type
-                    break
-                transition = checked_step(session, action, size)
-                episode.record(transition=transition)
-                state = episode.settle(
-                    size,
-                    transition.next_observation,
-                    # A list refresh before Home is not a response to Home.
-                    before=None
-                    if action.type == "wait" and not isinstance(session, VideoSession)
-                    else before,
-                )
-                frames.append((image, action))
-            else:
-                termination = "step_limit"
-
-            episode.stage = "evaluation"
-            if isinstance(session, VideoSession):
-                episode.stage = "terminal_consistency"
-                score = session.stable_score(state, size)
-            else:
-                score = session.evaluate()
+            state, termination = episode.run(
+                state, size, goal, infer, codec, allowed_apps, max_steps
+            )
+            episode.stage = "terminal_consistency" if video else "evaluation"
+            score = video.stable_score(state, size) if video else session.evaluate()
             result = TrajectoryResult(
                 "unverified_action_outcome",
                 scenario,
@@ -609,92 +671,16 @@ def sample_trajectory(
             )
             episode.stage = "verification"
             result = _judge(session, result, verify)
-            if isinstance(session, VideoSession):
+            if video:
                 episode.stage = "terminal_consistency"
-                session.check_terminal_video(state)
+                video.check_terminal_video(state)
                 if verify is None:
-                    session.exclusions.add("missing_task_verifier")
-                session.log(
-                    "evaluation",
-                    label=result.label,
-                    label_status=result.label_status,
-                    outcome=result.outcome,
-                    termination=result.termination,
-                    native=result.native_score,
-                    report_correct=result.report_correct,
-                    reward=result.reward,
-                )
+                    video.exclusions.add("missing_task_verifier")
+                video.log("evaluation", native=score, **result.assessment())
             episode.stage = "cleanup"
-        if isinstance(session, VideoSession):
+        if video:
             episode.stage = "audit"
-            result = replace(result, admission=seal_episode(session, result, goal))
+            result = replace(result, admission=seal_episode(video, result, goal))
         return result
-    except (
-        OSError,
-        RuntimeError,
-        ValueError,
-        TypeError,
-        LookupError,
-        grpc.RpcError,
-        AndroidEnvError,
-        subprocess.SubprocessError,
-    ) as exc:
-        # Provider, codec, device and verifier exceptions are not policy misses.
-        detail = f"{type(exc).__name__}: {exc}"
-        if exc.__cause__:
-            detail += f": {exc.__cause__}"
-        for note in getattr(exc, "__notes__", ()):
-            detail += f"; {note}"
-        # Cleanup can replace the original exception or annotate it. Neither
-        # failure may inherit permission to retry a stale observation.
-        fault = None
-        if episode.retry_error is not None:
-            if episode.retry_error is not exc or getattr(exc, "__notes__", ()):
-                episode.stage = "cleanup"
-            elif not isinstance(session, VideoSession) or not session.recovered:
-                fault = (
-                    "undispatched_pixel_drift"
-                    if isinstance(exc, PixelMismatch)
-                    else "start_drift"
-                )
-        failure_label = {
-            "terminal_consistency": "sampling_drift",
-            "settle": "unconfirmed_effect",
-            "verification": "inconsistent_verification",
-            "dispatch": "unconfirmed_dispatch",
-            "different_start": "inconsistent_start",
-            "inference": "invalid_generation",
-            "initialization": "inconsistent_start",
-            "cleanup": "cleanup_failure",
-            "audit": "unverified_evidence",
-            "evaluation": "evaluation_failure",
-        }.get(episode.stage, "unresolved")
-        if isinstance(exc, StaleObservation):
-            failure_label = (
-                "ambiguous_target"
-                if str(exc).startswith("Unresolved")
-                else "sampling_drift"
-            )
-        if isinstance(session, VideoSession) and session.video.origin is not None:
-            try:
-                session.log(
-                    "quarantined",
-                    stage=episode.stage,
-                    detail=detail,
-                    label=failure_label,
-                    reward=None,
-                )
-            except OSError as log_error:
-                fault = None
-                detail += f" (audit unavailable {log_error})"
-        return TrajectoryResult(
-            f"{episode.stage}_error",
-            scenario,
-            tuple(episode.steps),
-            termination,
-            score,
-            detail=detail,
-            label=failure_label,
-            environment_fault=fault,
-            discarded=tuple(episode.discarded),
-        )
+    except SESSION_ERRORS + (TypeError, LookupError) as exc:
+        return episode.failure(exc, scenario, termination, score)
