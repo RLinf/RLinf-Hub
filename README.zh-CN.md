@@ -83,6 +83,7 @@ RLinf-Hub/
 | [VLA-MOPD](algorithms/vla_mopd/README.zh-CN.md) | [VLA-MOPD](https://arxiv.org/abs/2611.12286)（[GitHub](https://github.com/yxuan1234/VLA-MOPD)） | [@yxuan1234](https://github.com/yxuan1234) | `main (e33a868eb)` + [RLinf#2079](https://github.com/RLinf/RLinf/pull/2079) | 基于 `RLINF_EXT_MODULE` 接入的 Pi0.5 LIBERO 多教师在线流匹配蒸馏 |
 | [GSPO-token](algorithms/gspo_token/README.zh-CN.md) | [GSPO 第 4.3 节](https://arxiv.org/html/2507.18071v2#S4.SS3) | [@LeongSaifei](https://github.com/LeongSaifei) | `b5527871` | 支持序列级裁剪与逐 token 优势的策略损失，附单轮数学 FSDP 配置 |
 | [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，计算数学推理的 token 级策略梯度 |
+| [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 单轮 GRPO 训练 Qwen3.5-4B EB-ALFRED 规划器，用 `RLINF_EXT_MODULE` 接入 InSync 环境池打分 |
 
 ### 模型（[`models/`](models/)）
 
@@ -102,6 +103,7 @@ RLinf-Hub/
 | [HumanoidMimicGen G1 按钮任务](envs/humanoid_mimicgen/README.zh-CN.md) | [HumanoidMimicGen](https://github.com/NVlabs/humanoidmimicgen) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | 对照原生环境与 RLinf worker 的 G1 动作回放 |
 | [VLABench](envs/vlabench/README.zh-CN.md) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | 语言指令插花场景回放 |
 | [ALFWorld](envs/alfworld/README.zh-CN.md) | [alfworld/alfworld](https://github.com/alfworld/alfworld) | [@KITE919](https://github.com/KITE919) | `4927f14` | 在单个 CPU worker 上执行 TextWorld 指令、回放参考解法 |
+| [RoboTwin adjust_bottle 扩充 seed](envs/robotwin_extra_seeds/README.zh-CN.md) | [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 经专家筛选的 513 个 `adjust_bottle` 初始状态，供 RLinf 的 `seeds_path` 使用 |
 | [服务化世界模型后端](envs/world_model_remote/README.zh-CN.md) | [vLLM-Omni](https://github.com/vllm-project/vllm-omni) `POST /v1/videos/sync` | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 世界模型环境的 `backend: remote`：画面由 HTTP 服务端的模型生成，打分仍在本地 |
 
 ### 真机机器人（[`robots/`](robots/)）
