@@ -437,6 +437,25 @@ class VideoSession(AndroidWorldSession):
         return {"tree": self.last_tree, "image": name}
 
     def _execute_action(self, action):
+        if self.requires_initial_file and action.action_type in TOUCH:
+            from android_world.env import actuation
+
+            from .sampling import validate_dispatch_state
+
+            # Use the native executor's final read for validation too. A new
+            # window can already be visible to get_state but not the stream.
+            size = self._validated.pixels.shape[1::-1]
+            live, _ = validate_dispatch_state(
+                self,
+                size,
+                expected=self._validated,
+                action=self._sending,
+                pixel_rechecks=0,
+            )
+            actuation.execute_adb_action(
+                action, live.ui_elements, size, self.env.controller
+            )
+            return
         if action.action_type != "open_app" or not self.requires_initial_file:
             return super()._execute_action(action)
         from android_world.env import adb_utils
@@ -449,6 +468,8 @@ class VideoSession(AndroidWorldSession):
         record = self.records[-1]
         if self._pending or "action" in record:
             raise RuntimeError("Decision already consumed")
+        if self.requires_initial_file and action.type == "double_tap":
+            raise ValueError("Cannot verify the second tap on a changing screen")
         if action.type == "open_app" and self.requires_initial_file:
             from .device_evidence import launch_activity
 

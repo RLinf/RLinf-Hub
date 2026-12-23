@@ -313,6 +313,45 @@ def test_uncertain_dispatch_never_retries(tmp_path, failure):
     assert "dispatch_unknown" in (s.video.directory / "events.jsonl").read_text()
 
 
+@pytest.mark.parametrize("kind", ["click", "long_press"])
+def test_device_changes_before_touch_while_video_lags(tmp_path, kind):
+    s = session(tmp_path / "run")
+    s.requires_initial_file = True
+    execute = s._execute_action
+
+    def switch_window(action):
+        # The device already shows another window. The stream still holds
+        # the validated frame until the next display update.
+        read = s.env.get_state
+
+        def moved(**kwargs):
+            state = read(**kwargs)
+            state.forest.windows[0].id += 1
+            state.pixels.fill(100)
+            return state
+
+        s.env.get_state = moved
+        execute(action)
+
+    s._execute_action = switch_window
+    reply = json.dumps({"type": kind, "x": 75, "y": 101})
+    result = sample_trajectory(
+        s, lambda png, prompt: output(png, prompt, reply, 1), max_steps=1
+    )
+    assert result.status == "dispatch_error" and "windows" in result.detail
+    assert result.reward is None and result.environment_fault is None
+    assert not s.records[0]["calls"] and not s.env.taps
+
+
+def test_private_session_rejects_double_tap_even_with_general_codec(tmp_path):
+    s = session(tmp_path / "run")
+    s.requires_initial_file = True
+    reply = '{"type":"double_tap","x":75,"y":101}'
+    result = sample_trajectory(s, lambda *_: ModelOutput(reply), max_steps=1)
+    assert result.status == "dispatch_error" and result.reward is None
+    assert not s.env.taps and "action_id" not in s.records[0]
+
+
 def test_changed_label_or_focus_invalidates_direct_tap(tmp_path):
     s = session(tmp_path / "run")
     before = s.env.get_state()
@@ -341,6 +380,25 @@ def test_exclusive_device_lease(tmp_path):
         pytest.fail("Two writers on the same emulator")
     with session(tmp_path / "three"):
         pass
+
+
+def test_verified_wait_needs_no_actuation(tmp_path):
+    from android_world_adapter.collect import _probe
+    from android_world_adapter.grading import Finding
+
+    s = session(tmp_path / "wait")
+    s.requires_initial_file = True
+    replies = iter(['{"type":"wait"}', '{"type":"completed"}'])
+    ids = count()
+    result = sample_trajectory(
+        s,
+        lambda image, prompt: output(image, prompt, next(replies), next(ids)),
+        max_steps=2,
+        verify=lambda s, _: Finding("miss", s.task.goal, {"enabled": s.env.wifi}),
+        policy=ObservationPolicy(effect=_probe),
+    )
+    assert result.trainable and result.reward == 0
+    assert not s.env.taps and s.records[0]["effect"]["verdict"] == "no_effect"
 
 
 def test_held_frame_needs_two_live_no_effect_witnesses(tmp_path):
@@ -581,6 +639,55 @@ def test_historical_selection_reuses_live_control_comparison(tmp_path):
         assert first != last and evidence.captures_match(files, False)
         assert not evidence.captures_match(files, True)
         assert evidence.confirms(selected, files, tmp_path) is not changed
+
+
+@pytest.mark.parametrize("changed_policy", [False, True])
+def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_policy):
+    sessions = []
+    replies = iter(
+        [
+            '{"type":"click","x":75,"y":101}',
+            '{"type":"completed"}',
+            '{"type":"unavailable"}',
+        ]
+    )
+
+    def make(slot=None):
+        s = session(tmp_path / str(len(sessions)))
+        sessions.append(s)
+        return s
+
+    def infer(image, prompt):
+        reply = output(image, prompt, next(replies), len(sessions))
+        if len(sessions) == 1:
+            device = sessions[0].env
+            read = device.get_state
+
+            def drift(**kwargs):
+                state = read(**kwargs)
+                state.pixels[0, 0] = 255
+                return state
+
+            device.get_state = drift
+            device.publish()
+            if changed_policy:
+                reply.training_trace["policy"] = "previous-checkpoint"
+        return reply
+
+    group = sample_group(
+        make,
+        infer,
+        group_size=2,
+        max_steps=1,
+        scenario="unavailable",
+        verify=lambda *_: "blocked",
+        replacement=make,
+        policy=ObservationPolicy(pixel_rechecks=0, max_replans=0),
+    )
+    assert len(group.replaced) == 1 and not sessions[0].env.taps
+    assert all(ep.trainable for ep in group.episodes)
+    assert ("replacement_recipe_mismatch" in group.exclusions) is changed_policy
+    assert group.trainable is not changed_policy
 
 
 def test_export_eight_only_with_full_replacement_evidence(tmp_path):

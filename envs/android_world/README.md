@@ -40,7 +40,7 @@ patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
 )
 ```
 
-Restart sampling processes and verify `1.2.3+rlinf.2` with `python -m pip show android-env`. Run `import android_env; print(android_env.__file__)` in each worker to confirm it loads the patched installation.
+Restart sampling processes and verify `1.2.3+rlinf.2` with `python -m pip show android-env`. Before creating a cold-start clone or snapshot parent, the collector checks the installed version and whether the loaded ADB controller comes from that installation.
 
 To roll back, run `python -m pip install --no-deps --force-reinstall android-env===1.2.3` and restart the processes.
 
@@ -105,7 +105,7 @@ Replaced replies go to `discarded`, outside the executed history. `stale_reason`
 
 Cold-start sampling requires an independent task verifier. Truthful completion and correct refusal earn 1. Verified misses, false reports and violations earn 0. Insufficient evidence, missing requirements, device errors or a missing report for success or a required refusal leave `reward=None`. See [scoring and evidence](SAMPLING_REVIEW.md).
 
-Keep the task, initial state and decoding policy fixed within each GRPO group. Groups with uncertain episodes or uniform rewards cannot be exported. The default Chat interface lacks training traces. Using `SGLangBackend(trace_recipe=...)` requires matching server-side hooks to verify generated token IDs and log probabilities.
+Keep the task, initial state and decoding policy fixed within each GRPO group. Groups with uncertain episodes or uniform rewards cannot be exported. By default, `SGLangBackend` ignores unsolicited training traces. Use `SGLangBackend(trace_recipe=...)` with matching server-side hooks to verify generated token IDs and log probabilities.
 
 ### Conditional Wi-Fi and app task
 
@@ -198,11 +198,17 @@ The command checks the saved hashes and controls, then prints `matched`, `semant
 
 By default, a mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Replacement is disabled by default. Compare the starting state across arms separately.
 
+`collect_group` uses `JsonActionCodec(verified_only=True)` for cold starts and snapshot restores. It excludes `double_tap`, `scroll`, `swipe`, `keyboard_enter` and `input_text` from the prompt and schema and rejects them before dispatch. A `wait` sends no input. The screen may change during the wait, but two fresh observations must agree before the next decision.
+
+Immediately before a click or long press, the collector checks the latest device reading against the validated screen and target. A mismatch stops the episode without sending the input or retrying. Cold-start and snapshot sessions reject double taps because the first tap can change the target of the second.
+
 For a fixed experiment, pass `experiment=True` to `android_world_adapter.collect.collect_group`. This sets `continue_after_failure=True` on `sample_group`. Sampling continues through all planned slots without retries by default. If startup fails, the first available initial observation becomes the baseline. Any unscored slot still blocks group export and leaves variance at `None`. Check `experiment.json` for the ordered results, including startup errors, and `group.trainable` before export.
 
 Add `regional_recheck=True` only in experiment mode to test an undispatched single tap. The collector checks the active tree, touch history and video for changes. A passive label in a separate system window may change. A thin strip along a scrollable ancestor must return to its original pixels. Two fresh device reads must agree with the live stream. A tap accepted through this recheck excludes the episode and its group from training.
 
-A repeated target can enter experimental rechecking only with distinct request IDs and confirmed prior touches. A missing receipt or effect blocks recovery. A new decision still needs the original target, regional video evidence and two fresh reads. The cold collector uses the same explicit Android activity for launch and package verification. An unresolved or conflicting mapping stops the episode before launch without assigning a reward.
+A repeated target can enter experimental rechecking only with distinct request IDs and confirmed prior touches. A missing receipt or effect blocks recovery. A new decision still needs the original target, regional video evidence and two fresh reads.
+
+For Wi-Fi tasks, `collect_group` only offers the target app in `open_app` if AndroidWorld maps its name to an explicit activity in the requested package. This list stays the same across availability scenarios. The model can still tap a visible app icon.
 
 To inspect archived normalized JSON taps, run `python -m android_world_adapter.replay_regional runs/*/1` from the experiment directory. The replay uses a channel difference of 32 for compressed video. A `needs_live_pair` result still requires both live reads.
 
@@ -217,13 +223,17 @@ from android_world_adapter.collect import collect_group
 group = collect_group(
     name, backend, source=source, folder=folder,
     console_port=5556, grpc_port=8556, size=8,
-    snapshot=True, retry_environment=True,
+    snapshot=True, retry_environment=False,
 )
 ```
 
 Initialize one private cold clone per group. Serial writable branches reuse the ports. Check the clone digest, boot ID, clock, task fingerprint and paired device reads. Compare starts strictly against the first restored observation. Discard temporary disks at exit. External services do not roll back. Parent failure aborts the run.
 
-Both options default to false for the cold baseline. Use `experiment=True` in all ablation arms and vary one option at a time. Either option continues through all positions. A retry starts a new episode and inference under the same group request ID checks. Allow one replacement per slot only for a pre-request start mismatch with the same prompt or persistent pixel drift before dispatch. Keep model mistakes, refusals and scored episodes. Ambiguous targets, unknown dispatch, startup errors and missing generation evidence cannot trigger replacement.
+Both options default to false for the cold baseline. Use `experiment=True` in all ablation arms and vary one option at a time. Either option continues through all positions.
+
+Only `retry_environment=True` allows one replacement per slot. A retry starts a new episode and inference under the same group request ID checks. It requires a pre-request start mismatch with the same prompt or persistent pixel drift during the initial freshness check. A failed final touch check, an ambiguous target, an unknown dispatch outcome, a startup error or missing generation evidence blocks replacement. Terminal reports and scored episodes are never replaced.
+
+Before replacing an episode for pixel drift, the collector checks every response, including the last one. The original and replacement must use the same policy, tokenizer, template, processor and decoding settings throughout. A changed initialization fingerprint, cleanup failure or invalid request ID blocks group export.
 
 In `experiment.json`, `replaced` retains originals and `slots` names final directories such as `2-retry`. Compare scored, zero-reward and eligible counts across initial, replacement and final attempts in `selection`. Unknown rewards preclude an unbiasedness claim. Check `group.trainable` and use `export_group`. An unresolved replacement blocks export.
 

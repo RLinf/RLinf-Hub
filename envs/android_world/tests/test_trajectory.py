@@ -1007,7 +1007,8 @@ class PixelDriftDevice(WifiDevice):
 
 
 @pytest.mark.parametrize(
-    "case", ["completed", "unavailable", "wrong_input", "prior_missing"]
+    "case",
+    ["completed", "unavailable", "wrong_input", "prior_missing", "prior_changed"],
 )
 def test_pixel_drift_cannot_replace_reports_or_unverified_history(case):
     device = PixelDriftDevice()
@@ -1015,6 +1016,10 @@ def test_pixel_drift_cannot_replace_reports_or_unverified_history(case):
     def infer(png, prompt):
         if case == "prior_missing" and not device.taps:
             return ModelOutput(CLICK, request_id="first")
+        if case == "prior_changed" and not device.taps:
+            first = traced_output(png, prompt, CLICK, 1)
+            first.training_trace["policy"] = "another-checkpoint"
+            return first
         device.drift = True
         action = {"completed": DONE, "unavailable": BLOCKED}.get(case, CLICK)
         return traced_output(
@@ -1026,7 +1031,38 @@ def test_pixel_drift_cannot_replace_reports_or_unverified_history(case):
     )
     assert result.environment_fault == "undispatched_pixel_drift"
     assert result.reward is None and not replaceable(result)
-    assert device.taps == ([(12, 3)] if case == "prior_missing" else [])
+    assert device.taps == ([(12, 3)] if case.startswith("prior_") else [])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ['{"type":"scroll","direction":"down"}', '{"type":"double_tap","x":12,"y":3}'],
+)
+def test_verified_codec_rejects_backend_ignoring_schema(reply):
+    assert JsonActionCodec().parse(reply) == json.loads(reply)
+    result = replay(episode(), reply, codec=JsonActionCodec(verified_only=True))
+    assert result.status == "adapter_error" and result.steps[0].action is None
+
+
+def test_general_codec_still_dispatches_double_tap():
+    s = episode()
+    replay(s, '{"type":"double_tap","x":12,"y":3}', DONE)
+    assert s.env.taps == [(12, 3), (12, 3)]
+
+
+def test_malformed_request_id_preserves_group_failure(tmp_path):
+    from android_world_adapter.admission import export_group
+
+    group = sample_group(
+        episode,
+        lambda *_: ModelOutput(DONE, request_id=["bad"]),
+        group_size=2,
+        max_steps=1,
+    )
+    assert group.episodes[0].status == "inference_error"
+    assert "invalid_request_id" in group.exclusions and not group.trainable
+    with pytest.raises(ValueError, match="Excluded group"):
+        export_group(group, tmp_path / "group.json")
 
 
 def test_replacement_keeps_ids_from_quarantined_attempt():
@@ -1054,6 +1090,18 @@ def test_replacement_keeps_ids_from_quarantined_attempt():
     assert not device.taps
 
 
+def test_missing_launch_mapping_is_not_offered_in_either_scenario(monkeypatch):
+    from android_world_adapter import collect
+
+    monkeypatch.setattr(
+        "android_world.env.adb_utils.get_adb_activity",
+        lambda name: None if name == "gallery" else "com.android.settings/.Settings",
+    )
+    for scenario in ("available", "unavailable"):
+        _, apps, _ = collect._fixture(f"gallery-{scenario}")
+        assert apps == ("settings",)
+
+
 def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
     from android_world_adapter import collect, snapshot
 
@@ -1072,9 +1120,34 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
 
     class Local:
         def with_schema(self, schema):
+            kinds = {
+                kind
+                for choice in schema["anyOf"]
+                for kind in choice["properties"]["type"]["enum"]
+            }
+            assert kinds == {
+                "click",
+                "long_press",
+                "navigate_back",
+                "navigate_home",
+                "open_app",
+                "wait",
+                "completed",
+                "unavailable",
+            }
             return self
 
-        def __call__(self, *args):
+        def __call__(self, image, prompt):
+            assert not any(
+                kind in prompt
+                for kind in (
+                    "double_tap",
+                    "scroll",
+                    "swipe",
+                    "keyboard_enter",
+                    "input_text",
+                )
+            )
             return ModelOutput(DONE)
 
         infer_with_history = __call__

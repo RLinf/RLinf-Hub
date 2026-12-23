@@ -115,7 +115,10 @@ def emulator(
         binary = _tool("emulator", "emulator")
         for port in (console_port, console_port + 1, grpc_port):
             with socket.socket() as probe:
-                if snapshot is not None:
+                if snapshot is not None and os.name == "nt":
+                    # Windows SO_REUSEADDR can bind over an active listener.
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                elif snapshot is not None:
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     probe.bind(("127.0.0.1", port))
@@ -156,9 +159,21 @@ def emulator(
         yield adb
     finally:
         if process is not None and process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                if avd_home is not None and os.name == "nt":
+                    # The private Windows launcher spawns QEMU. Stop its tree
+                    # before releasing the clone's files and reusing its ports.
+                    subprocess.run(
+                        ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                        check=True,
+                        timeout=10,
+                        capture_output=True,
+                    )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()

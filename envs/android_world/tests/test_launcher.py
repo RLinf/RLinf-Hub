@@ -135,16 +135,24 @@ def test_boot_timeout_reaps_process(tools, monkeypatch):
     spawn.return_value.kill.assert_called_once()
 
 
-def test_port_in_use_never_starts_or_connects(tools):
+@pytest.mark.parametrize("snapshot", [None, "restore"])
+def test_port_in_use_never_starts_or_connects(tools, tmp_path, snapshot):
     run, spawn = tools
     with socket.socket() as occupied:
+        if snapshot:
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         port = occupied.getsockname()[1]
         with (
             pytest.raises(RuntimeError, match=str(port)),
             launcher.emulator(
-                avd="Pixel", console_port=5556, grpc_port=port, timeout=10
+                avd="Pixel",
+                console_port=5556,
+                grpc_port=port,
+                timeout=10,
+                avd_home=tmp_path,
+                snapshot=snapshot,
             ),
         ):
             pytest.fail("Port occupied")

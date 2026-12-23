@@ -40,7 +40,7 @@ patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
 )
 ```
 
-重启采样进程，用 `python -m pip show android-env` 确认版本为 `1.2.3+rlinf.2`。在每个采样进程中执行 `import android_env; print(android_env.__file__)`，确认加载的是打过补丁的模块。
+重启采样进程，用 `python -m pip show android-env` 确认版本为 `1.2.3+rlinf.2`。创建冷启动副本或快照母本前，采集器会检查安装版本，并确认已加载的 ADB 控制器来自该安装目录。
 
 要回滚，请运行 `python -m pip install --no-deps --force-reinstall android-env===1.2.3` 并重启进程。
 
@@ -105,7 +105,7 @@ print(result.status, result.termination, result.outcome, result.reward)
 
 冷启动采样需要独立的任务验证器。模型如实报告完成或正确拒绝得 1。明确的失败、错误报告和违规得 0。证据不足、提示词缺少必要条件、设备异常，或任务已完成或应拒绝却缺少报告均返回 `reward=None`。详见[评分与证据](SAMPLING_REVIEW.zh-CN.md)。
 
-GRPO 组内须固定任务、初始状态和解码策略。含未判定轨迹或奖励无差异的组不能导出。默认 Chat 接口不返回训练记录。`SGLangBackend(trace_recipe=...)` 需要部署配套的服务端追踪钩子，核对真实词元和对数概率。
+GRPO 组内须固定任务、初始状态和解码策略。含未判定轨迹或奖励无差异的组不能导出。`SGLangBackend` 默认忽略服务端主动附带的训练记录。要核对模型生成的词元 ID 和对数概率，请使用 `SGLangBackend(trace_recipe=...)` 并部署配套的服务端追踪钩子。
 
 ### 条件任务：Wi-Fi 与前台应用
 
@@ -198,11 +198,17 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 
 默认情况下，起点不一致、轨迹无法判分或后端提供的回复 ID 重复，都会终止该组，方差为 `None`。如果设备启动超时，`group.episodes` 会保留之前的轨迹，并记录一条无步骤、无奖励的 `session_error`。创建会话失败时，`make_session` 负责释放已申请的资源。默认不补采。不同策略之间的初始状态需要另外核对。
 
+冷启动和快照恢复时，`collect_group` 都使用 `JsonActionCodec(verified_only=True)`。采集器从提示词和输出格式中移除 `double_tap`、`scroll`、`swipe`、`keyboard_enter` 和 `input_text`，并在派发前拒绝这些动作。`wait` 不发送设备输入。等待期间页面可以变化，连续两次新观测一致后才能继续决策。
+
+点击或长按前，采集器用设备的最新读数复核已验证的画面和目标。若两次读数不一致，采集器立即结束该条轨迹，不发送输入，也不补采。双击的第一下可能改变第二下的目标，因此冷启动和快照会话都拒绝双击。
+
 按预定位置采集实验数据时，给 `android_world_adapter.collect.collect_group` 传入 `experiment=True`。它会给 `sample_group` 设置 `continue_after_failure=True`。单条轨迹隔离后继续采集剩余位置，默认不重试。如果启动失败，首次取得的初始观测作为后续比对基准。任一位置无法判分，整组仍不可导出，方差为 `None`。按位置查看 `experiment.json` 中的结果和启动错误，导出前检查 `group.trainable`。
 
 实验模式下可另设 `regional_recheck=True`，复查尚未派发的单次点击。采集器核对活动窗口的控件树、点击历史和视频。独立系统窗口内的非交互标签可以变化，滚动容器边缘的窄条必须恢复原貌。设备连续两次新读数须与实时视频一致。只要采集器通过区域复查放行过一次点击，该轨迹和整组都不得用于训练。
 
-实验复查允许新的模型回复再次点击同一控件。请求 ID 必须互不重复，先前的点击必须有回执和后效证据。本次点击仍须核对原目标、区域录像和两次现场读数。冷启动采集器按同一明确的 Android 组件启动应用并核对包名。若无法解析组件或包名冲突，采集器在启动前中止该条轨迹，不计奖励。
+实验复查允许新的模型回复再次点击同一控件。请求 ID 必须互不重复，先前的点击必须有回执和后效证据。本次点击仍须核对原目标、区域录像和两次现场读数。
+
+在 Wi-Fi 任务中，只有 AndroidWorld 能将应用名映射到目标包内的具体启动组件时，`collect_group` 才会把目标应用列入 `open_app` 的选项。各场景使用相同的选项，模型仍可点击屏幕上的应用图标。
 
 在实验目录运行 `python -m android_world_adapter.replay_regional runs/*/1` 可回放使用归一化坐标的 JSON 点击。回放对压缩录像使用 32 的通道差阈值。`needs_live_pair` 表示仍需两次实时读数。
 
@@ -217,13 +223,17 @@ from android_world_adapter.collect import collect_group
 group = collect_group(
     name, backend, source=source, folder=folder,
     console_port=5556, grpc_port=8556, size=8,
-    snapshot=True, retry_environment=True,
+    snapshot=True, retry_environment=False,
 )
 ```
 
 每组先在私有冷启动副本里初始化一次任务，再从同一份快照串行创建可写副本，复用端口。每次恢复核对文件摘要、启动 ID、时钟、任务指纹及两次设备读数。首次恢复得到的起点用于后续严格比较。母本与副本使用临时目录，退出后销毁。仅适用于设备内状态可隔离的任务，外部服务不随快照回滚。母本创建失败时停止，禁止回退到其他来源。
 
-两个开关默认都关闭，保留冷启动对照。消融时使用相同任务、环境种子、策略和组大小，设 `experiment=True`，分别切换一个开关。快照或有限补采开启后，即使某个位置隔离，也会继续尝试剩余位置。每个位置至多额外采一次，始终重新推理，沿用整组请求 ID 去重。只补相同提示词下首个请求前的起点偏差，以及派发前原画面持续未能恢复的像素偏差。模型错误、拒绝、已判分轨迹、派发未确认、目标歧义、启动异常或缺失推理凭证不触发补采。
+两个开关默认都关闭，保留冷启动对照。消融时使用相同任务、环境种子、策略和组大小，设 `experiment=True`，分别切换一个开关。快照或有限补采开启后，即使某个位置隔离，也会继续尝试剩余位置。
+
+只有设置 `retry_environment=True` 才允许补采。每个位置至多额外采一次，始终重新推理，沿用整组请求 ID 去重。补采限于两种情况，一是提示词相同但首个请求前的起点不一致，二是动作初次核验时原画面持续未能恢复。触控前的最终复核失败、目标歧义、派发未确认、启动异常或缺失推理凭证都会阻止补采。终止报告和已判分轨迹均不替换。
+
+因像素偏差补采前，采集器会核对包括最后一轮在内的所有回复。首采与补采各轮的策略、分词器、模板、预处理器和解码设置必须一致。初始化指纹变化、清理失败或请求 ID 无效都会阻止整组导出。
 
 `experiment.json` 的 `replaced` 保留被替换的首次尝试，`slots` 按位置指向最终目录（如 `2-retry`）。`selection` 分开报告首次、补采和最终样本的判分、零分和准入数量。未知轨迹没有反事实奖励，不能据此宣称无偏。用 `group.trainable` 和 `export_group` 检查最终整组，替换仍失败时禁止导出。
 

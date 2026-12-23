@@ -75,13 +75,11 @@ class Attached:
                 )
             )
         self.execute_adb_call = adb_call_parser.AdbCallParser(controller).parse
-        self.logical_screen_size = tuple(
-            int(n)
-            for n in adb(port, "shell", "wm size")
-            .splitlines()[-1]
-            .split()[-1]
-            .split("x")
-        )
+        # Android reports the override last when one is configured.
+        size = adb(port, "shell", "wm size").split()
+        if not size or size[-1].count("x") != 1:
+            raise ValueError("Missing or invalid Android display size")
+        self.logical_screen_size = tuple(int(n) for n in size[-1].split("x"))
         self.service = A11yServicer(latest_forest_only=True)
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.server = grpc.server(self.pool)

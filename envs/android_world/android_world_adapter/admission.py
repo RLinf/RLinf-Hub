@@ -19,7 +19,7 @@ import json
 import math
 import os
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -58,6 +58,9 @@ class Effect:
             or not self.evidence.strip()
         ):
             raise ValueError("Invalid effect evidence")
+
+
+WAIT_EFFECT = Effect("no_effect", "read_only_wait")
 
 
 @dataclass(frozen=True)
@@ -257,8 +260,6 @@ def recording_covers(path, events):
 
 def verify_claims(records, events, root) -> bool:
     """Recompute control ownership from persisted pre-dispatch trees."""
-    from dataclasses import asdict
-
     from .sampling import Action
     from .touch import TOUCH, owner_at, previous_touch
 
@@ -368,6 +369,12 @@ def verify_device_witnesses(record, index, events, root) -> bool:
         return SimpleNamespace(forest=forest, pixels=pixels)
 
     try:
+        if record["action"]["type"] == "wait":
+            # check_evidence verifies both fresh post-receipt observations.
+            # The screen may settle on a new window without any device input.
+            return record["effect"] == asdict(WAIT_EFFECT) and not any(
+                call["actuation"] for call in record["calls"]
+            )
         before = state("pre", record["pre"]["tree"])
         for name, image in (("first_tree", "first_image"), ("tree", "image")):
             tree = record["post"][name]

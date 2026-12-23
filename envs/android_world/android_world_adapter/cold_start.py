@@ -71,16 +71,22 @@ def clone_image(source: Path, home: Path) -> dict:
                 name = f.read(length).decode()
                 if Path(name).name != name or name not in files:
                     raise ValueError("Backing image must be local to clone")
-    config = dict(
-        line.split("=", 1)
-        for line in (dest / "config.ini").read_text().splitlines()
-        if "=" in line
-    )
+
+    def setting(path, key):
+        values = []
+        for line in path.read_text().splitlines():
+            name, sep, value = line.partition("=")
+            if sep and name.strip() == key:
+                values.append(value.strip())
+        if len(values) != 1 or not values[0]:
+            raise ValueError(f"Expected one nonempty {key} in {path}")
+        return values[0]
+
     sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if not sdk_root:
         raise RuntimeError("Missing Android SDK")
     sdk = Path(sdk_root)
-    system = sdk / config["image.sysdir.1"]
+    system = sdk / setting(dest / "config.ini", "image.sysdir.1")
     images = {}
     for name in ("system.img", "vendor.img", "ramdisk.img", "kernel-ranchu"):
         path = system / name
@@ -88,8 +94,7 @@ def clone_image(source: Path, home: Path) -> dict:
         images[name] = _system_digest(
             path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         )
-    original = source.with_suffix(".ini").read_text().splitlines()
-    (target,) = [line for line in original if line.startswith("target=")]
+    target = "target=" + setting(source.with_suffix(".ini"), "target")
     (home / source.with_suffix(".ini").name).write_text(
         f"avd.ini.encoding=UTF-8\npath={dest.resolve()}\n{target}\n"
     )
@@ -137,10 +142,22 @@ class ColdVideoSession(VideoSession):
         grpc_port: int,
         snapshot_home: Path | None = None,
     ):
+        from importlib.metadata import distribution
+
+        from android_env.components import adb_controller
         from android_world.env import env_launcher
 
         if type(seed) is not int or not 0 <= seed < 2**32:
             raise ValueError("Invalid environment seed")
+        # An ADB retry below the session layer is invisible in the action log.
+        package = distribution("android-env")
+        controller = package.locate_file("android_env/components/adb_controller.py")
+        if package.version != "1.2.3+rlinf.2" or not Path(
+            adb_controller.__file__
+        ).samefile(controller):
+            raise RuntimeError(
+                "Sampling requires the android-env 1.2.3+rlinf.2 patch in the README"
+            )
         self.resources = ExitStack()
         try:
             # AndroidEnv removes these process variables when building its ADB client.

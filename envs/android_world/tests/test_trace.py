@@ -45,6 +45,7 @@ from android_world_adapter.vlm_step import SGLangBackend
         "bad_processor",
         "mask",
         "reported_probability",
+        "malformed_logprobs",
     ],
 )
 def test_traced_request(tmp_path, monkeypatch, fault):
@@ -146,6 +147,8 @@ def test_traced_request(tmp_path, monkeypatch, fault):
                 "prompt_tokens": 3 if fault == "count" else 2,
             },
         }
+        if fault == "malformed_logprobs":
+            result["choices"][0]["logprobs"] = [-0.25, 0.0]
         return NS(status_code=200, json=lambda: result)
 
     monkeypatch.setattr("requests.post", post)
@@ -160,6 +163,22 @@ def test_traced_request(tmp_path, monkeypatch, fault):
     else:
         with pytest.raises(ValueError):
             run()
+
+
+def test_unsolicited_trace_cannot_enable_training(monkeypatch):
+    from tests.test_admission import output
+
+    reply = output(b"png", "prompt", '{"type":"completed"}', 1)
+    data = {
+        "id": reply.request_id,
+        "choices": [{"message": {"content": reply.text}, "finish_reason": "stop"}],
+        "training_trace": reply.training_trace,
+    }
+    monkeypatch.setattr(
+        "requests.post", lambda *a, **kw: NS(status_code=200, json=lambda: data)
+    )
+    result = SGLangBackend("test")(b"png", "prompt")
+    assert result.text == reply.text and result.training_trace is None
 
 
 def test_fingerprint_binds_hidden_state_and_seed(tmp_path):
@@ -182,13 +201,14 @@ def test_fingerprint_binds_hidden_state_and_seed(tmp_path):
         fingerprint(s, {}, 3, lambda _: next(conflict))
 
 
-def test_cold_image_copies_all_writable_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separator", ["=", " = "])
+def test_cold_image_copies_all_writable_state(tmp_path, monkeypatch, separator):
     monkeypatch.delenv("ANDROID_HOME", raising=False)
     monkeypatch.setenv("ANDROID_SDK_ROOT", str(tmp_path))
     src = tmp_path / "test.avd"
     src.mkdir()
-    (tmp_path / "test.ini").write_text("target=android-33")
-    (src / "config.ini").write_text("image.sysdir.1=system/")
+    (tmp_path / "test.ini").write_text(f"target{separator}android-33")
+    (src / "config.ini").write_text(f"image.sysdir.1{separator}system/")
     (src / "userdata-qemu.img").write_bytes(b"base")
     (tmp_path / "system").mkdir()
     for filename in ("system.img", "vendor.img", "ramdisk.img", "kernel-ranchu"):
@@ -200,6 +220,7 @@ def test_cold_image_copies_all_writable_state(tmp_path, monkeypatch):
         return clone_image(src, home)
 
     a = make("one")
+    assert a["target"] == "target=android-33"
     (tmp_path / "one" / src.name / "userdata-qemu.img").write_bytes(b"mutated")
     assert a == make("two")
     (src / "userdata-qemu.img").write_bytes(b"new")

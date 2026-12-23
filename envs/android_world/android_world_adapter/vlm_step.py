@@ -150,7 +150,7 @@ class SGLangBackend:
             choice["message"]["content"],
             choice.get("finish_reason", default_reason),
             body.get("id"),
-            body.get("training_trace"),
+            body.get("training_trace") if self.trace_recipe is not None else None,
         )
 
 
@@ -170,7 +170,8 @@ def verify_trace(payload: dict, body: dict, inputs: dict, recipe: dict) -> None:
     ):
         raise ValueError("Invalid worker trace or snapshot")
     processor_ids = trace.get("processor_ids")
-    reports = (body["choices"][0].get("logprobs") or {}).get("content")
+    logprobs = body["choices"][0].get("logprobs")
+    reports = logprobs.get("content") if isinstance(logprobs, dict) else None
     if (
         not isinstance(processor_ids, list)
         or len(processor_ids) != len(trace["input_ids"])

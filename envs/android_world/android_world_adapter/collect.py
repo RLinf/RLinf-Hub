@@ -22,8 +22,9 @@ from pathlib import Path
 from android_world.task_evals.single.clock import ClockTimerEntry
 from android_world.task_evals.single.contacts import ContactsNewContactDraft
 
+from .admission import WAIT_EFFECT
 from .cold_start import ColdVideoSession
-from .device_evidence import reset_witness, visible_effect
+from .device_evidence import launch_activity, reset_witness, visible_effect
 from .grading import Finding
 from .groups import GroupResult, sample_group
 from .phone_tasks import WifiAndApp, _wifi_enabled, verify_wifi_app
@@ -46,6 +47,8 @@ def _witness(s):
 
 
 def _probe(s, action, before, after):
+    if action.type == "wait":
+        return WAIT_EFFECT
     service = _wifi_enabled if isinstance(s.task, WifiAndApp) else None
     return visible_effect(s, action, before, after, read_checked=service)
 
@@ -88,7 +91,9 @@ def _fixture(name):
     }[app]
     return (
         lambda: WifiAndApp({"app": app.title(), "package": pkg, "scenario": scenario}),
-        ("settings", app),
+        # Keep the same actions across scenarios without offering an alias
+        # that this AndroidWorld installation cannot launch explicitly.
+        ("settings", app) if launch_activity(app, pkg) else ("settings",),
         scenario,
     )
 
@@ -195,7 +200,7 @@ def collect_group(
             continue_after_failure=experiment or snapshot,
             replacement=make if retry_environment else None,
             max_steps=12,
-            codec=JsonActionCodec(normalized=True),
+            codec=JsonActionCodec(normalized=True, verified_only=True),
             constrained=True,
             policy=policy,
             allowed_apps=apps,

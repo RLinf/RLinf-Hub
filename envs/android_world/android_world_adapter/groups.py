@@ -63,15 +63,25 @@ class GroupResult:
         audits = [ep.admission for ep in self.episodes if ep.admission]
         if len({a.cohort for a in audits}) > 1:
             issues.add("mixed_cohort")
+        for slot, original in self.replaced:
+            final = self.episodes[slot - 1]
+            if (
+                original.environment_fault == "undispatched_pixel_drift"
+                and final.trainable
+                and _recipe(original) != _recipe(final)
+            ):
+                issues.add("replacement_recipe_mismatch")
         if len({a.episode_id for a in audits}) != len(audits):
             issues.add("duplicate_episode")
         ids = [
             step.output.request_id
             for ep in self.episodes
             for step in ep.steps
-            if step.output
+            if step.output and step.output.request_id is not None
         ]
-        if len(set(ids)) != len(ids):
+        if any(not isinstance(rid, str) or not rid.strip() for rid in ids):
+            issues.add("invalid_request_id")
+        elif len(set(ids)) != len(ids):
             issues.add("duplicate_request")
         return tuple(sorted(issues))
 
@@ -145,7 +155,7 @@ def replaceable(ep: TrajectoryResult) -> bool:
             and len(ep.steps) == 1
             and last.output is None
         )
-    return (
+    if not (
         ep.environment_fault == "undispatched_pixel_drift"
         and ep.status == "dispatch_error"
         and ep.label == "sampling_drift"
@@ -153,20 +163,25 @@ def replaceable(ep: TrajectoryResult) -> bool:
         and not last.action.terminal
         and last.transition is None
         and bool(last.stale_reason)
-        # A replacement discards the whole attempt, not just the stale turn.
-        and all(
-            step.output is not None
-            and step.inputs is not None
-            and protocol(
-                step.output.training_trace,
-                step.output.request_id,
-                step.output.text,
-                step.inputs,
-            )
-            is not None
-            for step in ep.steps
+    ):
+        return False
+    return _recipe(ep) is not None
+
+
+def _recipe(ep: TrajectoryResult) -> dict | None:
+    """Check every generation, including the undispatched turn of a retry."""
+    recipe = None
+    for step in ep.steps:
+        output = step.output
+        if output is None or step.inputs is None:
+            return None
+        current = protocol(
+            output.training_trace, output.request_id, output.text, step.inputs
         )
-    )
+        if current is None or (recipe is not None and current != recipe):
+            return None
+        recipe = current
+    return recipe
 
 
 def sample_group(

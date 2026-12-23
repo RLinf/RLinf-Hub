@@ -57,23 +57,37 @@ class StructuredBackend(InferenceBackend, Protocol):
 _POINT = ("click", "long_press", "double_tap")
 _DIRECTION = ("scroll", "swipe")
 _DIRECTIONS = ("up", "down", "left", "right")
-_SIMPLE = ("navigate_back", "navigate_home", "keyboard_enter", "wait")
+_NAVIGATION = ("navigate_back", "navigate_home")
+_SIMPLE = (*_NAVIGATION, "keyboard_enter", "wait")
 _REPORT = ("completed", "unavailable")
+VERIFIED_ACTIONS = ("click", "long_press", *_NAVIGATION, "wait", "open_app", *_REPORT)
 
 
 def action_schema(
-    size: tuple[int, int], *, normalized: bool, allowed_apps: tuple[str, ...]
+    size: tuple[int, int],
+    *,
+    normalized: bool,
+    allowed_apps: tuple[str, ...],
+    verified_only: bool = False,
 ) -> dict:
     """Constrain JSON syntax and arguments, never the choice of a target."""
 
-    def variant(kinds: tuple[str, ...], **fields: dict) -> dict:
+    choices = []
+
+    def add(kinds: tuple[str, ...], **fields: dict) -> None:
+        if verified_only:
+            kinds = tuple(kind for kind in kinds if kind in VERIFIED_ACTIONS)
+            if not kinds:
+                return
         properties = {"type": {"type": "string", "enum": list(kinds)}, **fields}
-        return {
-            "type": "object",
-            "properties": properties,
-            "required": list(properties),
-            "additionalProperties": False,
-        }
+        choices.append(
+            {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties),
+                "additionalProperties": False,
+            }
+        )
 
     def coordinate(limit: int) -> dict:
         return {
@@ -82,18 +96,12 @@ def action_schema(
             "maximum": 999 if normalized else limit - 1,
         }
 
-    choices = [
-        variant(_POINT, x=coordinate(size[0]), y=coordinate(size[1])),
-        variant(_DIRECTION, direction={"type": "string", "enum": list(_DIRECTIONS)}),
-        variant(_SIMPLE + _REPORT),
-        variant(("input_text",), text={"type": "string", "pattern": "^[ -~]+$"}),
-    ]
+    add(_POINT, x=coordinate(size[0]), y=coordinate(size[1]))
+    add(_DIRECTION, direction={"type": "string", "enum": list(_DIRECTIONS)})
+    add(_SIMPLE + _REPORT)
+    add(("input_text",), text={"type": "string", "pattern": "^[ -~]+$"})
     if allowed_apps:
-        choices.append(
-            variant(
-                ("open_app",), app_name={"type": "string", "enum": list(allowed_apps)}
-            )
-        )
+        add(("open_app",), app_name={"type": "string", "enum": list(allowed_apps)})
     return {"anyOf": choices}
 
 

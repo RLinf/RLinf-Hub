@@ -178,7 +178,10 @@ def test_console_failure_aborts_before_writing_clock(device):
     assert len(device.commands) == 1
 
 
-def test_late_drift_blocks_a_pixel_identical_request_and_keeps_evidence(tmp_path):
+@pytest.mark.parametrize("change", ["clock", "fingerprint"])
+def test_late_drift_blocks_a_pixel_identical_request_and_keeps_evidence(
+    tmp_path, change
+):
     reference = _reference(tmp_path / "ref")
     path = tmp_path / "later"
     s = session(path)
@@ -186,7 +189,17 @@ def test_late_drift_blocks_a_pixel_identical_request_and_keeps_evidence(tmp_path
     def drift():
         raise ValueError("Changed after fingerprint")
 
-    s.verify_start = drift
+    if change == "clock":
+        s.verify_start = drift
+    else:
+        from android_world_adapter.admission import digest
+
+        def changed_fixture(_):
+            data = b'{"fixture":"wifi","seed":10}'
+            (path / "initial.json").write_bytes(data)
+            return digest(data)
+
+        s.fingerprint = changed_fixture
     result = sample_trajectory(
         s,
         lambda *_: pytest.fail("unexpected inference"),
@@ -199,3 +212,24 @@ def test_late_drift_blocks_a_pixel_identical_request_and_keeps_evidence(tmp_path
     assert [e["matched"] for e in ev if e["event"] == "start_comparison"] == [True]
     assert not any(e["event"] in ("request", "dispatch") for e in ev)
     assert ev[-1]["label"] == "inconsistent_start"
+
+
+def test_cleanup_failure_cancels_start_retry(tmp_path):
+    reference = _reference(tmp_path / "ref")
+    s = session(tmp_path / "later")
+    s.env.target = "other network"
+    close = s.video.close
+
+    def fail_flush():
+        close()
+        raise OSError("encoder flush failed")
+
+    s.video.close = fail_flush
+    result = sample_trajectory(
+        s,
+        lambda *_: pytest.fail("unexpected inference"),
+        max_steps=2,
+        expected_start=reference,
+    )
+    assert result.status == "cleanup_error"
+    assert result.environment_fault is None and result.reward is None

@@ -29,6 +29,7 @@ from android_env.components.errors import AndroidEnvError
 
 from android_world_adapter import AndroidWorldSession, SessionFailure, Transition
 from android_world_adapter.sampling import (
+    VERIFIED_ACTIONS,
     Action,
     InferenceBackend,
     ModelOutput,
@@ -65,6 +66,7 @@ class JsonActionCodec:
     normalized: bool = False
     include_history: bool = True
     history_frames: int = 0
+    verified_only: bool = False
 
     def __post_init__(self) -> None:
         if type(self.history_frames) is not int or self.history_frames < 0:
@@ -75,7 +77,10 @@ class JsonActionCodec:
     def schema(self, size: tuple[int, int], allowed_apps: tuple[str, ...]) -> dict:
         """Describe the wire format, not the task solution or native score."""
         return action_schema(
-            size, normalized=self.normalized, allowed_apps=allowed_apps
+            size,
+            normalized=self.normalized,
+            allowed_apps=allowed_apps,
+            verified_only=self.verified_only,
         )
 
     def prompt(
@@ -93,6 +98,20 @@ class JsonActionCodec:
             if allowed_apps
             else ""
         )
+        touches = (
+            "click or long_press"
+            if self.verified_only
+            else "click, long_press or double_tap"
+        )
+        extra = (
+            ""
+            if self.verified_only
+            else (
+                "scroll or swipe with direction up, down, left or right. "
+                "input_text with printable ASCII text in the focused field (submits with Enter). "
+            )
+        )
+        enter = "" if self.verified_only else "keyboard_enter "
         previous = ""
         if self.include_history:
             actions = json.dumps([action.as_dict() for action in history])
@@ -104,10 +123,8 @@ class JsonActionCodec:
             "Choose the next action from the current screenshot. Do not repeat "
             "a toggle blindly. Use wait only for pending changes. "
             'Reply with one JSON object with a "type" and only its arguments. '
-            f"click, long_press or double_tap with x and y ({units}, origin top left). "
-            "scroll or swipe with direction up, down, left or right. "
-            "input_text with printable ASCII text in the focused field (submits with Enter). "
-            f"{apps}navigate_back, navigate_home, keyboard_enter or wait. "
+            f"{touches} with x and y ({units}, origin top left). "
+            f"{extra}{apps}navigate_back, navigate_home, {enter}or wait. "
             'Verify success before reporting {"type":"completed"}. '
             'Report {"type":"unavailable"} only if the goal cannot be achieved '
             "under the task constraints, not for a recoverable obstacle."
@@ -118,6 +135,8 @@ class JsonActionCodec:
         data = parse_json(text)
         if not isinstance(data, dict):
             raise TypeError("Expected one JSON action object")
+        if self.verified_only and data.get("type") not in VERIFIED_ACTIONS:
+            raise ValueError("Unsupported action for verified collection")
         return data
 
 
@@ -354,7 +373,7 @@ class _Episode:
     seen_ids: set[str]
     expected_start: Decision | None
     stage: str = "precheck"
-    environment_fault: str | None = None
+    retry_error: Exception | None = None
     steps: list[Decision] = field(default_factory=list)
     discarded: list[Decision] = field(default_factory=list)
 
@@ -381,11 +400,21 @@ class _Episode:
                 record_comparison(self.session, turn, expected_start, comparison)
                 self.stage = "initialization"
                 self.session.verify_start()
+                if (
+                    expected_start is not None
+                    and expected_start.start_source
+                    and (
+                        expected_start.start_source["fingerprint"]
+                        != turn.start_source["fingerprint"]
+                    )
+                ):
+                    raise ValueError("Group initialization fingerprint changed")
             if comparison["matched"] is False:
                 self.stage = "different_start"
+                error = ValueError("Group initial prompt or observation changed")
                 if comparison["prompt_equal"] and not self.discarded:
-                    self.environment_fault = "start_drift"
-                raise ValueError("Group initial prompt or observation changed")
+                    self.retry_error = error
+                raise error
         self.stage = "inference"
         if isinstance(self.session, VideoSession):
             self.session.request_frame(image, turn.prompt, frames)
@@ -438,7 +467,7 @@ class _Episode:
                 self.record(stale_reason=str(exc))
                 if len(self.discarded) >= self.policy.max_replans:
                     if isinstance(exc, PixelMismatch) and not self.discarded:
-                        self.environment_fault = "undispatched_pixel_drift"
+                        self.retry_error = exc
                     raise
                 self.discarded.append(self.steps.pop())
                 return None
@@ -616,6 +645,18 @@ def sample_trajectory(
             detail += f": {exc.__cause__}"
         for note in getattr(exc, "__notes__", ()):
             detail += f"; {note}"
+        # Cleanup can replace the original exception or annotate it. Neither
+        # failure may inherit permission to retry a stale observation.
+        fault = None
+        if episode.retry_error is not None:
+            if episode.retry_error is not exc or getattr(exc, "__notes__", ()):
+                episode.stage = "cleanup"
+            elif not isinstance(session, VideoSession) or not session.recovered:
+                fault = (
+                    "undispatched_pixel_drift"
+                    if isinstance(exc, PixelMismatch)
+                    else "start_drift"
+                )
         failure_label = {
             "terminal_consistency": "sampling_drift",
             "settle": "unconfirmed_effect",
@@ -644,7 +685,7 @@ def sample_trajectory(
                     reward=None,
                 )
             except OSError as log_error:
-                episode.environment_fault = None
+                fault = None
                 detail += f" (audit unavailable {log_error})"
         return TrajectoryResult(
             f"{episode.stage}_error",
@@ -654,8 +695,6 @@ def sample_trajectory(
             score,
             detail=detail,
             label=failure_label,
-            environment_fault=episode.environment_fault
-            if not getattr(exc, "__notes__", ())
-            else None,
+            environment_fault=fault,
             discarded=tuple(episode.discarded),
         )
