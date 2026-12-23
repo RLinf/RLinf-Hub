@@ -15,7 +15,6 @@
 """Serial, disposable branches of a single initialized AndroidWorld task."""
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -38,10 +37,9 @@ from android_env.proto.a11y import a11y_pb2_grpc
 from android_world.env import interface, representation_utils
 
 from .admission import digest, encode
-from .cold_start import ColdVideoSession, _files, fingerprint
+from .cold_start import ColdVideoSession, PrivateSession, _files, preserve_adb_env
 from .launcher import _tool, emulator
 from .start_conditions import StartConditions
-from .video import VideoSession
 
 
 def adb(port, *args):
@@ -66,9 +64,7 @@ class Attached:
         self.controller = self
         binary = _tool("adb", "platform-tools")
         with ExitStack() as restore:
-            for key in ("ANDROID_HOME", "ANDROID_ADB_SERVER_PORT"):
-                if key in os.environ:
-                    restore.callback(os.environ.__setitem__, key, os.environ[key])
+            preserve_adb_env(restore)
             controller = adb_controller.AdbController(
                 config_classes.AdbControllerConfig(
                     adb_path=binary, device_name=f"emulator-{port}"
@@ -187,22 +183,16 @@ class Snapshot:
             path.write_text(path.read_text().replace(str(self.home), str(dest)))
 
 
-class Branch(VideoSession):
+class Branch(PrivateSession):
     """A private restored disk and task copy, discarded without saving changes."""
 
-    requires_initial_file = True
-
     def __init__(self, parent, directory):
-        self.resources = ExitStack()
         port = parent.port
         grpc_port = parent.options["grpc_port"]
-        try:
-            home = (
-                Path(self.resources.enter_context(tempfile.TemporaryDirectory()))
-                / "avd"
-            )
+        with ExitStack() as stack:
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "avd"
             parent.clone(home)
-            binary = self.resources.enter_context(
+            binary = stack.enter_context(
                 emulator(
                     avd=Path(parent.avd).stem,
                     avd_home=home,
@@ -220,39 +210,24 @@ class Branch(VideoSession):
             if not parent.epoch <= stamp < parent.target + 60:
                 raise ValueError("Invalid restored clock")
             env = Attached(port, grpc_port)
-            self.resources.callback(env.close)
+            stack.callback(env.close)
             env.connect()
             self.conditions = StartConditions(binary, port, self.log)
             self.conditions.baseline = parent.baseline.copy()
             self.conditions.target = parent.target
             self.conditions.anchor = anchor
 
-            def checked(session):
-                def witness(s):
-                    return {
-                        **parent.probe(s),
-                        "start_conditions": self.conditions.verify("witness"),
-                    }
-
-                seed = parent.options["seed"]
-                actual = fingerprint(session, parent.image, seed, witness)
-                if actual != parent.expected:
-                    raise ValueError("Restored task differs from snapshot parent")
-                return actual
-
             super().__init__(
                 env,
                 deepcopy(parent.task),
-                directory=directory,
-                grpc_port=grpc_port,
-                fingerprint=checked,
+                directory,
+                grpc_port,
+                image=parent.image,
+                seed=parent.options["seed"],
+                probe=parent.probe,
+                expected=parent.expected,
             )
-        except BaseException:
-            self.resources.close()
-            raise
-
-    def verify_start(self):
-        self.conditions.verify("request")
+            self.resources = stack.pop_all()
 
     def reset(self, *, require_fresh=False):
         if self._state is not None:
@@ -260,9 +235,3 @@ class Branch(VideoSession):
         with self._operation("reset", requires_reset=False):
             self._state = self._observe()
             return self._state
-
-    def close(self):
-        try:
-            super().close()
-        finally:
-            self.resources.close()

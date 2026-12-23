@@ -125,10 +125,49 @@ def fingerprint(session: VideoSession, image: dict, seed: int, probe: Callable) 
     return digest(data)
 
 
-class ColdVideoSession(VideoSession):
-    """A serial, single-owner device whose writable disks are discarded at close."""
+def preserve_adb_env(stack: ExitStack) -> None:
+    """AndroidEnv removes these variables when constructing the ADB client."""
+    for key in ("ANDROID_HOME", "ANDROID_ADB_SERVER_PORT"):
+        if key in os.environ:
+            stack.callback(os.environ.__setitem__, key, os.environ[key])
+
+
+class PrivateSession(VideoSession):
+    """Own the disposable emulator until recording and task cleanup finish."""
 
     requires_initial_file = True
+
+    def __init__(
+        self, env, task, directory, grpc_port, *, image, seed, probe, expected=None
+    ):
+        def witness(session):
+            data = probe(session)
+            if not isinstance(data, dict) or not data or "start_conditions" in data:
+                raise ValueError("Invalid task reset witness")
+            return {**data, "start_conditions": self.conditions.verify("witness")}
+
+        def checked(session):
+            actual = fingerprint(session, image, seed, witness)
+            if expected is not None and actual != expected:
+                raise ValueError("Restored task differs from snapshot parent")
+            return actual
+
+        super().__init__(
+            env, task, directory=directory, grpc_port=grpc_port, fingerprint=checked
+        )
+
+    def verify_start(self):
+        self.conditions.verify("request")
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self.resources.close()
+
+
+class ColdVideoSession(PrivateSession):
+    """Create a fresh task on a powered-off image."""
 
     def __init__(
         self,
@@ -158,27 +197,19 @@ class ColdVideoSession(VideoSession):
             raise RuntimeError(
                 "Sampling requires the android-env 1.2.3+rlinf.2 patch in the README"
             )
-        self.resources = ExitStack()
-        try:
-            # AndroidEnv removes these process variables when building its ADB client.
-            for name in ("ANDROID_HOME", "ANDROID_ADB_SERVER_PORT"):
-                if name in os.environ:
-                    self.resources.callback(
-                        os.environ.__setitem__, name, os.environ[name]
-                    )
-            self.resources.callback(random.setstate, random.getstate())
-            self.resources.callback(np.random.set_state, np.random.get_state())
+        with ExitStack() as stack:
+            preserve_adb_env(stack)
+            stack.callback(random.setstate, random.getstate())
+            stack.callback(np.random.set_state, np.random.get_state())
             random.seed(seed)
             np.random.seed(seed)
             home = snapshot_home or Path(
-                self.resources.enter_context(
-                    tempfile.TemporaryDirectory(prefix="aw-clone-")
-                )
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="aw-clone-"))
             )
             image = clone_image(source, home)
             task = task_factory()
             ports = {"console_port": console_port, "grpc_port": grpc_port}
-            adb = self.resources.enter_context(
+            adb = stack.enter_context(
                 emulator(
                     avd=source.stem,
                     avd_home=home,
@@ -190,40 +221,12 @@ class ColdVideoSession(VideoSession):
             env = env_launcher.load_and_setup_env(adb_path=adb, **ports)
             self.conditions = StartConditions(adb, console_port, self.log)
 
-            def checked_probe(session):
-                witness = probe(session)
-                if (
-                    not isinstance(witness, dict)
-                    or not witness
-                    or "start_conditions" in witness
-                ):
-                    raise ValueError("Invalid task reset witness")
-                return {
-                    **witness,
-                    "start_conditions": self.conditions.verify("witness"),
-                }
-
             super().__init__(
-                env,
-                task,
-                directory=directory,
-                grpc_port=grpc_port,
-                fingerprint=lambda s: fingerprint(s, image, seed, checked_probe),
+                env, task, directory, grpc_port, image=image, seed=seed, probe=probe
             )
-        except BaseException:
-            self.resources.close()
-            raise
+            self.resources = stack.pop_all()
 
     def _initialize_task(self):
         self.conditions.prepare(self.env, self.task)
         super()._initialize_task()
         self.conditions.verify("initialized")
-
-    def verify_start(self):
-        self.conditions.verify("request")
-
-    def close(self) -> None:
-        try:
-            super().close()
-        finally:
-            self.resources.close()
