@@ -257,6 +257,8 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 `counts()` 将过期回复与保留回复分开统计。解析成功的决策包括终止报告，状态转移只统计设备动作。重复次数指同一轨迹中连续相同的设备动作，不等于错误次数。报告正确率的分子是 `reports_correct`，分母是 `reports_checked`。未完成的组应单独报告。
 
 
+执行 `navigate_home` 后，采集器会两次核对前台组件是否为 Android 给当前用户指定的桌面。若其他应用在活动窗口上方新增浮窗或改变浮窗范围，该次读数不能证明动作生效。原有系统栏保持不变时不受影响。旧录像缺少桌面组件读数时，回放无法验证这一步。
+
 ### 快照分叉与有限补采
 
 ```python

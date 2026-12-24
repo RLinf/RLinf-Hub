@@ -18,7 +18,7 @@ import uuid
 from xml.etree import ElementTree
 
 from .admission import Effect, digest, encode
-from .phone_tasks import _foreground, _resumed_package, _shell
+from .phone_tasks import _foreground, _resumed_activity, _resumed_package, _shell
 from .sampling import Action
 from .session import AndroidWorldSession
 from .touch import TOUCH, owner_at
@@ -160,10 +160,35 @@ def launch_activity(name: str, package: str | None = None) -> str | None:
     return component
 
 
-def visual_candidate(action: Action, before, after) -> tuple | None:
-    """Screen and forest evidence only. Never assign a reward from this result."""
+def _overlays(state, active):
+    """Identify foreign windows above the active one, ignoring stable system bars."""
+    windows = state.forest.windows
+    layer = next(w.layer for w in windows if w.id == active[0])
+    overlays = set()
+    for window in windows:
+        nodes = window.tree.nodes
+        package = nodes[0].package_name if nodes else None
+        if window.layer > layer and package != active[1]:
+            bounds = window.bounds_in_screen
+            overlays.add(
+                (
+                    window.id,
+                    package,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right,
+                    bounds.bottom,
+                )
+            )
+    return overlays
+
+
+def visual_candidate(action: Action, before, after, *, home=None) -> tuple | None:
+    """Reconstruct the same transition from live or archived observations."""
     old, new = _active(before), _active(after)
     if not old or not new or not old[1] or not new[1]:
+        return None
+    if _overlays(after, new) - _overlays(before, old):
         return None
     owner = owner_at(before.forest, action)
     if action.type in TOUCH and (not owner or (owner.window, owner.package) != old):
@@ -179,9 +204,14 @@ def visual_candidate(action: Action, before, after) -> tuple | None:
         if not labels or (old[1] == new[1] and labels == _labels(before, old[1])):
             return None
         h, w = before.pixels.shape[:2]
-        if _changed_pixels(before.pixels, after.pixels, (0, 0, w, h)):
-            return ("window", old, new, sorted(labels))
-        return None
+        if not _changed_pixels(before.pixels, after.pixels, (0, 0, w, h)):
+            return None
+        proof = ("window", old, new, sorted(labels))
+        if action.type != "navigate_home":
+            return proof
+        if not home or not home["resumed"] or home["resumed"] != home["resolved"]:
+            return None
+        return (*proof, home) if home["resolved"].startswith(new[1] + "/") else None
     if action.type != "click" or not owner:
         return None
     if owner.checkable:
@@ -212,11 +242,32 @@ def visible_effect(
     """Require device evidence independent of tree numbering and video pixels."""
     if before.ui_elements == after.ui_elements:
         return None
-    candidate = visual_candidate(action, before, after)
+    home = None
+    if action.type == "navigate_home":
+        target = _shell(
+            session.env,
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "--user",
+            "0",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        )
+        home = {
+            "resolved": target.rpartition("\n")[2],
+            "resumed": _resumed_activity(session.env),
+        }
+    candidate = visual_candidate(action, before, after, home=home)
     if candidate is None:
         return None
     package = _active(after)[1]
-    if _foreground(session.env) != package or _resumed_package(session.env) != package:
+    if _foreground(session.env) != package or (
+        not home and _resumed_package(session.env) != package
+    ):
         return None
     if candidate[0] == "checked" and (
         read_checked is None or read_checked(session.env) is not candidate[2][1]
@@ -235,6 +286,7 @@ def visible_effect(
         package=package,
         proof=candidate,
         evidence=evidence,
+        **({"home": home} if home else {}),
     )
     return Effect("changed", evidence)
 

@@ -504,7 +504,10 @@ def verify_device_witnesses(record, index, events, root) -> bool:
             event = evidence.probe(index, "device_witness", tree)
             probe = evidence.probe(index, "effect_read", tree)
             proof = visual_candidate(
-                Action(**record["action"]), before, state("post", tree, image)
+                Action(**record["action"]),
+                before,
+                state("post", tree, image),
+                home=event.get("home"),
             )
             if (
                 not proof

@@ -162,12 +162,17 @@ def _wifi_enabled(env: interface.AsyncEnv) -> bool | None:
     return enabled
 
 
-def _resumed_package(env: interface.AsyncEnv) -> str | None:
+def _resumed_activity(env: interface.AsyncEnv) -> str | None:
     resumed = re.findall(
-        r"topResumedActivity=ActivityRecord\{\S+ u0 ([^/\s]+)/",
+        r"topResumedActivity=ActivityRecord\{\S+ u0 ([^/\s]+/[^}\s]+)",
         _shell(env, "dumpsys", "activity", "activities"),
     )
     return resumed[0] if len(resumed) == 1 else None
+
+
+def _resumed_package(env: interface.AsyncEnv) -> str | None:
+    activity = _resumed_activity(env)
+    return activity.partition("/")[0] if activity else None
 
 
 def wifi_history_matches(transitions: tuple[Transition, ...], enabled: bool) -> bool:

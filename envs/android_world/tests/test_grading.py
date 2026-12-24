@@ -264,6 +264,33 @@ def test_unrelated_change_and_renumbering_cannot_confirm_selection():
     assert visual_candidate(action, a, b) is None
 
 
+def test_home_needs_the_resolved_activity_and_an_unobstructed_transition():
+    before, after = screen(False), screen(False)
+    window = after.forest.windows[0]
+    window.id = 7
+    for node in window.tree.nodes:
+        node.package_name = "launcher"
+    after.pixels[:] = 255
+    action = Action("navigate_home")
+    home = {"resolved": "launcher/.Main", "resumed": "launcher/.Main"}
+
+    def panel(state, key):
+        overlay = state.forest.windows.add(id=key, layer=1)
+        overlay.tree.nodes.add(package_name="system")
+        overlay.bounds_in_screen.bottom = 20
+        return overlay
+
+    panel(before, 10)
+    panel(after, 10)
+    assert visual_candidate(action, before, after, home=home)
+    assert not visual_candidate(action, before, after)
+    wrong = dict(home, resumed="launcher/.Other")
+    assert not visual_candidate(action, before, after, home=wrong)
+    panel(after, 11).bounds_in_screen.bottom = 100
+    assert not visual_candidate(action, before, after, home=home)
+    assert not visual_candidate(Action("navigate_back"), before, after)
+
+
 def test_selected_requires_unique_visible_android_view():
     def key(i):
         return b"S" + struct.pack(">H", i)

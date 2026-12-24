@@ -257,6 +257,8 @@ To inspect archived normalized JSON taps, run `python -m android_world_adapter.r
 `counts()` separates stale replies from retained replies. Parsed decisions include final reports, whereas transitions count device steps only. Repeats count identical consecutive device actions within an episode, not necessarily mistakes. Check `reports_correct` against `reports_checked`, and report incomplete groups separately.
 
 
+For `navigate_home`, both post-action reads must match the Home activity Android resolves for the current user. A new or resized window from another package above the active window invalidates that reading as evidence of an action's effect. An unchanged system bar can stay visible. Older recordings without the Home component readings cannot establish this effect on replay.
+
 ### Snapshot branches and limited replacement
 
 ```python
