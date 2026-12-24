@@ -1,0 +1,5 @@
+# Tested with RLinf commit db0a529cefa2e2423d9f08adc0f52751750a02c2.
+# Install on top of the matching RLinf environment; these are GiGPO extra runtime packages.
+alfworld==0.4.2
+textworld==1.8.0
+gymnasium==0.29.1

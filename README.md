@@ -77,6 +77,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Paper / Upstream | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
+| [GiGPO](algorithms/gigpo/) | [GiGPO](https://github.com/langfengQ/verl-agent) | [@Deerainy](https://github.com/Deerainy) | `main (db0a529)` | Episode/step credit assignment and single-GPU ALFWorld FSDP2 training via `RLINF_EXT_MODULE` |
 | [Dr. GRPO](algorithms/dr_grpo/) | [understand-r1-zero](https://github.com/sail-sg/understand-r1-zero) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math colocated FSDP training via `RLINF_EXT_MODULE` (10-step smoke recipe) |
 | [RLOO](algorithms/rloo/) | [Ahmadian et al., ACL 2024](https://aclanthology.org/2024.acl-long.662/) | [@QuincyQAQ](https://github.com/QuincyQAQ) | `main (c554a1a)` | Single-turn math RLOO sequence objective and on-policy FSDP recipe |
 | [FPO](algorithms/fpo/) | [Flow Matching Policy Gradients](https://flowreinforce.github.io/) | [@BroSharon](https://github.com/BroSharon) | `28dea4ba` | Train a state-based flow policy on MuJoCo-Warp HalfCheetah via `RLINF_EXT_MODULE` |
