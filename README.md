@@ -111,7 +111,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 
 | Work | Hardware / SDK | Contributor | RLinf Version | Summary |
 |---|---|---|---|---|
-| *Open for contributions* | See [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | Humanoids, bimanual/industrial arms, dexterous hands, teleop devices |
+| [RealMan RM65](robots/realman/) | [RM_API2](https://github.com/RealManRobot/RM_API2) | [@Le-cof](https://github.com/Le-cof) | `main (2596b45d)` | Joint control, SAC training on a mock arm and real-arm evaluation |
 
 ---
 

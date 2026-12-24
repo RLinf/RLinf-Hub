@@ -1,0 +1,2 @@
+# RLinf robotics API: 2596b45d517a85230add0882ef70e70509d5e0a8
+robotic-arm==1.1.7

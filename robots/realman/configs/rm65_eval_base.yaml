@@ -1,0 +1,68 @@
+# Shared by both RM65 evaluation recipes. Select a concrete recipe to run.
+cluster:
+  num_nodes: 1
+  component_placement:
+    rollout: 0
+    env:
+      node_group: rm65
+      placement: 0
+
+runner:
+  type: embodied
+  task_type: embodied_eval
+  only_eval: true
+  ckpt_path: ${oc.env:RM65_WEIGHTS}
+  logger:
+    log_path: ${oc.env:RM65_RUN_DIR}
+    project_name: rlinf
+    experiment_name: rm65_eval
+    logger_backends: null
+
+algorithm:
+  group_size: 1
+  loss_type: embodied_sac
+  adv_type: embodied_sac
+
+env:
+  group_name: EnvGroup
+  eval:
+    env_type: real
+    checkpoint: ${runner.ckpt_path}
+    init_params:
+      id: RealManRM65Reach-v1
+    seed: 42
+    rollout_epoch: 1
+    total_num_envs: 1
+    auto_reset: false
+    early_stop_on_done: true
+    ignore_terminations: false
+    use_fixed_reset_state_ids: false
+    group_size: 1
+    main_image_key: goal_error
+    video_cfg:
+      save_video: false
+    max_episode_steps: ${env.eval.override_cfg.horizon}
+    max_steps_per_rollout_epoch: ${env.eval.override_cfg.horizon}
+    override_cfg:
+      goal_seed: null
+      # Goal 150 mm from the start flange position, used in the hardware results.
+      goal_m: [0.1480261796169252, -0.012517043034718935, 0.8297256460585462]
+      center_deg: [0, 0, 0, 0, 0, 0]
+      tolerance_m: 0.005
+      horizon: 100
+      segment_check: null
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  enable_torch_compile: false
+  enable_cuda_graph: false
+  model:
+    action_dim: 6
+    obs_dim: 19
+    image_num: 0
+    precision: '32'
+    add_value_head: false
+    add_q_head: true

@@ -1,0 +1,32 @@
+defaults:
+- model/mlp_policy@rollout.model
+- rm65_eval_base
+- _self_
+- override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:REPO_PATH}/examples/embodiment/config
+
+cluster:
+  node_groups:
+  - label: rm65
+    node_ranks: 0
+    hardware:
+      type: RealManRM65
+      configs:
+      - node_rank: 0
+        # The in-memory SDK accepts this documentation-only address (RFC 5737).
+        address: 192.0.2.1
+        allow_motion: true
+        # Simulated resets move straight to the start and need no settling time.
+        max_step_deg: 360
+        settle_window_s: 0
+
+env:
+  eval:
+    override_cfg:
+      is_dummy: true

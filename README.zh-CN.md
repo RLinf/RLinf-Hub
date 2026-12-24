@@ -111,7 +111,7 @@ RLinf-Hub/
 
 | 作品 | 硬件 / SDK | 贡献者 | RLinf 版本 | 简介 |
 |---|---|---|---|---|
-| *欢迎贡献* | 见 [Issue #1943](https://github.com/RLinf/RLinf/issues/1943) | — | — | 人形机器人、双臂与工业机械臂、灵巧手、遥操作设备 |
+| [RealMan RM65](robots/realman/README.zh-CN.md) | [RM_API2](https://github.com/RealManRobot/RM_API2) | [@Le-cof](https://github.com/Le-cof) | `main (2596b45d)` | 关节控制、模拟机械臂 SAC 训练与真机评估 |
 
 ---
 

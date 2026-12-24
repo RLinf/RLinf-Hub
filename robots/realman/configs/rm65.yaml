@@ -1,0 +1,4 @@
+robot_type: RealManRM65
+address: ???
+port: 8080
+allow_motion: false

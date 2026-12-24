@@ -1,0 +1,30 @@
+defaults:
+- model/mlp_policy@rollout.model
+- rm65_eval_base
+- _self_
+- override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:REPO_PATH}/examples/embodiment/config
+
+cluster:
+  node_groups:
+  - label: rm65
+    node_ranks: 0
+    hardware:
+      type: RealManRM65
+      configs:
+      - node_rank: 0
+        address: ${oc.env:RM65_ADDRESS}
+        allow_motion: false
+        enable_fault_recovery: false
+
+env:
+  eval:
+    override_cfg:
+      is_dummy: false
+      trace_path: ${oc.env:RM65_RUN_DIR}/rm65_distance.csv
