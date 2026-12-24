@@ -15,12 +15,14 @@
 """Check scheduling independently of emulator and model availability."""
 
 import json
+import socket
 import sys
 
 import pytest
 from run_groups import run_groups
 
 _LAUNCH = """
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -32,6 +34,17 @@ lock.mkdir()
 try:
     print(worker, goal)
     Path(folder, 'ready').touch()
+    if goal == 'hang':
+        child = '''
+import socket
+import time
+from pathlib import Path
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    Path("port").write_text(str(s.getsockname()[1]))
+    time.sleep(20)
+'''
+        subprocess.run([sys.executable, '-c', child], cwd=folder, check=True)
     if goal == 'first':
         deadline = time.monotonic() + 10
         while not (root / '0002' / 'ready').exists():
@@ -70,3 +83,24 @@ def test_one_worker_and_duplicate_worker(tmp_path):
     with pytest.raises(ValueError):
         run_groups(["left", "left"], ["one"], out, command)
     assert run_groups(["left"], ["one", "two"], out, command) == 0
+
+
+def test_timeout_quarantines_only_the_blocked_worker(tmp_path):
+    out = tmp_path / "batch"
+    jobs = ["hang", "one", "unsafe", "two"]
+    assert (
+        run_groups(
+            ["left", "right"], jobs, out, [sys.executable, "-c", _LAUNCH], timeout=3
+        )
+        == 1
+    )
+    port = int((out / "0001/port").read_text())
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", port))
+    assert not (out / "0003/ready").exists()
+    assert [int((out / f"{i:04}/exit-code").read_text()) for i in range(1, 5)] == [
+        124,
+        0,
+        125,
+        0,
+    ]

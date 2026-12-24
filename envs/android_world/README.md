@@ -304,7 +304,11 @@ The logs should pair `left` with `alpha` and `right` with `beta`. Each line ends
 
 For collection, replace the command after `--` with your launcher. It receives the worker ID, the `--group` value and the absolute path to the group directory as three final arguments. Give each worker a private emulator, isolated ports and its own inference endpoint. Each worker runs one whole group at a time. Snapshot branches and retries stay serial within the group.
 
-`plan.json` records the round-robin assignment before launch. A nonzero launcher exit leaves `launcher.log` and `exit-code` in the group directory. The remaining groups still run and the scheduler returns a nonzero exit code. Check `group.trainable` separately for each group.
+The scheduler has already created the group directory for logs. In the launcher, pass a new subdirectory to `collect_group`, for example `folder=Path(sys.argv[-1]) / "rollouts"`.
+
+`plan.json` records the round-robin assignment. Each group directory contains `launcher.log` and `exit-code`. If the launcher exits with an error, the worker continues with its next group. Any failed group makes the batch exit with a nonzero code. Check `group.trainable` before export.
+
+Set `--timeout` before `--` to limit each group in seconds (default 3600). On timeout, the scheduler attempts to stop the launcher and its descendants, records 124 for that group and skips the remaining groups on that worker with exit code 125. Other workers continue. Discard the interrupted group and check its emulator and ports before reuse.
 
 ## Temporary single-step VLM check
 
