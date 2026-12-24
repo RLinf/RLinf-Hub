@@ -91,6 +91,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base) ([LeRobot](https://github.com/huggingface/lerobot)) | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | Inference-only LeRobot SmolVLA (450M) policy adapter via `RLINF_EXT_MODULE` |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Inference-only LIBERO evaluation with a single-task parity check |
+| [TOPReward Frozen-VLM Reward](models/topreward/) | [TOPReward (LeRobot port)](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Frozen Qwen3-VL replaces the per-suite ResNet reward in Wan + OpenVLA-OFT GRPO on LIBERO |
 
 ### Simulators & Benchmarks ([`envs/`](envs/))
 
