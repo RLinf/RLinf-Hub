@@ -27,6 +27,8 @@ from android_world.env.json_action import JSONAction
 
 from android_world_adapter import AndroidWorldSession, Transition
 
+from .click_target import resolve_click
+
 if TYPE_CHECKING:
     from android_world.env.interface import State
 
@@ -70,6 +72,7 @@ def action_schema(
     allowed_apps: tuple[str, ...],
     verified_only: bool = False,
     experimental_actions: bool = False,
+    allow_drag: bool = False,
 ) -> dict:
     """Constrain JSON syntax and arguments, never the choice of a target."""
 
@@ -122,7 +125,9 @@ def action_schema(
             start=pair,
             end=pair,
             duration_ms={"type": "integer", "minimum": 100, "maximum": 2000},
-            hold={"type": "boolean"},
+            hold={"type": "boolean"}
+            if allow_drag
+            else {"type": "boolean", "enum": [False]},
         )
         add(("input_text",), edit={"type": "string", "enum": list(EDITS)})
         add(("answer",), text={"type": "string", "minLength": 1, "maxLength": 512})
@@ -209,6 +214,12 @@ def parse_json(text: str) -> object:
     return json.loads(
         "\n".join(lines[1:-1]) if fenced else text, object_pairs_hook=unique
     )
+
+
+def normalized_point(point: tuple[int, int], size: tuple[int, int]) -> tuple[int, int]:
+    """Return a canonical 0..999 pair for a previously decoded pixel position."""
+    x, y = point
+    return ((x + 1) * 1000 - 1) // size[0], ((y + 1) * 1000 - 1) // size[1]
 
 
 def _point(kind: str, pair: list, size: tuple[int, int], normalized: bool) -> Action:
@@ -408,7 +419,7 @@ def execute_sample(
             action, _ = decode_action(output, size, normalized=normalized)
         except ValueError as exc:
             return SampleResult("model_format_error", output, detail=str(exc))
-        validate_dispatch_state(session, size, expected=state)
+        validate_dispatch_state(session, size, expected=state, action=action)
         stage = "click"
         click = checked_step(session, action, size)
         stage = "wait"
@@ -501,6 +512,12 @@ def validate_dispatch_state(
             session.validate_target(expected, state, action)
         elif action is not None and action.type == "navigate_home":
             return state, check
+        if action is not None and action.type in _POINT:
+            original = resolve_click(expected.forest, action.x, action.y)
+            if original is None or original != resolve_click(
+                state.forest, action.x, action.y
+            ):
+                raise StaleObservation("Unresolved or changed touch target")
         if state.ui_elements != expected.ui_elements:
             raise ControlMismatch("Observation changed during inference: controls")
         same_pixels = (

@@ -21,9 +21,11 @@ from android_world_adapter import AndroidWorldSession
 from android_world_adapter.sampling import (
     Action,
     ModelOutput,
+    StaleObservation,
     decode_action,
     execute_sample,
 )
+from android_world_adapter.vlm_step import run_visual_step
 
 from tests.test_session import WifiDevice, WifiTask
 
@@ -126,6 +128,47 @@ def test_attribution(phase, status, reward):
         assert result.native_score == 0 and result.trainable
     if phase == "miss":
         assert result.native_score == 0 and not result.trainable
+
+
+@pytest.mark.parametrize("visual", [False, True])
+def test_overlapping_siblings_block_single_step_even_on_a_static_screen(
+    tmp_path, visual
+):
+    class Launcher(WifiDevice):
+        def get_state(self, **kwargs):
+            state = super().get_state(**kwargs)
+            nodes = state.forest.windows[0].tree.nodes
+            root = nodes[0]
+            root.is_clickable = False
+            for i, label in enumerate(("Home", "Phone"), 1):
+                root.child_ids.append(i)
+                child = nodes.add(
+                    unique_id=i,
+                    text=label,
+                    is_visible_to_user=True,
+                    is_enabled=True,
+                    is_clickable=label == "Phone",
+                )
+                child.bounds_in_screen.CopyFrom(root.bounds_in_screen)
+            return state
+
+    device = Launcher()
+    device.logical_screen_size = (16, 8)
+    output = ModelOutput("[12,3]")
+    with AndroidWorldSession(device, WifiTask()) as session:
+        if visual:
+            with pytest.raises(StaleObservation, match="touch target"):
+                run_visual_step(
+                    session,
+                    session.reset().pixels,
+                    "Open Phone",
+                    lambda *_: output,
+                    tmp_path / "run",
+                )
+        else:
+            result = execute_sample(session, output, accept_native_zero=True)
+            assert result.reward is None and "touch target" in result.detail
+    assert device.taps == []
 
 
 def test_anr_after_cached_reset_stops_before_dispatch():

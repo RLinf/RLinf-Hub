@@ -21,7 +21,7 @@ Prepare a Pixel 6 AVD named `AndroidWorldAvd` with the Android 13 (API 33) Googl
 
 ### Disable input and launch retries before sampling
 
-Stock android-env 1.2.3 can repeat a tap after a lost response. The patch disables controller retries for tokenized `shell input`, `shell monkey` and `shell am start` commands. Read-only queries still retry.
+Stock android-env 1.2.3 can repeat a tap after a lost response. The patch disables controller retries for tokenized `shell input`, `shell monkey` and `shell am start` commands. Read-only queries can retry without restarting the shared ADB server.
 
 Apply the patch separately after installation. Install `wheel==0.45.1` in the dedicated environment, then run these Bash commands from the repository root:
 
@@ -34,13 +34,13 @@ patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
   echo '10607529ec73edc9d66fe131b895a3040a4b684fd14486d74fa97f370b5c9110  android_env-1.2.3-py3-none-any.whl' | sha256sum -c -
   python -m wheel unpack android_env-1.2.3-py3-none-any.whl
   git -C android_env-1.2.3 -c core.autocrlf=false apply "$patch_file"
-  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.2}.dist-info
+  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.3}.dist-info
   python -m wheel pack android_env-1.2.3
-  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.2-py3-none-any.whl
+  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.3-py3-none-any.whl
 )
 ```
 
-Restart sampling processes and verify `1.2.3+rlinf.2` with `python -m pip show android-env`. Before creating a cold-start clone or snapshot parent, the collector checks the installed version and whether the loaded ADB controller comes from that installation.
+Restart sampling processes and verify `1.2.3+rlinf.3` with `python -m pip show android-env`. Before creating a cold-start clone or snapshot parent, the collector checks the installed version and whether the loaded ADB controller comes from that installation.
 
 To roll back, run `python -m pip install --no-deps --force-reinstall android-env===1.2.3` and restart the processes.
 
@@ -90,6 +90,10 @@ The example prints the sampling status, termination reason, task outcome and rew
 `JsonActionCodec` defines the prompt, wire format and parser. Set `normalized=True` for coordinates from 0 to 999. The adapter records clicks, long presses and double taps in pixels. It also supports scrolling, swiping, navigation, Enter, waiting, `open_app` for listed apps and `input_text` for printable ASCII without `%s`. Text entry submits with Enter.
 
 `constrained=True` requests `response_format.json_schema` from the backend. The schema restricts argument shapes, coordinates and app names. It leaves target selection to the model. The adapter checks the reply locally and never retries a rejected request without constraints. The default is `False`. Override `prompt`, `parse` and `schema` together for another model dialect.
+
+The text history uses the same coordinate units as the reply. Different normalized coordinates can map to one pixel, so the history shows one representative pair for the executed pixel. The trace retains the raw reply and pixel action.
+
+`collect_group` enables `JsonActionCodec(touch_hints=True)`. The prompt suggests up to 24 visible touch points and includes switch states when available. With action history enabled, it also describes what changed after the previous action. The list may be empty. The model can tap elsewhere or revisit a control.
 
 `JsonActionCodec(history_frames=0)` sends only the current image by default. A positive `k` adds up to `k` earlier screenshots, each followed by the action executed on that screen in pixels. The current screenshot comes last. This requires action history and a backend and model that support multiple images. The sampler never falls back to a single image after a failure.
 
@@ -196,9 +200,11 @@ for name, constrained, history, temperature, top_p in arms:
 
 `sample_group` runs serially. `uniform` means zero population variance and `contrast` means nonzero variance. Neither implies training readiness. Before each subsequent episode’s first inference request, including first-step replans, the sampler compares the prompt, screenshot and controls with the first episode’s start. A mismatch blocks the request and the action.
 
-On a disposable Android 13 emulator with one SIM, `ColdVideoSession` sets the signal profile to 4 and uses the task's UTC start time (the AndroidWorld default if unspecified). Before starting the task, it waits up to 20 seconds for two consecutive readings with full signal and no active notifications. It never clears notifications.
+On a disposable Android 13 emulator with one SIM, `ColdVideoSession` sets the signal profile to 4 and uses the task's UTC start time (the AndroidWorld default if unspecified). By default it waits up to 20 seconds for two consecutive readings with full signal and no active notifications. It never clears notifications.
 
-Check `start_conditions` events in `events.jsonl` for the observed signal level, notification count and device time. The sampler checks these conditions after task setup, during both reset probes and before each first-step request. Unexpected changes, clock drift or crossing the start minute quarantine the episode without a reward. Tasks that require an active notification or different radio conditions at startup need a separate fixture.
+On an image with one persistent system notification, run `adb -s emulator-5556 shell cmd notification list` with your device serial in place of `emulator-5556`. Confirm the notification’s purpose on the device. For example, use `export ANDROID_WORLD_SYSTEM_NOTIFICATION_ID=55` only for the exact key `-1|android|55|null|1000`. Every start check must see that notification alone. The reset fingerprint includes its ID. Leave the variable unset for clean images.
+
+Check `start_conditions` events in `events.jsonl` for the observed signal level, notification count and device time. The sampler checks these conditions after task setup, during both reset probes and before each first-step request. Unexpected changes, clock drift or crossing the start minute quarantine the episode without a reward. Tasks that require app notifications or different radio conditions need a separate fixture.
 
 For every first-step attempt, video sessions save the lossless PNG, prompt and ordered controls with the filename prefix `start-00` before comparing inputs. The number advances on a replan. Use the episode IDs in `start-00-diff.json` to locate both snapshots, the selected frame timestamps, the two tree reads and their hashes.
 
@@ -224,7 +230,11 @@ By default, a mismatch, an unscored episode or a repeated response ID (when supp
 
 By default, `collect_group` uses `JsonActionCodec(verified_only=True)` for cold starts and snapshot restores. It excludes `double_tap`, `scroll`, `swipe`, `keyboard_enter` and `input_text` from the prompt and schema and rejects them before dispatch. A `wait` sends no input. The screen may change during the wait, but two fresh observations must agree before the next decision.
 
-Immediately before a click or long press, the collector checks the latest device reading against the validated screen and target. A mismatch stops the episode without sending the input or retrying. Cold-start and snapshot sessions reject double taps because the first tap can change the target of the second.
+In both single-step and multi-step sampling, the touch point must resolve to the same clickable target along a single control path at decision time and immediately before dispatch. Overlapping windows or sibling controls block the touch even on a static screen. A button and its child label can share one path.
+
+Cold-start and snapshot sessions check the latest device reading against the validated screen and target immediately before a click or long press. A mismatch stops the episode without sending the input or retrying. Both sessions reject double taps because the first tap can change the target of the second.
+
+Video sessions resolve the launch component before dispatch. The audit keeps the full ADB log and permits one known read of the logical display size before an action. After tapping a checkable control, the collector waits for the screen to stabilize using the same checks it applies to a new window.
 
 For a fixed experiment, pass `experiment=True` to `android_world_adapter.collect.collect_group`. This sets `continue_after_failure=True` on `sample_group`. Sampling continues through all planned slots without retries by default. If startup fails, the first available initial observation becomes the baseline. Any unscored slot still blocks group export and leaves variance at `None`. Check `experiment.json` for the ordered results, including startup errors, and `group.trainable` before export.
 
@@ -232,11 +242,13 @@ On a disposable emulator, set `experiment=True, experimental_actions=True` to tr
 
 | Action | Behavior and limits |
 | --- | --- |
-| `{"type":"scroll","direction":"down"}` | Reveal content in the requested direction (`up`, `down`, `left` or `right`). Swipe once inside the innermost pane of a single scroll path. Stop if there are sibling panes. At least two distinct labels must move in the expected direction. Any label moving the other way leaves the scroll unconfirmed. |
+| `{"type":"scroll","direction":"down"}` | Reveal content in the requested direction (`up`, `down`, `left` or `right`). Swipe once inside the innermost pane of a single scroll path. Stop if there are sibling panes. At least two distinct labels must move in the expected direction. Movement in the opposite direction blocks confirmation. If a header collapses and moves all labels with the pane, a new label must appear in the exposed area. |
 | `{"type":"input_text","text":"Alex 42"}` | Insert at the cursor or replace the selection in the sole focused non-password field. Never clear the field or press Enter automatically. Accept 1 to 80 ASCII letters, digits, spaces and `._@+-`. Derive the expected value and cursor position from the original selection. |
-| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | Swipe one finger along a straight line for 100 to 2000 ms using the same units as a tap. Set `hold=true` to long-press before dragging. After a swipe, check how the labels moved. For a drag, the same set of distinct labels must remain visible. Each other label moving along the drag axis must cross the target in the opposite direction. In a non-scrollable pane, the target may move alone if at least one other label is visible and all others stay fixed. |
+| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | Use the same units as a tap. Set `hold=false` to swipe one finger along a straight line for 100 to 2000 ms. Set `hold=true` to long-press and drag only when the task can independently verify the result. |
 | `{"type":"input_text","edit":"select_all"}` | Select all for replacement by the next input. Use `backspace` to remove the selection or the preceding character. Supply exactly one of `text` and `edit`. |
 | `{"type":"answer","text":"Friday"}` | End the episode with 1 to 512 printable Unicode characters. Pass the answer to the AndroidWorld evaluator without sending device input. |
+
+Scrolling and reordering can produce identical labels and positions. The generic collector rejects `hold=true` before dispatch. For a task with independent evidence, use `JsonActionCodec(verified_only=True, experimental_actions=True, allow_drag=True)` with `ObservationPolicy.effect`. The file task checks the source, destination and content hash. These experiments remain diagnostic only.
 
 In experiments, a long press can select a labeled item in the same window. A new or resized overlay from another app blocks confirmation. The keyboard may appear outside the focused field when you tap or type.
 
@@ -289,6 +301,28 @@ Before replacing an episode for pixel drift, the collector checks every response
 
 In `experiment.json`, `replaced` retains originals and `slots` names final directories such as `2-retry`. Compare scored, zero-reward and eligible counts across initial, replacement and final attempts in `selection`. Unknown rewards preclude an unbiasedness claim. Check `group.trainable` and use `export_group`. An unresolved replacement blocks export.
 
+### Collect GRPO groups under an episode budget
+
+Use the traced `backend` above. Set `source` to the `Path` of a powered-off, dedicated AVD and choose a new output directory. This entry point supports tasks that combine Wi-Fi with launching an app with an independent verifier.
+
+```python
+from pathlib import Path
+from android_world_adapter.collect import collect_training_batch
+
+exports = collect_training_batch(
+    "clock-available", backend,
+    source=source, folder=Path("clock-batch"),
+    console_port=5556, grpc_port=8556,
+    size=8, episode_budget=32, retry_environment=True,
+)
+```
+
+Each group starts with a new snapshot parent. The collector restores one branch at a time. This example uses groups of eight and allows up to 32 attempts across the batch, including replacements. A replacement must leave room for all remaining positions. Once a final position is ineligible, the collector stops that group and starts a fresh one if enough budget remains.
+
+The collector keeps verified zeros, rejects reused request IDs across the batch and never pools episodes across groups. Only complete, verified groups with differing rewards can be exported. Cleanup failure, a reused response ID or a missing or invalid generation trace stops the batch.
+
+`batch.json` lists group directories, attempt counts, exclusions, remaining budget and exports. Each group's `experiment.json` distinguishes originals from replacements. Read only the returned `group.json` files. The list can be empty. The budget limits attempts and cannot guarantee a yield. Use the fixed-position experiment above for comparisons.
+
 ### Run groups in parallel
 
 Check the worker assignments from the repository root. Use an output directory that does not exist yet. This command starts no emulator or model.
@@ -337,7 +371,7 @@ A click alone does not establish success. A Windows Python 3.12 AOSP run with re
 
 Run these commands from the repository root. If you ran the single-step VLM example above, return with `cd ../..` first.
 
-Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above plus `requests` and `Pillow` for the multimodal tests. No emulator is needed. The two launch timeout cases require `1.2.3+rlinf.2` and skip on other versions.
+Offline session tests use the pinned AndroidWorld actions, tasks and protobufs. Install the requirements above plus `requests` and `Pillow` for the multimodal tests. No emulator is needed. The app launch and Wi-Fi read timeout cases require `1.2.3+rlinf.3` and skip on other versions.
 
 ```bash
 PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/tests

@@ -16,6 +16,8 @@
 
 import io
 import json
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 from android_world_adapter import AndroidWorldSession, collect, snapshot
@@ -337,23 +339,51 @@ def test_sglang_missing_finish_reason_cannot_trigger_a_tap(monkeypatch):
     assert not session.env.taps and session.env.closed
 
 
-@pytest.mark.parametrize(
-    "app,command",
-    [("settings", ["am", "start"]), ("org.example.notes", ["monkey", "-p"])],
-)
-def test_patched_launch_timeout_never_repeats_the_command(monkeypatch, app, command):
-    """Exercise AndroidWorld actuation and the installed controller up to ADB."""
-    import subprocess
+@pytest.fixture
+def adb_parser():
     from importlib.metadata import version
 
     from android_env.components import adb_call_parser, adb_controller, config_classes
 
-    if version("android-env") != "1.2.3+rlinf.2":
+    if version("android-env") != "1.2.3+rlinf.3":
         pytest.skip("Requires the sampling patch in the README")
     config = config_classes.AdbControllerConfig(
         adb_path="offline-adb", device_name="isolated"
     )
-    parser = adb_call_parser.AdbCallParser(adb_controller.AdbController(config))
+    return adb_call_parser.AdbCallParser(adb_controller.AdbController(config))
+
+
+def test_wifi_read_timeout_retries_without_restarting_shared_adb(
+    monkeypatch, adb_parser
+):
+    from android_world_adapter.phone_tasks import _wifi_enabled
+
+    calls = []
+
+    def read(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return b"Wifi is disabled\n" if "status" in cmd else b"0\n"
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    device = SimpleNamespace(
+        controller=SimpleNamespace(execute_adb_call=adb_parser.parse)
+    )
+    assert _wifi_enabled(device) is False
+    first, retry, settings = calls
+    assert first == retry and first[-2:] == ["wifi", "status"]
+    assert settings[-1] == "wifi_on"
+
+
+@pytest.mark.parametrize(
+    "app,command",
+    [("settings", ["am", "start"]), ("org.example.notes", ["monkey", "-p"])],
+)
+def test_patched_launch_timeout_never_repeats_the_command(
+    monkeypatch, adb_parser, app, command
+):
+    """Exercise AndroidWorld actuation and the installed controller up to ADB."""
     calls = []
 
     def timeout(cmd, **kwargs):
@@ -362,7 +392,7 @@ def test_patched_launch_timeout_never_repeats_the_command(monkeypatch, app, comm
 
     class Device(WifiDevice):
         def execute_adb_call(self, request):
-            return parser.parse(request)
+            return adb_parser.parse(request)
 
     monkeypatch.setattr(subprocess, "check_output", timeout)
     result = replay(
@@ -606,13 +636,71 @@ def test_report_replanned_after_screen_change_does_not_repeat_the_tap():
 @pytest.mark.parametrize("include_history", [True, False])
 def test_history_ablation_does_not_erase_executed_actions(include_history):
     result = replay(
-        episode(), CLICK, DONE, codec=JsonActionCodec(include_history=include_history)
+        episode(),
+        CLICK,
+        DONE,
+        codec=JsonActionCodec(include_history=include_history, touch_hints=True),
     )
     click, report = result.steps
     assert click.transition is not None and click.action == Action("click", 12, 3)
     assert result.reward == 1 and report.output.text == DONE
     assert ("Previous actions" in report.prompt) == include_history
     assert (json.dumps(click.action.as_dict()) in report.prompt) == include_history
+    assert ("The view changed" in report.prompt) == include_history
+
+
+def test_suggest_only_unambiguous_points_and_allow_deliberate_undo():
+    class Screen(WifiDevice):
+        def get_state(self, **kwargs):
+            state = super().get_state(**kwargs)
+            window = state.forest.windows[0]
+            window.is_active = window.is_focused = True
+            nodes = window.tree.nodes
+            nodes[0].is_clickable = False
+            nodes[0].child_ids.extend([1, 2, 3])
+            # Two overlapping siblings at left, one independent switch at right.
+            for i in (1, 2, 3):
+                node = nodes.add(
+                    unique_id=i,
+                    text="screen content",
+                    is_enabled=True,
+                    is_visible_to_user=True,
+                    is_clickable=True,
+                )
+                box = node.bounds_in_screen
+                box.left, box.right, box.bottom = (8, 16, 8) if i == 3 else (0, 8, 8)
+            node.view_id_resource_name = "wifi_switch"
+            node.is_checkable = True
+            node.is_checked = self.wifi
+            return state
+
+    device = Screen()
+    points = []
+
+    def decide(png, prompt):
+        assert "screen content" not in prompt
+        suggestions, _ = json.JSONDecoder().raw_decode(
+            prompt.split("in reply units: ")[1]
+        )
+        ((x, y, status),) = suggestions
+        points.append(status)
+        if len(points) == 3:
+            return ModelOutput(DONE)
+        return ModelOutput(json.dumps({"type": "click", "x": x, "y": y}))
+
+    result = sample_trajectory(
+        episode(device),
+        decide,
+        max_steps=3,
+        codec=JsonActionCodec(normalized=True, touch_hints=True),
+        verify=lambda s, _: "completed" if s.env.wifi else "miss",
+    )
+    assert points == ["off", "on", "off"]
+    assert device.taps == [(12, 4), (12, 4)]
+    assert result.steps[0].output.text in result.steps[1].prompt
+    assert "was off and is now on" in result.steps[1].prompt
+    assert "was on and is now off" in result.steps[2].prompt
+    assert result.reward == 0
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,7 @@ export PYTHONPATH="$PWD/envs/android_world"
 
 ### 采样前关闭输入和应用启动命令的重发
 
-原版 android-env 1.2.3 在响应丢失后可能重复点击。打补丁后，控制器不再重试按参数拆分的 `shell input`、`shell monkey` 和 `shell am start` 命令。只读查询仍可重试。
+原版 android-env 1.2.3 在响应丢失后可能重复点击。打补丁后，控制器不再重试按参数拆分的 `shell input`、`shell monkey` 和 `shell am start` 命令。只读查询仍可重试，控制器不会重启多个模拟器共用的 ADB 服务。
 
 常规安装后需单独打补丁。在专用环境中安装 `wheel==0.45.1`，然后从仓库根目录用 Bash 执行以下命令：
 
@@ -34,13 +34,13 @@ patch_file="$PWD/envs/android_world/patches/android-env-1.2.3.patch"
   echo '10607529ec73edc9d66fe131b895a3040a4b684fd14486d74fa97f370b5c9110  android_env-1.2.3-py3-none-any.whl' | sha256sum -c -
   python -m wheel unpack android_env-1.2.3-py3-none-any.whl
   git -C android_env-1.2.3 -c core.autocrlf=false apply "$patch_file"
-  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.2}.dist-info
+  mv android_env-1.2.3/android_env-1.2.3{,+rlinf.3}.dist-info
   python -m wheel pack android_env-1.2.3
-  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.2-py3-none-any.whl
+  python -m pip install --no-deps --force-reinstall ./android_env-1.2.3+rlinf.3-py3-none-any.whl
 )
 ```
 
-重启采样进程，用 `python -m pip show android-env` 确认版本为 `1.2.3+rlinf.2`。创建冷启动副本或快照母本前，采集器会检查安装版本，并确认已加载的 ADB 控制器来自该安装目录。
+重启采样进程，用 `python -m pip show android-env` 确认版本为 `1.2.3+rlinf.3`。创建冷启动副本或快照母本前，采集器会检查安装版本，并确认已加载的 ADB 控制器来自该安装目录。
 
 要回滚，请运行 `python -m pip install --no-deps --force-reinstall android-env===1.2.3` 并重启进程。
 
@@ -90,6 +90,10 @@ print(result.status, result.termination, result.outcome, result.reward)
 `JsonActionCodec` 定义提示词、输出格式和解析方式。若模型使用 0 到 999 的坐标，设为 `normalized=True`。适配器按像素记录点击、长按和双击，还支持滚动、滑动、导航、回车、等待、打开白名单中的应用（`open_app`）和输入文本（`input_text`）。文本仅限可打印的 ASCII 字符，不支持 `%s`，输入后自动按回车。
 
 `constrained=True` 通过 `response_format.json_schema` 请求后端约束参数格式、坐标和应用名。模型自行决定操作目标。适配器仍会校验输出，服务拒绝请求后不会去掉约束重试。该选项默认为 `False`。适配其他模型格式时，请同步实现 `prompt`、`parse` 和 `schema`。
+
+提示词中的历史动作与本次回复使用相同的坐标单位。多个归一化坐标可能对应同一个像素，历史记录会用其中一组坐标表示实际落点。轨迹同时保留模型原文和执行时的像素坐标。
+
+`collect_group` 默认启用 `JsonActionCodec(touch_hints=True)`。提示词最多列出 24 个可见的候选触点，能读到开关状态时会一并标出。保留动作历史时，还会说明上一步之后的界面变化。候选列表可能为空。模型可以点击其他位置，也可以再次操作同一控件。
 
 `JsonActionCodec(history_frames=0)` 默认只发送当前截图。设为正整数 `k` 时，先按时间顺序发送最近至多 `k` 张历史截图，每张图后附当时实际执行的像素动作，最后发送当前截图。启用时须保留动作历史，并确认后端和模型都支持多图。失败后不会自动改用单图重试。
 
@@ -196,9 +200,11 @@ for name, constrained, history, temperature, top_p in arms:
 
 `sample_group` 串行运行。`uniform` 表示组内总体方差为零，`contrast` 表示方差非零，两者都不代表可以直接训练。后续轨迹每次请求首步推理前（包括首步重新决策），采样器都会与第一条轨迹比对初始提示词、截图和控件列表。起点不一致时，采样器不发送本次请求，也不执行动作。
 
-在单 SIM 卡的 Android 13 模拟器副本上，`ColdVideoSession` 将信号强度设为 4 级，按任务指定的 UTC 时间对时。任务未指定时间时沿用 AndroidWorld 默认值。启动任务前最多等待 20 秒，连续两次读到满格信号且没有活动通知才继续。等待期间不清除通知。
+在单 SIM 卡的 Android 13 模拟器副本上，`ColdVideoSession` 将信号强度设为 4 级，按任务指定的 UTC 时间对时。任务未指定时间时沿用 AndroidWorld 默认值。默认最多等待 20 秒，连续两次读到满格信号且没有活动通知才继续。等待期间不清除通知。
 
-在 `events.jsonl` 中查找 `start_conditions` 事件，可以看到实测信号等级、活动通知数和设备时间。采样器在任务初始化后、两次重置核验时和每次首步请求前复查。如果信号或通知状态异常、时钟漂移，或设备时间进入下一分钟，采样器会隔离这条轨迹，不计奖励。任务启动时若需要活动通知或其他信号状态，请另备测试环境。
+如果专用镜像始终有一条系统通知，先用 `adb -s emulator-5556 shell cmd notification list` 查看通知键，把 `emulator-5556` 换成实际设备序列号，并在设备上确认通知用途。例如，只有预期通知键恰好为 `-1|android|55|null|1000` 时，才执行 `export ANDROID_WORLD_SYSTEM_NOTIFICATION_ID=55`。每次起点核验都必须有且仅有这条通知，其 ID 会写入重置指纹。无通知的镜像请勿设置此变量。
+
+在 `events.jsonl` 中查找 `start_conditions` 事件，可以看到实测信号等级、活动通知数和设备时间。采样器在任务初始化后、两次重置核验时和每次首步请求前复查。如果信号或通知状态异常、时钟漂移，或设备时间进入下一分钟，采样器会隔离这条轨迹，不计奖励。任务启动时若需要应用通知或其他信号状态，请另备测试环境。
 
 视频会话在比较起点前保存无损 PNG、提示词和有序控件列表，文件名以 `start-00` 开头，首步重新决策时编号递增。通过 `start-00-diff.json` 中的轨迹 ID 可找到两条轨迹的快照、所选帧的时间戳、两次读取的控件树文件及其哈希值。
 
@@ -224,7 +230,11 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 
 默认情况下，冷启动和快照恢复时，`collect_group` 都使用 `JsonActionCodec(verified_only=True)`。采集器从提示词和输出格式中移除 `double_tap`、`scroll`、`swipe`、`keyboard_enter` 和 `input_text`，并在派发前拒绝这些动作。`wait` 不发送设备输入。等待期间页面可以变化，连续两次新观测一致后才能继续决策。
 
-点击或长按前，采集器用设备的最新读数复核已验证的画面和目标。若两次读数不一致，采集器立即结束该条轨迹，不发送输入，也不补采。双击的第一下可能改变第二下的目标，因此冷启动和快照会话都拒绝双击。
+单步和多步采样都会在决策时和发送前检查触点。两次检查都必须沿同一条控件路径定位到同一个可点击目标。即使画面静止，多个窗口或并列控件覆盖触点时也不发送输入。同一按钮和它的子标签可以共用一条路径。
+
+冷启动和快照会话在点击或长按前复核已验证的画面和目标。若两次读数不一致，采集器立即结束该条轨迹，不发送输入，也不补采。双击的第一下可能改变第二下的目标，因此这两种会话都拒绝双击。
+
+视频会话在派发前确定应用启动组件。审计保留完整的 ADB 日志，仅允许在动作前用已核验的命令查询一次屏幕逻辑尺寸。点击可切换的控件后，采集器按新窗口的检查标准确认界面稳定，再请求下一次决策。
 
 按预定位置采集实验数据时，给 `android_world_adapter.collect.collect_group` 传入 `experiment=True`。它会给 `sample_group` 设置 `continue_after_failure=True`。单条轨迹隔离后继续采集剩余位置，默认不重试。如果启动失败，首次取得的初始观测作为后续比对基准。任一位置无法判分，整组仍不可导出，方差为 `None`。按位置查看 `experiment.json` 中的结果和启动错误，导出前检查 `group.trainable`。
 
@@ -232,11 +242,13 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 
 | 动作 | 用途和限制 |
 | --- | --- |
-| `{"type":"scroll","direction":"down"}` | 方向指要查看的内容，可选 `up`、`down`、`left`、`right`。在唯一滚动路径的最内层滑动一次。有多个并列区域时停止。至少两个可辨认的标记须按预期方向移动。若有标记反向移动，本次滚动无法确认。 |
+| `{"type":"scroll","direction":"down"}` | 方向指要查看的内容，可选 `up`、`down`、`left`、`right`。在唯一滚动路径的最内层滑动一次。有多个并列区域时停止。至少两个可辨认的标记须按预期方向移动。若有标记反向移动，本次滚动无法确认。若标题折叠导致所有标记随容器一起移动，新露出的区域还须出现新的标记。 |
 | `{"type":"input_text","text":"Alex 42"}` | 在唯一聚焦的非密码框内插入文字或替换选区，不清空、不按回车。仅支持 1 至 80 个 ASCII 字母、数字、空格和 `._@+-`。按原文与选区推导输入后的完整字段值和光标位置。 |
-| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | 坐标单位与点击一致。用单指沿直线滑动 100 至 2000 毫秒。设置 `hold=true` 先长按再拖动。滑动后检查标记位移。拖动前后可辨认的标记须保持一致。沿拖动轴移动的其他标记都须与目标反向换位。不可滚动区域内也可只移动目标，此时至少要有一个参照标记，其他标记都须保持原位。 |
+| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | 坐标单位与点击一致。设置 `hold=false`，单指沿直线滑动 100 至 2000 毫秒。仅在任务能独立核验结果时，才可设置 `hold=true` 先长按再拖动。 |
 | `{"type":"input_text","edit":"select_all"}` | 在同一输入框全选，下一步输入可替换选区。用 `backspace` 删除选区或光标前一个字符。`edit` 和 `text` 只选其一。 |
 | `{"type":"answer","text":"星期五"}` | 用 1 至 512 个可打印字符回答问题，支持中文。将答案交给 AndroidWorld 终局评估器，结束本条轨迹，不向设备发送输入。 |
+
+列表滚动与条目换位可能显示完全相同的文字和位置。通用采集器在派发前拒绝 `hold=true`。具备独立证据的任务可设置 `JsonActionCodec(verified_only=True, experimental_actions=True, allow_drag=True)`，并通过 `ObservationPolicy.effect` 核对结果。例如，文件任务核对源文件、目标路径和内容哈希。此模式只用于诊断。
 
 实验模式下，长按可在同一窗口内选中带标签的条目。其他应用的浮窗出现或改变大小时，采集器无法确认动作效果。点击或输入时，软键盘在当前输入框外弹出不影响确认。
 
@@ -289,6 +301,28 @@ group = collect_group(
 
 `experiment.json` 的 `replaced` 保留被替换的首次尝试，`slots` 按位置指向最终目录（如 `2-retry`）。`selection` 分开报告首次、补采和最终样本的判分、零分和准入数量。未知轨迹没有反事实奖励，不能据此宣称无偏。用 `group.trainable` 和 `export_group` 检查最终整组，替换仍失败时禁止导出。
 
+### 按预算采集 GRPO 训练组
+
+使用上文带生成记录的后端 `backend`，将 `source` 设为已关机的专用 AVD 目录（`Path`）。批次输出目录须尚未创建。仅支持带独立验证器的 Wi-Fi 与应用组合任务。
+
+```python
+from pathlib import Path
+from android_world_adapter.collect import collect_training_batch
+
+exports = collect_training_batch(
+    "clock-available", backend,
+    source=source, folder=Path("clock-batch"),
+    console_port=5556, grpc_port=8556,
+    size=8, episode_budget=32, retry_environment=True,
+)
+```
+
+每组新建一个快照母本，再逐个恢复分支。示例中每组固定 8 条，整个批次的首次尝试和补采合计最多 32 次。补采须为后续位置保留预算。若某个位置最终不合格，采集器立即结束该组。剩余预算够整组时才开新组。
+
+采集器保留已确认的零分，批次内的请求 ID 不得重复。只导出奖励有差异且证据完整的整组，禁止跨组拼接轨迹。清理失败、响应 ID 重复、生成记录缺失或无效都会中止批次。
+
+`batch.json` 记录各组目录、尝试数、排除原因、剩余预算和导出路径。查看各组的 `experiment.json` 区分首采与补采。只读取返回列表中的 `group.json`。若没有合格组，列表为空。预算限制尝试次数，无法保证有效组数。要比较采样方案，请用上面的固定位置实验模式。
+
 ### 组间并行采样
 
 在仓库根目录运行以下命令，检查分组结果。请指定一个尚不存在的输出目录。此检查无需启动模拟器或模型。
@@ -337,7 +371,7 @@ CLI 会在会话成功关闭后输出原生分数。`execute_sample` 是独立�
 
 以下命令均在仓库根目录执行。如果刚运行了上面的单步 VLM 示例，先执行 `cd ../..` 返回仓库根目录。
 
-离线会话测试使用固定版本的 AndroidWorld 动作、任务和 protobuf。请先安装上述依赖，多模态测试还需 `requests` 和 `Pillow`。离线测试无需模拟器。两项启动超时测试仅在 `1.2.3+rlinf.2` 上运行，其他版本会跳过。
+离线会话测试使用固定版本的 AndroidWorld 动作、任务和 protobuf。请先安装上述依赖，多模态测试还需 `requests` 和 `Pillow`。离线测试无需模拟器。应用启动与 Wi-Fi 读取超时测试仅在 `1.2.3+rlinf.3` 上运行，其他版本会跳过。
 
 ```bash
 PYTHONPATH="$PWD/envs/android_world" python -m pytest -q -rs envs/android_world/tests

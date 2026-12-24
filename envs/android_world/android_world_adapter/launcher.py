@@ -161,14 +161,22 @@ def emulator(
         if process is not None and process.poll() is None:
             try:
                 if avd_home is not None and os.name == "nt":
-                    # The private Windows launcher spawns QEMU. Stop its tree
-                    # before releasing the clone's files and reusing its ports.
+                    import psutil
+
+                    # taskkill can return while QEMU still holds the AVD lock.
+                    # Capture descendants before terminating their parent.
+                    children = psutil.Process(process.pid).children(recursive=True)
                     subprocess.run(
                         ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
                         check=True,
                         timeout=10,
                         capture_output=True,
                     )
+                    _, alive = psutil.wait_procs(children, timeout=10)
+                    if alive:
+                        raise TimeoutError(
+                            "Emulator children still own the private AVD"
+                        )
             finally:
                 if process.poll() is None:
                     process.terminate()

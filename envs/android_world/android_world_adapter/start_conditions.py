@@ -15,6 +15,7 @@
 """Prepare and verify a quiet AndroidWorld emulator before the first request."""
 
 import datetime
+import os
 import re
 import subprocess
 import time
@@ -47,6 +48,13 @@ def _parse(output):
         raise ValueError("Ambiguous signal strength")
     if any(not re.match(r"^-?\d+\|[^|]+\|-?\d+\|", k) for k in keys):
         raise ValueError("Invalid notification list")
+    # A dedicated image can pin one untagged, all-user Android system notice.
+    # Never persist arbitrary notification keys or infer a baseline from a run.
+    system = (
+        re.fullmatch(r"-1\|android\|(\d+)\|null\|1000", keys[0])
+        if len(keys) == 1
+        else None
+    )
     return {
         "auto": auto,
         "auto_zone": zone,
@@ -55,6 +63,7 @@ def _parse(output):
         "radio": radio,
         "level": int(levels[0]),
         "notifications": len(keys),
+        **({"system_notification_id": system[1]} if system else {}),
     }, int(epoch)
 
 
@@ -65,6 +74,9 @@ class StartConditions:
         self.command = [adb, "-s", f"emulator-{port}"]
         self.log = log
         self.baseline = None
+        self.notice = os.environ.get("ANDROID_WORLD_SYSTEM_NOTIFICATION_ID")
+        if self.notice is not None and not self.notice.isdecimal():
+            raise ValueError("Expected a numeric Android system notification ID")
 
     def _run(self, *args):
         return subprocess.run(
@@ -104,7 +116,12 @@ class StartConditions:
         previous = None
         while time.monotonic() < deadline:
             state, _ = self._read("prepare")
-            if state == previous and state["level"] == 4 and not state["notifications"]:
+            if (
+                state == previous
+                and state["level"] == 4
+                and state["notifications"] == int(self.notice is not None)
+                and state.get("system_notification_id") == self.notice
+            ):
                 # Start the task clock after any waiting. Tasks can also set this
                 # same time themselves during their normal initialization.
                 self.began = time.monotonic()
@@ -113,7 +130,10 @@ class StartConditions:
                 return
             previous = state
             time.sleep(1)
-        raise TimeoutError("No quiet start with full signal")
+        raise TimeoutError(
+            f"Start conditions not met (signal={state['level']}, "
+            f"notifications={state['notifications']}, expected system ID={self.notice})"
+        )
 
     def verify(self, phase):
         if self.baseline is None:

@@ -15,7 +15,7 @@
 """Serial, fixed-policy comparisons of independent Android episodes."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from statistics import pvariance
 from uuid import uuid4
@@ -212,6 +212,14 @@ def _recipe(ep: TrajectoryResult) -> dict | None:
     return recipe
 
 
+@dataclass
+class TrainingBudget:
+    """Count all attempts and deduplicate responses across serial training groups."""
+
+    remaining: int
+    seen_request_ids: set[str] = field(default_factory=set, init=False)
+
+
 def sample_group(
     make_session: Callable[[], AndroidWorldSession],
     infer: InferenceBackend,
@@ -226,6 +234,7 @@ def sample_group(
     verify: Verifier | None = None,
     continue_after_failure: bool = False,
     replacement: Callable[[int], AndroidWorldSession] | None = None,
+    budget: TrainingBudget | None = None,
 ) -> GroupResult:
     """Compare a fixed group. Only explicit environment faults permit one replacement.
 
@@ -234,18 +243,29 @@ def sample_group(
     initial prompt, controls and screenshot can be checked here.
     Share request IDs and the same start reference across every attempt.
     An unresolved replacement still disqualifies the group.
+    With a training budget, abandon the group at the first ineligible final slot.
     """
     if type(group_size) is not int or group_size < 2:
         raise ValueError("Comparisons require at least two episodes")
     if type(continue_after_failure) is not bool:
         raise ValueError("Expected a boolean continuation policy")
+    if budget is not None and (
+        continue_after_failure
+        or type(budget.remaining) is not int
+        or budget.remaining < group_size
+    ):
+        raise ValueError(
+            "Training requires early stopping and enough attempts for a full group"
+        )
     episodes = []
     start = failure = None
-    seen = set()
+    seen = budget.seen_request_ids if budget is not None else set()
     replaced = []
     group_id = uuid4().hex
 
     def attempt(factory, position, original=None):
+        if budget is not None:
+            budget.remaining -= 1
         try:
             session = factory() if original is None else factory(position)
             if isinstance(session, VideoSession):
@@ -272,7 +292,9 @@ def sample_group(
         result = attempt(make_session, position)
         if start is None and result.steps:
             start = result.steps[0]
-        if replacement is not None and replaceable(result):
+        # Reserve one attempt for each position still to come.
+        spare = budget is None or budget.remaining > group_size - position
+        if replacement is not None and spare and replaceable(result):
             replaced.append((position, result))
             result = attempt(replacement, position, result)
         episodes.append(result)
@@ -280,6 +302,9 @@ def sample_group(
             failure = failure or result.status.removesuffix("_error")
         elif result.reward is None:
             failure = failure or "unscored"
+        if budget is not None and not result.trainable:
+            failure = failure or "ineligible"
+            break
         if failure and not continue_after_failure and replacement is None:
             break
     variance = None if failure else pvariance([ep.reward for ep in episodes])

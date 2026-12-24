@@ -7,3 +7,4 @@ numpy
 # Emulator video and offline MP4 replay
 av==16.1.0
 opencv-python>=4.8,<4.12
+psutil>=5.9; sys_platform == "win32"

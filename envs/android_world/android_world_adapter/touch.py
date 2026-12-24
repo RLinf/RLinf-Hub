@@ -17,8 +17,8 @@
 from dataclasses import dataclass
 from typing import Any
 
-from .click_target import resolve_click
-from .sampling import Action
+from .click_target import ClickTarget, resolve_click
+from .sampling import Action, _point, normalized_point
 
 TOUCH = ("click", "double_tap", "long_press")
 
@@ -54,18 +54,20 @@ class Owner:
         )
 
 
+def _control_nodes(forest: Any, target: ClickTarget) -> dict:
+    nodes = target.visible_nodes(forest)
+    if any(n.package_name != nodes[target.owner].package_name for n in nodes.values()):
+        return {}
+    return nodes
+
+
 def owner_at(forest: Any, action: Action) -> Owner | None:
     if action.type not in TOUCH:
         return None
     target = resolve_click(forest, action.x, action.y)
-    if target is None:
-        return None
-    nodes = target.visible_nodes(forest)
-    if not nodes:
+    if target is None or not (nodes := _control_nodes(forest, target)):
         return None
     owner = nodes[target.owner]
-    if any(n.package_name != owner.package_name for n in nodes.values()):
-        return None
     labels = {
         v.strip()
         for n in nodes.values()
@@ -81,6 +83,47 @@ def owner_at(forest: Any, action: Action) -> Owner | None:
         tuple(sorted(labels)),
         any(n.is_checkable for n in nodes.values()),
     )
+
+
+def touch_hints(forest: Any, size: tuple[int, int], normalized: bool) -> list:
+    """Suggest visible points only. Never copy arbitrary UI text into the prompt."""
+    active = [w for w in forest.windows if w.is_active and w.is_focused]
+    if len(active) != 1:
+        return []
+    window = active[0]
+    hints = []
+    for node in window.tree.nodes:
+        if not (
+            node.is_visible_to_user
+            and node.is_enabled
+            and (node.is_clickable or node.is_checkable)
+        ):
+            continue
+        box = node.bounds_in_screen
+        x, y = (box.left + box.right) // 2, (box.top + box.bottom) // 2
+        if not (0 <= x < size[0] and 0 <= y < size[1]):
+            continue
+        point = list(normalized_point((x, y), size)) if normalized else [x, y]
+        # A normalized coordinate may land on a neighbor on a large screen.
+        click = _point("click", point, size, normalized)
+        target = resolve_click(forest, click.x, click.y)
+        if (
+            not target
+            or target.window != window.id
+            or node.unique_id not in target.branch[: target.hops + 1]
+        ):
+            continue
+        nodes = _control_nodes(forest, target)
+        if not nodes or sum(n.is_checkable for n in nodes.values()) != int(
+            node.is_checkable
+        ):
+            continue
+        hints.append(
+            [*point, "on" if node.is_checked else "off"] if node.is_checkable else point
+        )
+        if len(hints) == 24:
+            break
+    return sorted(hints)
 
 
 def previous_touch(history: dict[int, Owner], owner: Owner) -> int | None:

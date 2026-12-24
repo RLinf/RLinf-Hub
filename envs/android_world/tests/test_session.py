@@ -55,7 +55,16 @@ class WifiDevice:
         )
 
         forest = AndroidAccessibilityForest()
-        forest.windows.add(id=1)
+        window = forest.windows.add(id=1)
+        window.bounds_in_screen.right = pixels.shape[1]
+        window.bounds_in_screen.bottom = pixels.shape[0]
+        switch = window.tree.nodes.add(
+            text=self.target,
+            is_visible_to_user=True,
+            is_enabled=True,
+            is_clickable=True,
+        )
+        switch.bounds_in_screen.CopyFrom(window.bounds_in_screen)
         center = (10, 20) if self.target == "Wi-Fi" else (80, 90)
         element = SimpleNamespace(
             text=f"{self.target} {self.wifi}",

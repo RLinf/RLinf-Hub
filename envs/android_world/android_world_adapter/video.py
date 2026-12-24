@@ -34,6 +34,7 @@ from .action_region import Rule, delta, point, select
 from .admission import Effect, claim, digest, encode, input_record
 from .click_target import resolve_click
 from .observations import same_context, same_controls
+from .sampling import normalized_point
 from .session import AndroidWorldSession
 from .touch import TOUCH, owner_at, previous_touch
 
@@ -57,11 +58,8 @@ def video_support(history, started, reply, ref, xy, rule):
 def tap(action, size):
     if action is None or action.type != "click":
         return None
-    return {
-        "type": "click",
-        "x": ((action.x + 1) * 1000 - 1) // size[0],
-        "y": ((action.y + 1) * 1000 - 1) // size[1],
-    }
+    x, y = normalized_point((action.x, action.y), size)
+    return {"type": "click", "x": x, "y": y}
 
 
 def thumbnail(rgb):
@@ -471,13 +469,6 @@ class VideoSession(AndroidWorldSession):
             and action.type in self.interaction.EXTRA
         ):
             self.interaction.validate(expected, state, action, session=self)
-        if action.type not in TOUCH:
-            return
-        original = resolve_click(expected.forest, action.x, action.y)
-        if original is None or original != resolve_click(
-            state.forest, action.x, action.y
-        ):
-            raise StaleObservation("Unresolved or changed touch target")
 
     def snapshot(self, state, phase):
         from PIL import Image
@@ -510,7 +501,7 @@ class VideoSession(AndroidWorldSession):
             actuation.execute_adb_action(
                 action, live.ui_elements, size, self.env.controller
             )
-        elif self.requires_initial_file and kind == "open_app":
+        elif kind == "open_app" and self.records:
             from android_world.env import adb_utils
 
             adb_utils.start_activity(
@@ -525,10 +516,10 @@ class VideoSession(AndroidWorldSession):
             raise RuntimeError("Decision already consumed")
         if self.requires_initial_file and action.type == "double_tap":
             raise ValueError("Cannot verify the second tap on a changing screen")
-        if action.type == "open_app" and self.requires_initial_file:
+        if action.type == "open_app":
             from .device_evidence import launch_activity
 
-            params = self.task.params
+            params = getattr(self.task, "params", {})
             bound = str(params.get("app", "")).casefold() == action.app_name.casefold()
             component = launch_activity(
                 action.app_name, params.get("package") if bound else None
@@ -984,6 +975,12 @@ class VideoSession(AndroidWorldSession):
         start = self.dispatch if before is not None else time.perf_counter()
         baseline = thumbnail(before.pixels) if before is not None else None
         target = tap(action, size) if before is not None else None
+        toggle = (
+            before is not None
+            and action.type == "click"
+            and self.records
+            and self.records[-1].get("owner", {}).get("checkable")
+        )
         rule = Rule(guard=self.selection.action_guard, quiet=self.selection.quiet)
         # Only post-action observation may wait longer. Never extend a reply lease.
         budget, quiet = self.selection.observation_limits(before is not None)
@@ -1055,9 +1052,9 @@ class VideoSession(AndroidWorldSession):
             ):
                 time.sleep(0.16)
                 continue
-            # New windows often continue drawing after both the first
-            # screenshot and the accessibility tree appear ready.
-            if before is not None and not same_windows(before, state):
+            # A switch can start an asynchronous refresh in the same window.
+            # Apply the existing settling guard before showing the next frame.
+            if before is not None and (toggle or not same_windows(before, state)):
                 if window_sample is None or not same_context(window_sample, state):
                     window_sample = state
                     window_since = time.perf_counter()

@@ -240,7 +240,7 @@ def _same_post(record, files):
     return not post or files[post["first_image"]] == files[post["image"]]
 
 
-def command_matches(record, render):
+def _wire_command(render):
     """Rebuild the wire command in memory without an emulator or ADB connection."""
     from types import SimpleNamespace
 
@@ -253,12 +253,40 @@ def command_matches(record, render):
         return adb_pb2.AdbResponse(status=adb_pb2.AdbResponse.Status.OK)
 
     render(SimpleNamespace(execute_adb_call=capture))
-    sent = [c for c in record["calls"] if c["actuation"]]
-    return len(commands) == len(sent) == 1 and (
-        sent[0]["command"] == commands[0].WhichOneof("command")
-        and sent[0].get("call_sha256")
-        == digest(commands[0].SerializeToString(deterministic=True))
+    if len(commands) != 1:
+        return None
+    return (
+        commands[0].WhichOneof("command"),
+        digest(commands[0].SerializeToString(deterministic=True)),
     )
+
+
+def command_matches(record, render):
+    sent = [c for c in record["calls"] if c["actuation"]]
+    return len(sent) == 1 and (
+        sent[0]["command"],
+        sent[0].get("call_sha256"),
+    ) == _wire_command(render)
+
+
+@cache
+def _screen_size_query():
+    from android_world.env import adb_utils
+
+    return _wire_command(
+        partial(
+            adb_utils.issue_generic_request, "shell dumpsys input | grep logicalFrame"
+        )
+    )
+
+
+def _expected_calls(calls, kind):
+    # AsyncAndroidEnv reads logical_screen_size before acting. Attached caches it.
+    if calls and not calls[0]["actuation"]:
+        if (calls[0]["command"], calls[0].get("call_sha256")) != _screen_size_query():
+            return False
+        calls = calls[1:]
+    return not calls if kind == "wait" else len(calls) == 1 and calls[0]["actuation"]
 
 
 def _matches_dispatch(record):
@@ -613,7 +641,7 @@ def _verify_turn(session, result, checks, i, reasons):
     if not experimental and not result.discarded:
         if kind not in VERIFIED_ACTIONS or not _decision_matches(checks, i):
             reasons.add("unverified_action")
-        if "action_id" in record and len(record["calls"]) != int(kind != "wait"):
+        if "action_id" in record and not _expected_calls(record["calls"], kind):
             reasons.add("unconfirmed_dispatch")
     answer = experimental and kind == "answer"
     if not answer and not _stable_until_handoff(record, checks):

@@ -259,7 +259,7 @@ def test_sglang_sampling(monkeypatch):
     "target,reply,error",
     [
         ("Settings isn’t responding", "[15, 0]", "application error dialog"),
-        ("Network details", "[12, 3]", "Observation changed"),
+        ("Network details", "[12, 3]", "changed touch target"),
     ],
 )
 def test_screen_change_during_inference_stops_dispatch(tmp_path, target, reply, error):

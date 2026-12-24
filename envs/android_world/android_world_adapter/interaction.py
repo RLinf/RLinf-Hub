@@ -302,7 +302,7 @@ def execute(controller, live, action: Action) -> None:
     adb_utils.issue_generic_request(command, controller)
 
 
-def _anchors(state, pane, axis=None):
+def _anchors(state, pane, axis):
     """Locate unique visible labels inside a scrolling pane."""
     window = next(w for w in state.forest.windows if w.id == _active(state)[0])
     nodes, _ = index_tree(window)  # Already validated when resolving the pane.
@@ -312,8 +312,7 @@ def _anchors(state, pane, axis=None):
         if not label or not node.is_visible_to_user:
             continue
         key = (node.class_name, node.view_id_resource_name, label)
-        value = getattr(node.bounds_in_screen, axis) if axis else node
-        seen[key] = None if key in seen else value
+        seen[key] = None if key in seen else getattr(node.bounds_in_screen, axis)
     return {k: v for k, v in seen.items() if v is not None}
 
 
@@ -335,52 +334,12 @@ def _selection(state, action):
     )
 
 
-def _drag(action, before, after, start, end, axis):
-    a, b = _anchors(before, start), _anchors(after, end)
-    source = [k for k, n in a.items() if contains(n, *action.start)]
-    target = [k for k, n in b.items() if contains(n, *action.end)]
-    if len(source) != 1 or source != target:
-        return None
-    key = source[0]
-    if contains(a[key], *action.end) or contains(b[key], *action.start):
-        return None
-    peers = a.keys() - {key}
-    if not peers or a.keys() != b.keys() or _identity(start) != _identity(end):
-        return None
-
-    def position(node):
-        return getattr(node.bounds_in_screen, axis)
-
-    # A reorder displaces the intervening rows against the drag. One
-    # apparently crossing label cannot override rows moving with the target.
-    old, new = position(a[key]), position(b[key])
-    crossed = []
-    for k in peers:
-        first, last = position(a[k]), position(b[k])
-        if first == last:
-            continue
-        swaps_order = (old < first and new > last) or (old > first and new < last)
-        if not swaps_order or (new - old) * (last - first) >= 0:
-            return None
-        crossed.append(k)
-    if not crossed and (
-        start.is_scrollable
-        or end.is_scrollable
-        or any(_identity(a[k]) != _identity(b[k]) for k in peers)
-    ):
-        return None
-    proof = (
-        "drag",
-        key,
-        _identity(a[key]),
-        _identity(b[key]),
-        sorted(crossed or peers),
-    )
-    return Effect("changed", digest(encode(proof)))
-
-
 def observe(action: Action, before, after) -> Effect | None:
     """Describe a candidate effect for diagnostic video selection only."""
+    if action.hold:
+        # Scrolling A,B,A by one row looks exactly like swapping A and B.
+        # Only a task-specific witness can establish the drop.
+        return None
     if action.type == "input_text":
         return input_effect(action, before, after)
     path = (action.start, action.end) if action.type == "gesture" else None
@@ -418,8 +377,6 @@ def observe(action: Action, before, after) -> Effect | None:
         if path:
             dx, dy = (v - u for u, v in zip(*path, strict=True))
             axis, delta = ("top", dy) if abs(dy) >= abs(dx) else ("left", dx)
-            if action.hold:
-                return _drag(action, before, after, start, end, axis)
             sign = 1 if delta > 0 else -1
         else:
             axis = "top" if action.direction in ("up", "down") else "left"
@@ -431,14 +388,31 @@ def observe(action: Action, before, after) -> Effect | None:
             and not start.view_id_resource_name
         ):
             return None
-        shift = getattr(end.bounds_in_screen, axis) - getattr(
-            start.bounds_in_screen, axis
-        )
+        old, new = start.bounds_in_screen, end.bounds_in_screen
+        shift = getattr(new, axis) - getattr(old, axis)
         a, b = _anchors(before, start, axis), _anchors(after, end, axis)
         offsets = [b[k] - a[k] for k in a.keys() & b.keys() if b[k] != a[k]]
-        if len(offsets) < 2 or any(sign * v <= max(0, sign * shift) for v in offsets):
+        if len(offsets) < 2:
             return None
-        proof = ("scroll", _identity(end), axis, sorted(b.items()))
+        if all(sign * v > max(0, sign * shift) for v in offsets):
+            kind = "scroll"
+        else:
+            # A collapsing header can expose more content without scrolling
+            # inside the pane. Require a new label beyond the old content edge.
+            edge = "bottom" if axis == "top" else "right"
+            limit = getattr(old, edge)
+            if not (
+                action.type == "scroll"
+                and sign < 0
+                and shift < 0
+                and getattr(new, edge) == limit
+                and a.keys() < b.keys()
+                and all(b[k] - a[k] == shift for k in a)
+                and any(limit + shift <= b[k] < limit for k in b.keys() - a.keys())
+            ):
+                return None
+            kind = "reveal"
+        proof = (kind, _identity(end), axis, sorted(b.items()))
     else:
         return None
     return Effect("changed", digest(encode(proof)))

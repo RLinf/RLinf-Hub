@@ -69,6 +69,7 @@ def test_unproven_conditions_are_not_quiet(old, new):
 
 @pytest.fixture
 def device(monkeypatch):
+    monkeypatch.delenv("ANDROID_WORLD_SYSTEM_NOTIFICATION_ID", raising=False)
     env = SimpleNamespace(controller=object())
     commands = []
     logs = []
@@ -161,6 +162,27 @@ def test_drift_after_setup_is_not_repaired(device, change):
     with pytest.raises(ValueError):
         device.guard.verify("witness")
     assert device.commands.count("clock") == 2
+
+
+def test_pinned_system_notice_must_be_the_only_notice_throughout_reset(
+    device, monkeypatch
+):
+    notice = "-1|android|55|null|1000"
+    monkeypatch.setenv("ANDROID_WORLD_SYSTEM_NOTIFICATION_ID", "55")
+    guard = conditions.StartConditions("adb", 5564, lambda *a, **kw: None)
+    device.readings = [
+        reading(),
+        reading(notes=(notice, NOTE)),
+        reading(notes=(notice,)),
+        reading(notes=(notice,)),
+        reading(notes=(notice,)),
+        reading(notes=("-1|android|56|null|1000",)),
+    ]
+    guard.prepare(device.env, device.task)
+    assert device.clock.value == 3
+    assert guard.verify("initialized")["system_notification_id"] == "55"
+    with pytest.raises(ValueError, match="changed"):
+        guard.verify("request")
 
 
 def test_stuck_clock_is_quarantined(device):

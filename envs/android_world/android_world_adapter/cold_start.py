@@ -191,11 +191,11 @@ class ColdVideoSession(PrivateSession):
         # An ADB retry below the session layer is invisible in the action log.
         package = distribution("android-env")
         controller = package.locate_file("android_env/components/adb_controller.py")
-        if package.version != "1.2.3+rlinf.2" or not Path(
+        if package.version != "1.2.3+rlinf.3" or not Path(
             adb_controller.__file__
         ).samefile(controller):
             raise RuntimeError(
-                "Sampling requires the android-env 1.2.3+rlinf.2 patch in the README"
+                "Sampling requires the android-env 1.2.3+rlinf.3 patch in the README"
             )
         with ExitStack() as stack:
             preserve_adb_env(stack)

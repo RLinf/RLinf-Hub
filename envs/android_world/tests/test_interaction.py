@@ -306,6 +306,17 @@ def test_moving_the_entire_pane_is_not_a_scroll():
     down = Action("scroll", direction="down")
     before.forest.windows[0].tree.nodes[0].bounds_in_screen.top = 50
     assert interaction.observe(down, before, after) is None
+    # A collapsed header moved both anchors by exactly the pane offset.
+    # Only new content in the exposed strip proves a reveal.
+    nodes = after.forest.windows[0].tree.nodes
+    nodes[0].child_ids.append(4)
+    row = nodes.add(unique_id=4, is_visible_to_user=True, text="Battery")
+    box = row.bounds_in_screen
+    box.top, box.bottom, box.right = 360, 390, 200
+    assert interaction.observe(down, before, after) is None
+    box.top, box.bottom = 440, 470
+    assert interaction.observe(down, before, after)
+    assert interaction.observe(Action("scroll", direction="up"), before, after) is None
     before.forest.windows[0].tree.nodes[0].bounds_in_screen.top = 25
     assert interaction.observe(down, before, after)
 
@@ -433,6 +444,20 @@ def test_gesture_and_answer_are_experiment_only():
         with pytest.raises(ValueError):
             parse(data, False)
     assert parse(path).start == (54, 360) and parse(path).end == (54, 120)
+    codec = JsonActionCodec(verified_only=True, experimental_actions=True)
+    gesture = next(
+        item["properties"]
+        for item in codec.schema((216, 480), ())["anyOf"]
+        if "gesture" in item["properties"]["type"]["enum"]
+    )
+    assert gesture["hold"]["enum"] == [False]
+    with pytest.raises(ValueError, match="task-specific"):
+        codec.parse(json.dumps(path))
+    assert codec.parse(json.dumps(dict(path, hold=False)))["hold"] is False
+    verified = JsonActionCodec(
+        verified_only=True, experimental_actions=True, allow_drag=True
+    )
+    assert verified.parse(json.dumps(path)) == path
     assert parse(answer).terminal
     for bad in (
         dict(path, hold=1),
@@ -472,51 +497,13 @@ def test_gesture_and_edit_issue_one_command(monkeypatch):
     ]
 
 
-def test_free_drag_needs_the_same_item_at_the_destination_and_a_fixed_reference():
-    action = Action(
-        "gesture", start=(80, 210), end=(80, 160), duration_ms=450, hold=True
-    )
-    before = screen("scroll")
-    after = screen("scroll", True)
-    for state in (before, after):
-        state.forest.windows[0].tree.nodes[0].is_scrollable = False
-    assert interaction.observe(action, before, after) is None
+def test_row_swap_is_indistinguishable_from_scrolling_past_a_repeated_title():
+    before, after = screen("scroll"), screen("scroll")
+    # A viewport over A, B, A shows A, B then B, A after scrolling one row.
     nodes = after.forest.windows[0].tree.nodes
-    nodes[2].bounds_in_screen.CopyFrom(
-        before.forest.windows[0].tree.nodes[2].bounds_in_screen
-    )
-    assert interaction.observe(action, before, after)
-    nodes[1].text = "another item"
-    assert interaction.observe(action, before, after) is None
-
-
-@pytest.mark.parametrize("scrollable", [True, False])
-def test_pinned_header_does_not_turn_scrolling_into_reordering(scrollable):
-    before, after = screen("scroll"), screen("scroll", True)
-    for state in (before, after):
-        nodes = state.forest.windows[0].tree.nodes
-        nodes[0].is_scrollable = scrollable
-        nodes[0].child_ids.append(4)
-        header = nodes.add(unique_id=4, is_visible_to_user=True, text="Today")
-        header.bounds_in_screen.right, header.bounds_in_screen.bottom = 200, 50
-    scroll = Action("scroll", direction="down")
-    drag = Action("gesture", start=(80, 210), end=(80, 160), duration_ms=500, hold=True)
-    if scrollable:
-        assert collect._experimental_probe(None, scroll, before, after)
+    nodes[1].text, nodes[2].text = nodes[2].text, nodes[1].text
+    drag = Action("gesture", start=(80, 310), end=(80, 210), duration_ms=500, hold=True)
     assert collect._experimental_probe(None, drag, before, after) is None
-    # A row leaving the viewport is not evidence of an isolated move either.
-    peer = after.forest.windows[0].tree.nodes[2]
-    peer.is_visible_to_user = False
-    assert collect._experimental_probe(None, drag, before, after) is None
-    peer.is_visible_to_user = True
-    # Swap the rows and keep the same header.
-    a, b = before.forest.windows[0].tree.nodes, after.forest.windows[0].tree.nodes
-    b[1].bounds_in_screen.CopyFrom(a[2].bounds_in_screen)
-    b[2].bounds_in_screen.CopyFrom(a[1].bounds_in_screen)
-    reorder = Action(
-        "gesture", start=(80, 210), end=(80, 310), duration_ms=500, hold=True
-    )
-    assert collect._experimental_probe(None, reorder, before, after)
 
 
 def test_repeated_title_at_opposite_edges_is_not_a_reorder():

@@ -327,7 +327,6 @@ def test_explicit_launch(monkeypatch, tmp_path, mapped, available):
     s = video.VideoSession(
         NS(controller=object()), task, directory=tmp_path, grpc_port=0
     )
-    s.requires_initial_file = True
     s.records = [{"observation_id": "q"}]
     s.requests = 1
     s.log = lambda *a, **kw: None

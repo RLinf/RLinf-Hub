@@ -260,9 +260,8 @@ def run_visual_step(
     if reason != "stop":
         raise ValueError(f"Unexpected finish_reason: {reason}")
     action, _ = decode_action(model_output, image.size, normalized=normalized)
-    action = action.to_android_world()
-    validate_dispatch_state(session, image.size, expected=state)
-    transition = session.step(action)
+    validate_dispatch_state(session, image.size, expected=state, action=action)
+    transition = session.step(action.to_android_world())
     Image.fromarray(transition.next_observation.pixels).save(output / "after.png")
     if transition.action_error:
         raise RuntimeError(transition.action_error)

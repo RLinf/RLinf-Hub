@@ -22,11 +22,11 @@ from pathlib import Path
 from android_world.task_evals.single.clock import ClockTimerEntry
 from android_world.task_evals.single.contacts import ContactsNewContactDraft
 
-from .admission import WAIT_EFFECT
+from .admission import WAIT_EFFECT, export_group
 from .cold_start import ColdVideoSession
 from .device_evidence import launch_activity, reset_witness, visible_effect
 from .grading import Finding
-from .groups import GroupResult, sample_group
+from .groups import GroupResult, TrainingBudget, sample_group
 from .phone_tasks import WifiAndApp, _wifi_enabled, verify_wifi_app
 from .sampling import InferenceBackend
 from .trajectory import JsonActionCodec, ObservationPolicy, TrajectoryResult
@@ -162,6 +162,7 @@ def collect_group(
     retry_environment: bool = False,
     experimental_actions: bool = False,
     structured_editor: bool = False,
+    budget: TrainingBudget | None = None,
 ) -> GroupResult:
     """Run one fixed group on disposable clones of an offline source AVD.
 
@@ -172,6 +173,7 @@ def collect_group(
     attempt every registered position and retain a ledger of all outcomes.
     A regional recheck can continue an experiment but excludes it from training.
     Experimental actions exclude every episode, even when the model never uses them.
+    Training batches stop a group once a final slot is ineligible.
     """
     if type(experiment) is not bool or type(regional_recheck) is not bool:
         raise ValueError("Expected boolean experiment and recheck flags")
@@ -189,6 +191,8 @@ def collect_group(
         raise ValueError("Expected boolean snapshot and retry flags")
     if type(size) is not int or size < 2:
         raise ValueError("Comparisons require at least two episodes")
+    if budget is not None and (experiment or name in ("timer", "draft")):
+        raise ValueError("Training requires a verified task outside experiment mode")
     task_factory, apps, scenario = _fixture(name)
     folder.mkdir(parents=True, exist_ok=False)
     probe = _experimental_probe if experimental_actions else _probe
@@ -227,12 +231,13 @@ def collect_group(
                 )
             except Exception as exc:
                 # No candidate was sampled. Keep this group in the denominator.
+                cause = exc.__cause__ or exc
                 _write_ledger(
                     folder,
                     **plan,
                     group_status="parent_error",
                     trainable=False,
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail=f"{type(cause).__name__}: {cause}",
                     slots=[],
                     replaced=[],
                 )
@@ -260,12 +265,14 @@ def collect_group(
             make,
             backend,
             group_size=size,
-            continue_after_failure=experiment or snapshot,
+            continue_after_failure=experiment or (snapshot and budget is None),
+            budget=budget,
             replacement=make if retry_environment else None,
             max_steps=12,
             codec=JsonActionCodec(
                 normalized=True,
                 verified_only=True,
+                touch_hints=True,
                 experimental_actions=experimental_actions,
                 structured_editor=structured_editor,
             ),
@@ -275,7 +282,7 @@ def collect_group(
             scenario=scenario,
             verify=_verify,
         )
-    if experiment or snapshot or retry_environment:
+    if experiment or snapshot or retry_environment or budget is not None:
         originals = dict(group.replaced)
 
         episodes = group.episodes
@@ -296,3 +303,85 @@ def collect_group(
             slots=[_entry(i, ep, i in originals) for i, ep in enumerate(episodes, 1)],
         )
     return group
+
+
+def collect_training_batch(
+    name: str,
+    backend: InferenceBackend,
+    *,
+    source: Path,
+    folder: Path,
+    console_port: int,
+    grpc_port: int,
+    size: int,
+    episode_budget: int,
+    seed: int = 9127,
+    retry_environment: bool = False,
+) -> list[Path]:
+    """Export intact snapshot groups under a fixed attempt cap, including retries.
+
+    Each group starts from a fresh parent. Never transfer episodes or select
+    replacements by reward. A parent or export failure propagates to the caller.
+    """
+    if (
+        type(size) is not int
+        or size < 2
+        or type(episode_budget) is not int
+        or episode_budget < size
+    ):
+        raise ValueError("Budget must cover at least one full group of two or more")
+    folder = folder.resolve()
+    folder.mkdir(parents=True, exist_ok=False)
+    budget = TrainingBudget(episode_budget)
+    exports = []
+    groups = []
+    while budget.remaining >= size:
+        directory = folder / f"{len(groups) + 1:04d}"
+        group = collect_group(
+            name,
+            backend,
+            source=source,
+            folder=directory,
+            console_port=console_port,
+            grpc_port=grpc_port,
+            size=size,
+            seed=seed,
+            snapshot=True,
+            retry_environment=retry_environment,
+            budget=budget,
+        )
+        groups.append(
+            {
+                "directory": directory.name,
+                "attempts": len(group.episodes) + len(group.replaced),
+                "exclusions": group.exclusions,
+            }
+        )
+        if group.trainable:
+            path = directory / "group.json"
+            export_group(group, path)
+            exports.append(path)
+        elif {
+            "cleanup_error",
+            "duplicate_response_error",
+            "missing_or_invalid_generation",
+            "policy_changed",
+        }.intersection(group.exclusions):
+            break
+        del group
+    with (folder / "batch.json").open("x", encoding="utf-8") as f:
+        json.dump(
+            {
+                "task": name,
+                "seed": seed,
+                "size": size,
+                "episode_budget": episode_budget,
+                "remaining": budget.remaining,
+                "groups": groups,
+                "exports": [str(p.relative_to(folder)) for p in exports],
+                "exported_episodes": len(exports) * size,
+            },
+            f,
+            indent=2,
+        )
+    return exports

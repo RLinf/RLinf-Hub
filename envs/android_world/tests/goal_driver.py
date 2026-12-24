@@ -171,6 +171,7 @@ def execute(session):
             normalized=True,
             verified_only=True,
             experimental_actions=experimental,
+            allow_drag=session.task.name == "files",
             structured_editor=session.task.name in ("contacts", "transfer"),
         ),
         verify=verify,

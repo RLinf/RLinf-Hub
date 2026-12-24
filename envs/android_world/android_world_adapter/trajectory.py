@@ -41,6 +41,7 @@ from android_world_adapter.sampling import (
     action_schema,
     checked_step,
     normalize_action,
+    normalized_point,
     parse_json,
     same_observation,
     same_windows,
@@ -50,6 +51,7 @@ from android_world_adapter.sampling import (
 from .admission import Admission, Effect, encode, input_record, seal_episode
 from .grading import Finding, Outcome, grade
 from .start_evidence import capture_start, compare_start, record_comparison
+from .touch import touch_hints
 from .video import VideoSession
 
 if TYPE_CHECKING:
@@ -77,8 +79,12 @@ class JsonActionCodec:
     verified_only: bool = False
     experimental_actions: bool = False
     structured_editor: bool = False
+    allow_drag: bool = False
+    touch_hints: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.touch_hints) is not bool:
+            raise ValueError("Expected a boolean touch_hints flag")
         if type(self.experimental_actions) is not bool or (
             self.experimental_actions and not self.verified_only
         ):
@@ -87,6 +93,10 @@ class JsonActionCodec:
             self.structured_editor and not self.experimental_actions
         ):
             raise ValueError("Structured editor requires experimental actions")
+        if type(self.allow_drag) is not bool or (
+            self.allow_drag and not self.experimental_actions
+        ):
+            raise ValueError("Drag requires experimental actions")
         if type(self.history_frames) is not int or self.history_frames < 0:
             raise ValueError("Expected a nonnegative visual history size")
         if self.history_frames and not self.include_history:
@@ -100,6 +110,7 @@ class JsonActionCodec:
             allowed_apps=allowed_apps,
             verified_only=self.verified_only,
             experimental_actions=self.experimental_actions,
+            allow_drag=self.allow_drag,
         )
 
     def prompt(
@@ -125,19 +136,33 @@ class JsonActionCodec:
                 "input_text with printable ASCII text in the focused field (submits with Enter). "
             )
         if self.experimental_actions:
+            hold = (
+                "false for swipe, true for long-press drag"
+                if self.allow_drag
+                else "false for swipe only"
+            )
             extra = (
                 "scroll with direction up, down, left or right to reveal content along one scrolling path. "
                 "input_text with text (1-80 ASCII letters, digits, spaces or ._@+-) edits the focused field "
                 "at its selection without pressing Enter. Use input_text with edit instead of text "
                 "to select_all or backspace. Click to focus or confirm. "
                 "gesture with start and end [x,y], duration_ms (100-2000) and hold "
-                "(true for native long-press drag, false for swipe) moves one finger. "
+                f"({hold}) moves one finger. "
                 "For a question, finish with answer and text (1-512 printable characters). "
             )
         previous = ""
         if self.include_history:
-            actions = json.dumps([action.as_dict() for action in history])
-            previous = f"Previous actions (pixels): {actions}\n"
+            actions = [action.as_dict() for action in history]
+            if self.normalized:
+                for item in actions:
+                    if "x" in item:
+                        item["x"], item["y"] = normalized_point(
+                            (item["x"], item["y"]), size
+                        )
+                    if "start" in item:
+                        for key in ("start", "end"):
+                            item[key] = normalized_point(item[key], size)
+            previous = f"Previous actions ({units}): {json.dumps(actions)}\n"
         return (
             f"Android task: {goal}\nScreen {size[0]} x {size[1]}. "
             f"{previous}"
@@ -160,6 +185,12 @@ class JsonActionCodec:
         if self.experimental_actions:
             from .interaction import EXTRA, check_text
 
+            if (
+                data.get("type") == "gesture"
+                and data.get("hold")
+                and not self.allow_drag
+            ):
+                raise ValueError("Drag requires a task-specific effect check")
             if data.get("type") == "input_text" and "edit" not in data:
                 check_text(data.get("text"))
             if data.get("type") in EXTRA:
@@ -182,6 +213,25 @@ class Decision:
     stale_reason: str = ""
     start_source: dict | None = field(default=None, compare=False, repr=False)
     inputs: dict | None = field(default=None, compare=False, repr=False)
+
+
+def _view_change(previous: Decision, current: "State") -> str:
+    """Report visible changes without consulting the task or reward."""
+    from .device_evidence import clicked_toggle
+
+    before, action = previous.observation, previous.action
+    if not same_windows(before, current):
+        return "The visible windows changed."
+    if action.type == "click":
+        old = clicked_toggle(before, action)
+        new = clicked_toggle(current, action)
+        if old and new and old[0] == new[0]:
+            return f"The tapped switch was {'on' if old[1] else 'off'} and is now {'on' if new[1] else 'off'}."
+    return (
+        "The view looks unchanged."
+        if same_observation(before, current)
+        else "The view changed."
+    )
 
 
 @dataclass(frozen=True)
@@ -543,6 +593,17 @@ class _Episode:
             prompt = codec.prompt(
                 goal, size, history, max_steps - len(history), allowed_apps
             )
+            if codec.touch_hints:
+                points = touch_hints(state.forest, size, codec.normalized)
+                prompt += (
+                    f"\nSuggested touch points [x,y,optional switch state] in reply units: {json.dumps(points)}. "
+                    "Prefer a clear target. If targets overlap, choose another route."
+                )
+                if codec.include_history and self.steps:
+                    prompt += (
+                        f" {_view_change(self.steps[-1], state)} "
+                        "Check its effect before acting. Repeat only when the task calls for it."
+                    )
             self.stage = "observation"
             pixels = state.pixels
             if codec.structured_editor:
@@ -690,6 +751,8 @@ def sample_trajectory(
         with session:
             _check_options(session, max_steps, scenario, verify, allowed_apps)
             if codec.experimental_actions:
+                if codec.allow_drag and policy.effect is None:
+                    raise ValueError("Drag requires a task-specific effect check")
                 if video is None or not constrained:
                     raise ValueError(
                         "Experimental actions require constrained video collection"

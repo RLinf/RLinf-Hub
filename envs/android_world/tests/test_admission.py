@@ -21,6 +21,7 @@ from itertools import count
 
 import numpy as np
 import pytest
+from android_world_adapter import collect, snapshot
 from android_world_adapter.admission import (
     Effect,
     check_evidence,
@@ -34,7 +35,12 @@ from android_world_adapter.admission import (
 from android_world_adapter.grading import Finding
 from android_world_adapter.groups import GroupResult, sample_group
 from android_world_adapter.observations import read_events
-from android_world_adapter.sampling import Action, ModelOutput, StaleObservation
+from android_world_adapter.sampling import (
+    Action,
+    ModelOutput,
+    StaleObservation,
+    validate_dispatch_state,
+)
 from android_world_adapter.trajectory import (
     JsonActionCodec,
     ObservationPolicy,
@@ -226,6 +232,57 @@ def test_history_must_be_the_actual_suffix(tmp_path, foreign):
     assert result.trainable is not foreign, result.detail
     if foreign:
         assert "unverified_action" in result.detail and result.reward is None
+
+
+@pytest.mark.parametrize("budget,retry", [(5, False), (4, True), (3, True)])
+def test_training_budget_preserves_whole_groups(monkeypatch, tmp_path, budget, retry):
+    # The second restore drifts before inference. Only the next three fresh
+    # positions, or an authorized retry plus the last position, can finish.
+    def branch(parent, directory):
+        s = session(directory)
+        if directory == tmp_path / "batch/0001/2":
+            s.env.target = "Other network"
+        return s
+
+    monkeypatch.setattr(snapshot, "Snapshot", lambda home, *args, **kw: home)
+    monkeypatch.setattr(snapshot, "Branch", branch)
+    monkeypatch.setattr(collect, "_probe", lambda *_: Effect("changed", "switch"))
+    monkeypatch.setattr(collect, "_verify", verify_switch)
+    click = '{"type":"click","x":348,"y":211}'
+    backend = traced_backend(UNAVAILABLE, click, DONE, UNAVAILABLE, UNAVAILABLE)
+    backend.with_schema = lambda schema: backend
+    root = tmp_path / "batch"
+    exports = collect.collect_training_batch(
+        "clock-available",
+        backend,
+        source=tmp_path,
+        folder=root,
+        console_port=6000,
+        grpc_port=8000,
+        size=3,
+        episode_budget=budget,
+        retry_environment=retry,
+    )
+    report = json.loads((root / "batch.json").read_bytes())
+    first = json.loads((root / "0001/experiment.json").read_bytes())
+    assert first["slots"][0]["reward"] == 0
+    assert report["remaining"] == budget - sum(g["attempts"] for g in report["groups"])
+    if budget == 3:
+        assert not exports and not first["replaced"] and report["remaining"] == 1
+        assert not (root / "0001/3").exists()
+        return
+    directory = root / ("0001" if retry else "0002")
+    assert exports == [directory / "group.json"], report
+    assert report["exported_episodes"] == 3 and report["remaining"] == 0
+    assert len(first["replaced"]) == int(retry)
+    members = json.loads(exports[0].read_bytes())["members"]
+    assert [member["manifest"] for member in members] == [
+        str(directory / slot / "episode.json")
+        for slot in ("1", "2-retry" if retry else "2", "3")
+    ]
+    if not retry:
+        assert not (root / "0001/3").exists()
+        assert not (root / "0001/group.json").exists()
 
 
 def test_export_complete_group_only(tmp_path):
@@ -431,21 +488,30 @@ def test_private_session_rejects_double_tap_even_with_general_codec(tmp_path):
 
 def test_changed_label_or_focus_invalidates_direct_tap(tmp_path):
     s = session(tmp_path / "run")
+    s.video.start()
     before = s.env.get_state()
-    now = s.env.get_state()
+    read = s.env.get_state
+    now = read()
+    s.env.get_state = lambda **kwargs: now
     click = Action("click", 75, 101)
-    s.validate_target(before, now, click)
+
+    def validate():
+        validate_dispatch_state(
+            s, s.env.logical_screen_size, expected=before, action=click
+        )
+
+    validate()
     now.forest.windows[0].is_focused = True
     with pytest.raises(StaleObservation):
-        s.validate_target(before, now, click)
-    now = s.env.get_state()
+        validate()
+    now = read()
     for state in (before, now):
         nodes = state.forest.windows[0].tree.nodes
         nodes[1].child_ids.append(20)
         nodes.add(unique_id=20, text="A")
     nodes[-1].text = "B"
     with pytest.raises(StaleObservation):
-        s.validate_target(before, now, click)
+        validate()
 
 
 def test_exclusive_device_lease(tmp_path):
@@ -474,6 +540,34 @@ def test_verified_wait_needs_no_actuation(tmp_path):
     )
     assert result.trainable and result.reward == 0
     assert not s.env.taps and s.records[0]["effect"]["verdict"] == "no_effect"
+
+
+@pytest.mark.parametrize("unexpected", [False, True])
+def test_dispatch_preserves_only_the_known_screen_size_read(tmp_path, unexpected):
+    from android_world.env import adb_utils
+
+    s = session(tmp_path / "screen")
+    execute = s.env.execute_action
+    query = "shell dumpsys input | grep logicalFrame"
+
+    def act(action):
+        adb_utils.issue_generic_request("shell wm size" if unexpected else query, s.env)
+        execute(action)
+
+    s.env.execute_action = act
+    result = traced_episode(
+        s,
+        CLICK,
+        DONE,
+        verify=verify_switch,
+        policy=ObservationPolicy(effect=lambda *_: Effect("changed", "switch")),
+    )
+    assert s.env.taps == [(75, 101)]
+    assert [c["actuation"] for c in s.records[0]["calls"]] == [False, True]
+    if unexpected:
+        assert result.reward is None and "unconfirmed_dispatch" in result.detail
+    else:
+        assert result.reward == 1 and result.trainable
 
 
 def test_held_frame_needs_two_live_no_effect_witnesses(tmp_path):
@@ -585,13 +679,18 @@ def test_only_evidence_backed_clean_samples_can_train(tmp_path, flag):
         ) in result.exclusions
 
 
-def test_new_window_guard_applies_before_publishing_to_model(tmp_path):
+@pytest.mark.parametrize("toggle", [False, True])
+def test_window_and_toggle_guard_before_publishing_to_model(tmp_path, toggle):
     s = session(tmp_path / "new-window")
     original = s.env.get_state
 
     def read(*args, **kwargs):
         state = original(*args, **kwargs)
-        if s.env.wifi:
+        if toggle:
+            node = state.forest.windows[0].tree.nodes[1]
+            node.is_checkable = True
+            node.is_checked = s.env.wifi
+        elif s.env.wifi:
             window = state.forest.windows[0]
             window.id = 9
             for node in window.tree.nodes:
