@@ -105,6 +105,7 @@ RLinf-Hub/
 | [VLABench](envs/vlabench/README.zh-CN.md) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | 语言指令插花场景回放 |
 | [ALFWorld](envs/alfworld/README.zh-CN.md) | [alfworld/alfworld](https://github.com/alfworld/alfworld) | [@KITE919](https://github.com/KITE919) | `4927f14` | 在单个 CPU worker 上执行 TextWorld 指令、回放参考解法 |
 | [RoboTwin adjust_bottle 扩充 seed](envs/robotwin_extra_seeds/README.zh-CN.md) | [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 经专家筛选的 513 个 `adjust_bottle` 初始状态，供 RLinf 的 `seeds_path` 使用 |
+| [服务化世界模型后端](envs/world_model_remote/README.zh-CN.md) | [vLLM-Omni](https://github.com/vllm-project/vllm-omni) `POST /v1/videos/sync` | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 世界模型环境的 `backend: remote`：画面由 HTTP 服务端的模型生成，打分仍在本地 |
 
 ### 真机机器人（[`robots/`](robots/)）
 
