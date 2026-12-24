@@ -519,6 +519,22 @@ def test_pinned_header_does_not_turn_scrolling_into_reordering(scrollable):
     assert collect._experimental_probe(None, reorder, before, after)
 
 
+def test_repeated_title_at_opposite_edges_is_not_a_reorder():
+    before, after = screen("scroll"), screen("scroll", True)
+    # Two rows move up 50 px. One untitled row leaves, another enters.
+    for state, top in ((before, 10), (after, 440)):
+        nodes = state.forest.windows[0].tree.nodes
+        nodes[0].child_ids.append(4)
+        row = nodes.add(unique_id=4, is_visible_to_user=True, text="Untitled")
+        box = row.bounds_in_screen
+        box.top, box.bottom, box.right = top, top + 30, 200
+    drag = Action("gesture", start=(80, 210), end=(80, 160), duration_ms=500, hold=True)
+    down = Action("scroll", direction="down")
+    assert collect._experimental_probe(None, drag, before, after) is None
+    # The same frames could also show the first row being moved to the end.
+    assert collect._experimental_probe(None, down, before, after) is None
+
+
 def test_file_selection_and_verified_folder_drop(monkeypatch):
     from copy import deepcopy
     from types import SimpleNamespace

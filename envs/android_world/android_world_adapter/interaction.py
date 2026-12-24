@@ -344,25 +344,28 @@ def _drag(action, before, after, start, end, axis):
     key = source[0]
     if contains(a[key], *action.end) or contains(b[key], *action.start):
         return None
-    peers = (a.keys() & b.keys()) - {key}
-    if not peers or _identity(start) != _identity(end):
+    peers = a.keys() - {key}
+    if not peers or a.keys() != b.keys() or _identity(start) != _identity(end):
         return None
 
     def position(node):
         return getattr(node.bounds_in_screen, axis)
 
-    # A pinned header can stay fixed even when the tree omits the scroll flag.
-    # Look for a swap, or an isolated move with every other anchor unchanged.
+    # A reorder displaces the intervening rows against the drag. One
+    # apparently crossing label cannot override rows moving with the target.
     old, new = position(a[key]), position(b[key])
     crossed = []
     for k in peers:
         first, last = position(a[k]), position(b[k])
-        if (old - first) * (new - last) < 0 and (new - old) * (last - first) < 0:
-            crossed.append(k)
+        if first == last:
+            continue
+        swaps_order = (old < first and new > last) or (old > first and new < last)
+        if not swaps_order or (new - old) * (last - first) >= 0:
+            return None
+        crossed.append(k)
     if not crossed and (
         start.is_scrollable
         or end.is_scrollable
-        or a.keys() != b.keys()
         or any(_identity(a[k]) != _identity(b[k]) for k in peers)
     ):
         return None
