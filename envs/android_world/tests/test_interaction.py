@@ -498,8 +498,8 @@ def _encode_trace(source):
         recorder.stop.set()
 
     recorder.stream = frames()
-    stamps = iter([t for t, _ in source.history] + [time.monotonic()])
-    with patch.object(video, "time", SimpleNamespace(monotonic=stamps.__next__)):
+    stamps = iter([t for t, _ in source.history] + [time.perf_counter()])
+    with patch.object(video, "time", SimpleNamespace(perf_counter=stamps.__next__)):
         recorder._run()
     recorder.check()
 

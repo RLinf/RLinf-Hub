@@ -457,7 +457,7 @@ def _live_state(session: AndroidWorldSession, size: tuple[int, int]) -> "State":
     """Read without replacing the cached frame that produced the decision."""
     import time
 
-    begin = time.monotonic()
+    begin = time.perf_counter()
     current_size = tuple(session.env.logical_screen_size)
     if current_size != size:
         raise ValueError("Screen size changed before dispatch")

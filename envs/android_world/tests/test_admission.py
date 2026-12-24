@@ -90,12 +90,7 @@ def session(path):
     v = s.video
 
     def publish():
-        stamp = v.origin
-        if v.history:
-            # Both injected pulses and post-dispatch frames need distinct MP4 timestamps.
-            start = time.monotonic()
-            while (stamp := time.monotonic()) == start:
-                time.sleep(0.001)
+        stamp = time.perf_counter() if v.history else v.origin
         rgb = device.get_state().pixels
         v.history.append((stamp, region_image(rgb)))
         v.latest = stamp, rgb, thumbnail(rgb)
@@ -103,7 +98,7 @@ def session(path):
 
     def start():
         path.mkdir()
-        v.origin = time.monotonic() - 1
+        v.origin = time.perf_counter() - 1
         device.wifi = False
         publish()
 

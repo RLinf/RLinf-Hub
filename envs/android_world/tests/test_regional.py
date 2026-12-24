@@ -140,7 +140,7 @@ def test_cold_experimental_recheck(case, monkeypatch, tmp_path):
         video,
         "time",
         NS(
-            monotonic=lambda: 4.4,
+            perf_counter=lambda: 4.4,
             sleep=lambda _: None,
             time_ns=lambda: 1,
             monotonic_ns=lambda: 1,

@@ -452,7 +452,7 @@ class _Episode:
         if not isinstance(output, ModelOutput) or not isinstance(output.text, str):
             raise TypeError("Invalid model response")
         if video:
-            video.reply_time = time.monotonic()
+            video.reply_time = time.perf_counter()
             video.reply(output)
         self.record(output=output, inputs=inputs)
         request_id = output.request_id

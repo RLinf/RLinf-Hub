@@ -47,9 +47,9 @@ def test_display_window_uses_acquisition_time(tmp_path, window, accepted):
 
     def pulse():
         pixels = video.latest[1]
-        video._publish(time.monotonic(), pixels ^ 128)
+        video._publish(time.perf_counter(), pixels ^ 128)
         time.sleep(0.002)
-        video._publish(time.monotonic(), pixels)
+        video._publish(time.perf_counter(), pixels)
 
     def step(action):
         if window == "during_wait":
@@ -67,13 +67,13 @@ def test_display_window_uses_acquisition_time(tmp_path, window, accepted):
     def verify(session, transitions):
         nonlocal acquired
         if window.startswith("grading_"):
-            acquired = time.monotonic()
+            acquired = time.perf_counter()
         return verify_switch(session, transitions)
 
     def close():
         # A reader preempted after acquisition can publish only after grading.
         if acquired or window == "after_grading":
-            video._publish(acquired or time.monotonic(), video.latest[1] ^ 128)
+            video._publish(acquired or time.perf_counter(), video.latest[1] ^ 128)
         _encode_trace(video)
 
     s.env.execute_action = step

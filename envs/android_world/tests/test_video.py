@@ -99,6 +99,27 @@ def test_real_mp4_static_and_transition(tmp_path):
     assert frames[0].mean() < 5 and frames[-1].mean() > 190
 
 
+@pytest.mark.parametrize("lossless", [False, True])
+def test_colliding_pts_never_publish_the_second_frame(tmp_path, monkeypatch, lossless):
+    pytest.importorskip("av")
+    from android_world_adapter import video
+
+    recorder = EmulatorVideo(tmp_path, 0)
+    recorder.lossless = lossless
+    recorder.stream = (
+        SimpleNamespace(
+            format=SimpleNamespace(width=108, height=240),
+            image=np.full((240, 108, 3), gray, np.uint8).tobytes(),
+        )
+        for gray in (0, 225)
+    )
+    monkeypatch.setattr(video, "time", SimpleNamespace(perf_counter=lambda: 1.0))
+    recorder._run()
+    with pytest.raises(RuntimeError, match="Ambiguous video timestamp"):
+        recorder.check()
+    assert not recorder.latest[1].any()
+
+
 def test_failed_stream_is_not_a_stable_frame(tmp_path):
     pytest.importorskip("av")
     video = EmulatorVideo(tmp_path, 0)

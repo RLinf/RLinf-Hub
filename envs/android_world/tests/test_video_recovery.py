@@ -40,7 +40,7 @@ def test_recheck(kind, monkeypatch, tmp_path):
     monkeypatch.setattr(
         video,
         "time",
-        NS(monotonic=lambda: 6 if kind == "missing" else 4.6, sleep=lambda _: None),
+        NS(perf_counter=lambda: 6 if kind == "missing" else 4.6, sleep=lambda _: None),
     )
     session = video.VideoSession(None, None, directory=tmp_path, grpc_port=0)
     session.video.origin = 0
@@ -100,11 +100,11 @@ def test_tree_recording(tmp_path):
     from google.protobuf.struct_pb2 import Struct
 
     session = video.VideoSession(None, None, directory=tmp_path, grpc_port=0)
-    session.video.origin = time.monotonic()
+    session.video.origin = time.perf_counter()
     session.video.latest = (session.video.origin, None, None)
     forest = Struct()
     forest.update({"windows": [{"id": 7, "tree": {"nodes": [{"text": "example"}]}}]})
-    session.capture_state(NS(forest=forest), time.monotonic(), "observe")
+    session.capture_state(NS(forest=forest), time.perf_counter(), "observe")
     event = json.loads((tmp_path / "events.jsonl").read_text())
     assert 0 <= event["begin"] <= event["end"] <= event["t"]
     assert event["video_pts"] == 0 and event["wall_ns"] > 0

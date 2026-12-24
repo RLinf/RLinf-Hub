@@ -179,7 +179,6 @@ class EmulatorVideo:
         return np.array_equal(self.editor.render(a), self.editor.render(b))
 
     def _publish(self, now, rgb):
-        # Keep all raw changes even when two frames share an encoder timestamp.
         thumb = thumbnail(rgb)
         with self.cv:
             if self.anchor is None or changed(self.anchor, thumb):
@@ -223,7 +222,7 @@ class EmulatorVideo:
         last = -1
         try:
             for msg in self.stream:
-                now = time.monotonic()
+                now = time.perf_counter()
                 if self.stop.is_set():
                     break
                 w, h = msg.format.width, msg.format.height
@@ -235,19 +234,19 @@ class EmulatorVideo:
                 if (w, h) != (encoder.width, encoder.height):
                     raise RuntimeError("Display dimensions changed")
                 pts = int((now - self.origin) * 1e6)
+                # A selected frame and its MP4 sample must share a unique timestamp.
+                if pts <= last:
+                    raise RuntimeError("Ambiguous video timestamp")
                 rgb = np.frombuffer(msg.image, np.uint8).reshape(h, w, 3)
                 self._publish(now, rgb)
-                if pts > last:
-                    write(rgb, pts)
-                    last = pts
-                elif self.lossless:
-                    raise RuntimeError("Ambiguous video timestamp")
+                write(rgb, pts)
+                last = pts
         except grpc.RpcError:
             if not self.stop.is_set():
                 raise
         finally:
             if last >= 0:
-                end = int((time.monotonic() - self.origin) * 1e6)
+                end = int((time.perf_counter() - self.origin) * 1e6)
                 write(rgb, max(last + 1, end))
                 mux.mux(encoder.encode())
         if not self.stop.is_set():
@@ -357,7 +356,7 @@ class VideoSession(AndroidWorldSession):
         event = dict(
             event=kind,
             episode_id=getattr(self, "episode_id", None),
-            t=time.monotonic() - self.video.origin,
+            t=time.perf_counter() - self.video.origin,
             wall_ns=time.time_ns(),
             **data,
         )
@@ -369,7 +368,7 @@ class VideoSession(AndroidWorldSession):
     def capture_state(self, state, begin, phase):
         from google.protobuf.json_format import MessageToDict
 
-        end = time.monotonic()
+        end = time.perf_counter()
         if phase == "pre_dispatch" and self.request_start is not None:
             self._check_forests.append(state.forest)
             if self.experimental_recheck:
@@ -394,7 +393,7 @@ class VideoSession(AndroidWorldSession):
         return state
 
     def _observe(self):
-        begin = time.monotonic()
+        begin = time.perf_counter()
         return self.capture_state(super()._observe(), begin, "observe")
 
     def verify_start(self):
@@ -406,7 +405,7 @@ class VideoSession(AndroidWorldSession):
             raise RuntimeError("Unconfirmed action")
         self._check_forests.clear()
         self._regional_reads.clear()
-        self.request_start = time.monotonic()
+        self.request_start = time.perf_counter()
         self.reply_time = None
         n = self.requests
         (self.video.directory / f"{n:02}.png").write_bytes(png)
@@ -616,19 +615,19 @@ class VideoSession(AndroidWorldSession):
                 stamp = self.video.last_pixel_change
                 if stamp is not None:
                     entry["last_pixel_change"] = stamp - self.video.origin
-                self.dispatch = time.monotonic()
+                self.dispatch = time.perf_counter()
         calls.append(entry)
-        entry["sent"] = time.monotonic() - self.video.origin
+        entry["sent"] = time.perf_counter() - self.video.origin
         try:
             response = super()._step_call(execute, call, check)
-            entry["ack"] = time.monotonic() - self.video.origin
+            entry["ack"] = time.perf_counter() - self.video.origin
             return response
         finally:
             self.log("adb", action_id=record["action_id"], **entry)
 
     def step(self, action):
         self.video.check()
-        self.dispatch = time.monotonic()
+        self.dispatch = time.perf_counter()
         if not self.records:
             self.log("dispatch", action=action.action_type)
             return super().step(action)
@@ -672,7 +671,7 @@ class VideoSession(AndroidWorldSession):
                 or transition.action_error
             ):
                 raise RuntimeError("Incomplete action receipt")
-            record["receipt"] = time.monotonic() - self.video.origin
+            record["receipt"] = time.perf_counter() - self.video.origin
             self.log("receipt", action_id=action_id, calls=len(calls))
             return transition
         finally:
@@ -772,7 +771,7 @@ class VideoSession(AndroidWorldSession):
         if veto:
             return reject(veto)
         selected = video.origin + self.selected["pts"]
-        if not selected <= started <= reply or time.monotonic() > reply + 3.5:
+        if not selected <= started <= reply or time.perf_counter() > reply + 3.5:
             return reject("timing")
         region = tap_region(expected.forest, self._check_forests, action, size)
         if region is None:
@@ -824,7 +823,7 @@ class VideoSession(AndroidWorldSession):
             video.check()
             if (
                 video.latest[0] != history[-1][0]
-                or time.monotonic() > reply + 3.5
+                or time.perf_counter() > reply + 3.5
                 or not np.array_equal(video.latest[1], state.pixels)
             ):
                 return reject("stream_advanced_or_timeout")
@@ -873,7 +872,7 @@ class VideoSession(AndroidWorldSession):
         with video.cv:
             while True:
                 video.check()
-                now = time.monotonic()
+                now = time.perf_counter()
                 if not video.history or video.history[0][0] > started:
                     return reject("history_gap")
                 if now >= limit:
@@ -914,7 +913,7 @@ class VideoSession(AndroidWorldSession):
         with video.cv:
             video.check()
             history = list(video.history)
-        if time.monotonic() > limit:
+        if time.perf_counter() > limit:
             return reject("timeout")
         if not video_support(history, started, reply, ref, xy, rule):
             return reject("video_change_or_gap")
@@ -982,17 +981,17 @@ class VideoSession(AndroidWorldSession):
         from .sampling import _validate, same_windows
 
         video = self.video
-        start = self.dispatch if before is not None else time.monotonic()
+        start = self.dispatch if before is not None else time.perf_counter()
         baseline = thumbnail(before.pixels) if before is not None else None
         target = tap(action, size) if before is not None else None
         rule = Rule(guard=self.selection.action_guard, quiet=self.selection.quiet)
         # Only post-action observation may wait longer. Never extend a reply lease.
         budget, quiet = self.selection.observation_limits(before is not None)
-        deadline = time.monotonic() + budget
+        deadline = time.perf_counter() + budget
         window_sample = None
         window_since = None
         bound_at = 0.0
-        while time.monotonic() < deadline:
+        while time.perf_counter() < deadline:
             # Only change the model representation between decisions. Binding a
             # different field restarts the same quiet interval for the new view.
             if self.structured_editor:
@@ -1001,13 +1000,13 @@ class VideoSession(AndroidWorldSession):
                     if candidate != video.editor:
                         video.editor = candidate
                         video.editor_change = video.latest[0]
-                        bound_at = time.monotonic()
+                        bound_at = time.perf_counter()
             with video.cv:
                 video.check()
                 ts, rgb, thumb = video.latest
                 responded = baseline is None or changed(baseline, thumb)
                 ready = self.selection.ready_at(start, video.last_change, responded)
-                now = time.monotonic()
+                now = time.perf_counter()
                 # A fading scrollbar or late spinner can survive the thumbnail
                 # heuristic. Wait before inference, never rewrite the input.
                 if video.visible_change is not None:
@@ -1061,7 +1060,7 @@ class VideoSession(AndroidWorldSession):
             if before is not None and not same_windows(before, state):
                 if window_sample is None or not same_context(window_sample, state):
                     window_sample = state
-                    window_since = time.monotonic()
+                    window_since = time.perf_counter()
                     continue
             else:
                 window_sample = window_since = None
@@ -1084,7 +1083,7 @@ class VideoSession(AndroidWorldSession):
                 continue
             # Only a confirmed first effect within budget may finish its
             # second read late. Never start another candidate in grace time.
-            if time.monotonic() > deadline:
+            if time.perf_counter() > deadline:
                 break
             pair_deadline = deadline + (3 if changed_effect else 0)
             # Accessibility may still describe the departing activity.
@@ -1099,7 +1098,7 @@ class VideoSession(AndroidWorldSession):
                 continue
             if (
                 self._probe(policy, action, before, latest) != effect
-                or time.monotonic() > pair_deadline
+                or time.perf_counter() > pair_deadline
             ):
                 continue
             with video.cv:
@@ -1117,7 +1116,7 @@ class VideoSession(AndroidWorldSession):
                     if stamp > ts
                 ):
                     continue
-                verified = time.monotonic()
+                verified = time.perf_counter()
             self._state = replace(latest, pixels=rgb)
             self.selected = {
                 "pts": ts - video.origin,
