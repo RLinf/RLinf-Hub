@@ -30,7 +30,7 @@ from android_world_adapter.touch import owner_at, previous_touch
 from android_world_adapter.trajectory import ObservationPolicy, sample_trajectory
 from android_world_adapter.view_state import selected_view
 
-from tests.test_admission import CLICK, DONE, session, traced_episode
+from tests.test_admission import CLICK, DONE, session, traced_episode, verify_switch
 from tests.test_video_recovery import make_tree
 
 
@@ -146,9 +146,32 @@ def test_clean_zero_or_refusal_survives_audit(
     assert manifest["label"] == r.label and manifest["reward"] == expected
     events = read_events(s.video.directory)
     assert verify_terminal(events, manifest["files"], r)
+    other = "completed" if reply == "unavailable" else "unavailable"
+    other_grade = grade(outcome, other, r.native_score, scenario)
+    mismatched = replace(
+        r,
+        termination=other,
+        label=other_grade.label,
+        reward=other_grade.reward,
+        report_correct=other_grade.report_correct,
+    )
+    for wrong in (replace(r, reward=1 - expected), mismatched):
+        # Even agreeing summaries must follow the actual last action and grade.
+        forged = [
+            dict(e, **wrong.assessment()) if e["event"] == "evaluation" else e
+            for e in events
+        ]
+        assert not verify_terminal(forged, manifest["files"], wrong)
     first = next(e for e in events if e["event"] == "native_read")
     first["score"] = 1
     assert not verify_terminal(events, manifest["files"], r)
+
+
+def test_no_bare_verdict_can_authorize_training(tmp_path):
+    result = traced_episode(
+        session(tmp_path / "unsupported"), DONE, verify=lambda *_: "miss"
+    )
+    assert result.reward is None and not result.trainable
 
 
 @pytest.mark.parametrize("kind", ["click", "long_press", "double_tap"])
@@ -186,7 +209,7 @@ def test_two_decisions_can_toggle_back_without_harness_correction(tmp_path):
         CLICK,
         '{"type":"click","x":65,"y":96}',
         DONE,
-        verify=lambda session, _: "completed" if session.env.wifi else "miss",
+        verify=verify_switch,
         policy=ObservationPolicy(
             effect=lambda session, *_: Effect("changed", str(session.env.wifi))
         ),
@@ -282,7 +305,7 @@ def test_selected_requires_unique_visible_android_view():
 def test_failed_final_evidence_audit_cannot_publish_a_zero(tmp_path, monkeypatch):
     s = session(tmp_path / "lost_video")
     monkeypatch.setattr(
-        "android_world_adapter.admission.recording_covers", lambda *_: False
+        "android_world_adapter.admission.recording_covers", lambda *_, **kwargs: False
     )
     r = traced_episode(
         s,

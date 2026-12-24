@@ -53,6 +53,20 @@ def _probe(s, action, before, after):
     return visible_effect(s, action, before, after, read_checked=service)
 
 
+def _experimental_probe(s, action, before, after):
+    from .interaction import EXTRA, confirm_input, observe
+
+    if action.type in EXTRA or action.type == "click":
+        effect = observe(action, before, after)
+        if effect is not None:
+            if action.type in ("input_text", "click") and not confirm_input(s, after):
+                return None
+            return effect
+        if action.type in EXTRA:
+            return None
+    return _probe(s, action, before, after)
+
+
 def _verify(s, transitions):
     if isinstance(s.task, WifiAndApp):
         return verify_wifi_app(s, transitions)
@@ -146,6 +160,8 @@ def collect_group(
     regional_recheck: bool = False,
     snapshot: bool = False,
     retry_environment: bool = False,
+    experimental_actions: bool = False,
+    structured_editor: bool = False,
 ) -> GroupResult:
     """Run one fixed group on disposable clones of an offline source AVD.
 
@@ -155,9 +171,18 @@ def collect_group(
     owns export and must check GroupResult.trainable. In experiment mode,
     attempt every registered position and retain a ledger of all outcomes.
     A regional recheck can continue an experiment but excludes it from training.
+    Experimental actions exclude every episode, even when the model never uses them.
     """
     if type(experiment) is not bool or type(regional_recheck) is not bool:
         raise ValueError("Expected boolean experiment and recheck flags")
+    if type(experimental_actions) is not bool or (
+        experimental_actions and not experiment
+    ):
+        raise ValueError("Experimental actions require experiment mode")
+    if type(structured_editor) is not bool or (
+        structured_editor and not experimental_actions
+    ):
+        raise ValueError("Structured editor requires experimental actions")
     if regional_recheck and not experiment:
         raise ValueError("Regional rechecks require experiment mode")
     if type(snapshot) is not bool or type(retry_environment) is not bool:
@@ -166,7 +191,8 @@ def collect_group(
         raise ValueError("Comparisons require at least two episodes")
     task_factory, apps, scenario = _fixture(name)
     folder.mkdir(parents=True, exist_ok=False)
-    policy = ObservationPolicy(effect=_probe, max_replans=0)
+    probe = _experimental_probe if experimental_actions else _probe
+    policy = ObservationPolicy(effect=probe, max_replans=0)
     indices = iter(range(1, size + 1))
     options = {
         "source": source,
@@ -179,6 +205,10 @@ def collect_group(
         "snapshot": snapshot,
         "retry_environment": retry_environment,
     }
+    if experimental_actions:
+        plan["experimental_actions"] = True
+    if structured_editor:
+        plan["structured_editor"] = True
     storage = (
         tempfile.TemporaryDirectory(prefix="aw-parent-") if snapshot else nullcontext()
     )
@@ -233,7 +263,12 @@ def collect_group(
             continue_after_failure=experiment or snapshot,
             replacement=make if retry_environment else None,
             max_steps=12,
-            codec=JsonActionCodec(normalized=True, verified_only=True),
+            codec=JsonActionCodec(
+                normalized=True,
+                verified_only=True,
+                experimental_actions=experimental_actions,
+                structured_editor=structured_editor,
+            ),
             constrained=True,
             policy=policy,
             allowed_apps=apps,

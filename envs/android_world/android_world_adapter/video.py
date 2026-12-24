@@ -14,6 +14,7 @@
 
 """Emulator video capture, monotonic MP4 timestamps and causal frame selection."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -130,6 +131,8 @@ def retain_frame(history, stamp, image):
 class EmulatorVideo:
     """One reader per episode. Only the latest full RGB frame stays in memory."""
 
+    lossless = False
+
     def __init__(self, directory, port):
         self.directory = Path(directory)
         self.port = port
@@ -139,6 +142,7 @@ class EmulatorVideo:
         self.pixel_changes = []
         self.latest = self.anchor = self.error = None
         self.last_change = self.last_pixel_change = self.origin = None
+        self.editor = self.editor_change = None
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -165,6 +169,15 @@ class EmulatorVideo:
                 raise RuntimeError("No video frames")
             self.check()
 
+    @property
+    def visible_change(self):
+        return self.editor_change if self.editor is not None else self.last_pixel_change
+
+    def same_pixels(self, a, b):
+        if self.editor is None:
+            return np.array_equal(a, b)
+        return np.array_equal(self.editor.render(a), self.editor.render(b))
+
     def _publish(self, now, rgb):
         # Keep all raw changes even when two frames share an encoder timestamp.
         thumb = thumbnail(rgb)
@@ -175,6 +188,10 @@ class EmulatorVideo:
             if self.latest is None or not np.array_equal(self.latest[1], rgb):
                 self.last_pixel_change = now
                 self.pixel_changes.append(now - self.origin)
+                if self.editor is not None and not self.same_pixels(
+                    self.latest[1], rgb
+                ):
+                    self.editor_change = now
             retain_frame(self.history, now, region_image(rgb))
             self.latest = (now, rgb, thumb)
             self.cv.notify_all()
@@ -182,12 +199,22 @@ class EmulatorVideo:
     def _encode_stream(self, mux):
         from av import VideoFrame
 
-        encoder = mux.add_stream("libx264", rate=15)
-        encoder.options = {"preset": "ultrafast", "tune": "zerolatency", "crf": "16"}
+        encoder = mux.add_stream("libx264rgb" if self.lossless else "libx264", rate=15)
+        encoder.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "crf": "0" if self.lossless else "16",
+        }
+        if self.lossless:
+            encoder.pix_fmt = "rgb24"
+            source = hashlib.sha256()
         unit = Fraction(1, 1000000)
         encoder.time_base = encoder.codec_context.time_base = unit
 
         def write(rgb, pts):
+            if self.lossless:
+                source.update(pts.to_bytes(8, "big"))
+                source.update(rgb)
             frame = VideoFrame.from_ndarray(rgb, format="rgb24")
             frame.pts = pts
             frame.time_base = unit
@@ -213,6 +240,8 @@ class EmulatorVideo:
                 if pts > last:
                     write(rgb, pts)
                     last = pts
+                elif self.lossless:
+                    raise RuntimeError("Ambiguous video timestamp")
         except grpc.RpcError:
             if not self.stop.is_set():
                 raise
@@ -223,6 +252,8 @@ class EmulatorVideo:
                 mux.mux(encoder.encode())
         if not self.stop.is_set():
             raise RuntimeError("Video stream ended unexpectedly")
+        if self.lossless:
+            (self.directory / "screen.rgb.sha256").write_bytes(source.digest())
 
     def _run(self):
         try:
@@ -252,6 +283,8 @@ class VideoSession(AndroidWorldSession):
     """Use with sample_trajectory or sample_group and a fresh recording path."""
 
     experimental_recheck = False
+    structured_editor = False
+    interaction = None
     requires_tree_digests = True
     requires_initial_file = False
 
@@ -269,6 +302,7 @@ class VideoSession(AndroidWorldSession):
         self.video = EmulatorVideo(directory, grpc_port)
         self.selection = selection
         self.episode_id = uuid.uuid4().hex
+        self.event_hash = hashlib.sha256()
         self.records = []
         self.fingerprint = fingerprint
         self.initial_fingerprint = None
@@ -327,8 +361,10 @@ class VideoSession(AndroidWorldSession):
             wall_ns=time.time_ns(),
             **data,
         )
-        with (self.video.directory / "events.jsonl").open("a", encoding="utf8") as f:
-            print(json.dumps(event), file=f)
+        line = (json.dumps(event) + "\n").encode()
+        with (self.video.directory / "events.jsonl").open("ab") as f:
+            f.write(line)
+        self.event_hash.update(line)
 
     def capture_state(self, state, begin, phase):
         from google.protobuf.json_format import MessageToDict
@@ -398,11 +434,44 @@ class VideoSession(AndroidWorldSession):
         self.records[-1].update(fields)
         self.log("reply", frame=self.requests - 1, **fields)
 
+    def editor_input(self, state, prompt):
+        from PIL import Image
+
+        view = self.video.editor
+        if view is None:
+            return state.pixels, prompt
+        name = f"{self.requests:02}-raw.png"
+        Image.fromarray(state.pixels).save(self.video.directory / name)
+        payload = view.payload()
+        self.log(
+            "editor_view",
+            frame=self.requests,
+            tree=self.selected["tree"],
+            raw=name,
+            view=payload,
+        )
+        prompt += self.interaction.EDITOR_PREFIX + encode(payload).decode()
+        return view.render(state.pixels), prompt
+
+    def _editor_matches(self, state):
+        if not self.structured_editor:
+            return True
+        view = self.video.editor
+        return self.interaction.EditorView.read(state) == view and (
+            view is None or view.editor.confirmed(self)
+        )
+
     def validate_target(self, expected, state, action):
         from .sampling import StaleObservation
 
-        if not same_context(expected, state):
+        if not self._editor_matches(state) or not same_context(expected, state):
             raise StaleObservation("Window or focus changed")
+        if (
+            self.interaction
+            and not action.terminal
+            and action.type in self.interaction.EXTRA
+        ):
+            self.interaction.validate(expected, state, action, session=self)
         if action.type not in TOUCH:
             return
         original = resolve_click(expected.forest, action.x, action.y)
@@ -420,7 +489,8 @@ class VideoSession(AndroidWorldSession):
 
     def _execute_action(self, action):
         kind = action.action_type
-        if self.requires_initial_file and kind in TOUCH:
+        extra = self.interaction and kind in self.interaction.EXTRA
+        if extra or (self.requires_initial_file and kind in TOUCH):
             from android_world.env import actuation
 
             from .sampling import validate_dispatch_state
@@ -434,6 +504,10 @@ class VideoSession(AndroidWorldSession):
                 action=self._sending,
                 pixel_rechecks=0,
             )
+            if extra:
+                return self.interaction.execute(
+                    self.env.controller, live, self._sending
+                )
             actuation.execute_adb_action(
                 action, live.ui_elements, size, self.env.controller
             )
@@ -515,11 +589,14 @@ class VideoSession(AndroidWorldSession):
             "input_text",
         ) or generic in (
             ("shell", "input", "swipe"),
+            ("shell", "input", "draganddrop"),
+            ("shell", "input", "keycombination"),
             ("shell", "am", "start"),
             ("shell", "input", "keyevent"),
         )
         mutations = sum(c["actuation"] for c in calls)
-        if entry["actuation"] and action.type != "input_text":
+        # Only the legacy evaluation helper sends Enter as a second request.
+        if entry["actuation"] and (self.interaction or action.type != "input_text"):
             budget = {"double_tap": 2, "wait": 0}.get(action.type, 1)
             if mutations >= budget:
                 raise RuntimeError("Unexpected additional ADB actuation")
@@ -528,7 +605,13 @@ class VideoSession(AndroidWorldSession):
             # the validated pixels. This witness is for training admission only.
             with self.video.cv:
                 self.video.check()
-                if not np.array_equal(self.video.latest[1], self._validated.pixels):
+                if not self.video.same_pixels(
+                    self.video.latest[1], self._validated.pixels
+                ) or (
+                    self.video.editor is not None
+                    and self.video.editor_change
+                    > self.video.origin + self.selected["verified"]
+                ):
                     raise RuntimeError("Display changed before ADB handoff")
                 stamp = self.video.last_pixel_change
                 if stamp is not None:
@@ -843,15 +926,15 @@ class VideoSession(AndroidWorldSession):
         with self.video.cv:
             self.video.check()
             if max(
-                self.video.last_change, self.video.last_pixel_change or 0
-            ) > self.video.origin + self.selected["verified"] or not np.array_equal(
-                self.video.latest[1], expected.pixels
-            ):
+                self.video.last_change, self.video.visible_change or 0
+            ) > self.video.origin + self.selected[
+                "verified"
+            ] or not self.video.same_pixels(self.video.latest[1], expected.pixels):
                 raise RuntimeError("Display changed during terminal verification")
 
     def stable_score(self, expected, size):
         """Bracket native grading with fresh observations of the reported state."""
-        from .sampling import _validate, same_observation, same_windows
+        from .sampling import _validate, same_windows
 
         scores = []
         for i in range(2):
@@ -864,7 +947,9 @@ class VideoSession(AndroidWorldSession):
             self.log("native_read", index=i, score=score, tree=self.last_tree)
             if (
                 not same_windows(expected, live)
-                or not same_observation(expected, live)
+                or not self._editor_matches(live)
+                or expected.ui_elements != live.ui_elements
+                or not self.video.same_pixels(expected.pixels, live.pixels)
                 or expected.forest != live.forest
             ):
                 raise RuntimeError("Terminal observation drifted during scoring")
@@ -906,7 +991,17 @@ class VideoSession(AndroidWorldSession):
         deadline = time.monotonic() + budget
         window_sample = None
         window_since = None
+        bound_at = 0.0
         while time.monotonic() < deadline:
+            # Only change the model representation between decisions. Binding a
+            # different field restarts the same quiet interval for the new view.
+            if self.structured_editor:
+                candidate = self.interaction.EditorView.read(self.refresh())
+                with video.cv:
+                    if candidate != video.editor:
+                        video.editor = candidate
+                        video.editor_change = video.latest[0]
+                        bound_at = time.monotonic()
             with video.cv:
                 video.check()
                 ts, rgb, thumb = video.latest
@@ -915,8 +1010,8 @@ class VideoSession(AndroidWorldSession):
                 now = time.monotonic()
                 # A fading scrollbar or late spinner can survive the thumbnail
                 # heuristic. Wait before inference, never rewrite the input.
-                if video.last_pixel_change is not None:
-                    stable_at = video.last_pixel_change + quiet
+                if video.visible_change is not None:
+                    stable_at = max(video.visible_change, bound_at) + quiet
                     if window_since is not None:
                         stable_at = max(
                             stable_at, window_since + self.selection.window_guard
@@ -945,8 +1040,10 @@ class VideoSession(AndroidWorldSession):
             state = self.refresh()
             _validate(state, size)
             # Never bind old controls to a different image or replay input.
-            if not np.array_equal(rgb, state.pixels) or (
-                policy.ready is not None and not policy.ready(state)
+            if (
+                not self._editor_matches(state)
+                or not video.same_pixels(rgb, state.pixels)
+                or (policy.ready is not None and not policy.ready(state))
             ):
                 time.sleep(0.08)
                 continue
@@ -994,8 +1091,10 @@ class VideoSession(AndroidWorldSession):
             time.sleep(0.16)
             latest = self.refresh()
             _validate(latest, size)
-            if not same_controls(state, latest, policy.ready) or not np.array_equal(
-                rgb, latest.pixels
+            if (
+                not self._editor_matches(latest)
+                or not same_controls(state, latest, policy.ready)
+                or not video.same_pixels(rgb, latest.pixels)
             ):
                 continue
             if (
@@ -1005,12 +1104,12 @@ class VideoSession(AndroidWorldSession):
                 continue
             with video.cv:
                 video.check()
-                last_pixels = video.last_pixel_change
+                last_pixels = video.visible_change
                 if video.last_change > ts or (
                     last_pixels is not None and last_pixels > ts
                 ):
                     continue
-                if not np.array_equal(video.latest[1], rgb):
+                if not video.same_pixels(video.latest[1], rgb):
                     continue
                 if target and any(
                     rule.significant(delta(images[-1], img, point(target), rule))

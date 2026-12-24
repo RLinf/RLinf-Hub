@@ -75,8 +75,18 @@ class JsonActionCodec:
     include_history: bool = True
     history_frames: int = 0
     verified_only: bool = False
+    experimental_actions: bool = False
+    structured_editor: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.experimental_actions) is not bool or (
+            self.experimental_actions and not self.verified_only
+        ):
+            raise ValueError("Experimental actions require the restricted codec")
+        if type(self.structured_editor) is not bool or (
+            self.structured_editor and not self.experimental_actions
+        ):
+            raise ValueError("Structured editor requires experimental actions")
         if type(self.history_frames) is not int or self.history_frames < 0:
             raise ValueError("Expected a nonnegative visual history size")
         if self.history_frames and not self.include_history:
@@ -89,6 +99,7 @@ class JsonActionCodec:
             normalized=self.normalized,
             allowed_apps=allowed_apps,
             verified_only=self.verified_only,
+            experimental_actions=self.experimental_actions,
         )
 
     def prompt(
@@ -113,6 +124,16 @@ class JsonActionCodec:
                 "scroll or swipe with direction up, down, left or right. "
                 "input_text with printable ASCII text in the focused field (submits with Enter). "
             )
+        if self.experimental_actions:
+            extra = (
+                "scroll with direction up, down, left or right to reveal content along one scrolling path. "
+                "input_text with text (1-80 ASCII letters, digits, spaces or ._@+-) edits the focused field "
+                "at its selection without pressing Enter. Use input_text with edit instead of text "
+                "to select_all or backspace. Click to focus or confirm. "
+                "gesture with start and end [x,y], duration_ms (100-2000) and hold "
+                "(true for native long-press drag, false for swipe) moves one finger. "
+                "For a question, finish with answer and text (1-512 printable characters). "
+            )
         previous = ""
         if self.include_history:
             actions = json.dumps([action.as_dict() for action in history])
@@ -136,6 +157,13 @@ class JsonActionCodec:
         data = parse_json(text)
         if not isinstance(data, dict):
             raise TypeError("Expected one JSON action object")
+        if self.experimental_actions:
+            from .interaction import EXTRA, check_text
+
+            if data.get("type") == "input_text" and "edit" not in data:
+                check_text(data.get("text"))
+            if data.get("type") in EXTRA:
+                return data
         if self.verified_only and data.get("type") not in VERIFIED_ACTIONS:
             raise ValueError("Unsupported action for verified collection")
         return data
@@ -288,16 +316,22 @@ def _judge(
     for i in range(2 if recorded else 1):
         if i:
             sleep(0.25)
-        raw = (
-            verify(session, transitions)
-            if verify is not None
-            else ("completed" if result.native_score == 1 else "unknown")
-        )
+        if recorded and session.interaction:
+            # Experimental effects have no independent training witnesses.
+            raw = "unsupported"
+        elif verify is not None:
+            raw = verify(session, transitions)
+        else:
+            raw = "completed" if result.native_score == 1 else "unknown"
         if session.failed:
             raise SessionFailure("Verifier encountered a failed session")
         finding = raw if isinstance(raw, Finding) else Finding(raw, "", {})
         outcome = finding.outcome
-        if isinstance(raw, Finding) or getattr(session, "requires_initial_file", False):
+        if (
+            isinstance(raw, Finding)
+            or recorded
+            or getattr(session, "requires_initial_file", False)
+        ):
             outcome = finding.supported_by(
                 session.task.goal, (step.prompt for step in result.steps)
             )
@@ -504,15 +538,19 @@ class _Episode:
         video = self.recording
         frames: deque[tuple[bytes, Action]] = deque(maxlen=codec.history_frames)
         while len(self.steps) < max_steps:
-            self.stage = "observation"
-            png = io.BytesIO()
-            Image.fromarray(state.pixels).save(png, format="PNG")
-            image = png.getvalue()
             self.stage = "adapter"
             history = tuple(step.action for step in self.steps)
             prompt = codec.prompt(
                 goal, size, history, max_steps - len(history), allowed_apps
             )
+            self.stage = "observation"
+            pixels = state.pixels
+            if codec.structured_editor:
+                pixels, prompt = video.editor_input(state, prompt)
+            png = io.BytesIO()
+            Image.fromarray(pixels).save(png, format="PNG")
+            image = png.getvalue()
+            self.stage = "adapter"
             self.steps.append(Decision(state, prompt))
             text = self.request(infer, image, frames)
             self.stage = "adapter"
@@ -521,10 +559,13 @@ class _Episode:
                 size,
                 normalized=codec.normalized,
                 allowed_apps=allowed_apps,
+                experimental_actions=codec.experimental_actions,
             )
             self.record(action=action)
             if video:
                 video.records[-1]["proposed"] = action.as_dict()
+                if action.x is not None:
+                    video.records[-1]["normalized"] = codec.normalized
             before = self.check_freshness(size)
             if before is None:
                 state = self.settle(size)
@@ -532,6 +573,12 @@ class _Episode:
             if video:
                 video.prepare(action, before)
             if action.terminal:
+                if action.type == "answer":
+                    # The native evaluator consumes interaction_cache. Avoid an
+                    # on-screen answer overlay that would change the final frame.
+                    if getattr(self.session.env, "interaction_cache", ""):
+                        raise ValueError("Answer cache already populated")
+                    self.session.env.interaction_cache = action.text
                 return state, action.type
             transition = checked_step(self.session, action, size)
             self.record(transition=transition)
@@ -636,10 +683,24 @@ def sample_trajectory(
     seen = set() if seen_request_ids is None else seen_request_ids
     episode = _Episode(session, policy, seen, expected_start)
     video = episode.recording
+    if video and codec.structured_editor:
+        video.video.lossless = True
     score = termination = None
     try:
         with session:
             _check_options(session, max_steps, scenario, verify, allowed_apps)
+            if codec.experimental_actions:
+                if video is None or not constrained:
+                    raise ValueError(
+                        "Experimental actions require constrained video collection"
+                    )
+                from . import interaction
+
+                video.interaction = interaction
+                video.exclusions.add("experimental_actions")
+                if codec.structured_editor:
+                    video.structured_editor = True
+                    video.exclusions.add("structured_editor")
             state = session.reset(require_fresh=True)
             size = tuple(session.env.logical_screen_size)
             _validate(state, size)

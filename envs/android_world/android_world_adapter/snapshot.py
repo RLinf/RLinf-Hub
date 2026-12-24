@@ -60,6 +60,7 @@ class Attached:
     execute_action = interface.AsyncAndroidEnv.execute_action
 
     def __init__(self, port, grpc_port):
+        self.interaction_cache = ""
         self.port = port
         self.controller = self
         binary = _tool("adb", "platform-tools")

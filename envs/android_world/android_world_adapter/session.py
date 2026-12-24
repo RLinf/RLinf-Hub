@@ -182,7 +182,12 @@ class AndroidWorldSession:
             try:
                 kind = action.action_type
                 index = getattr(action, "index", None)
-                if kind == "input_text" and not action.text:
+                edit = getattr(action, "edit", None)
+                if kind == "gesture" or edit is not None:
+                    adapter = getattr(self, "interaction", None)
+                    if not adapter or (edit is not None and edit not in adapter.EDITS):
+                        raise ValueError("Experimental device action is disabled")
+                if kind == "input_text" and not action.text and edit is None:
                     action_error = "Missing text"
                 elif kind in ("scroll", "swipe") and not action.direction:
                     action_error = "Missing direction"

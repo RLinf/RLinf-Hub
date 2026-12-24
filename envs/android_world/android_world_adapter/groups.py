@@ -18,9 +18,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 from statistics import pvariance
+from uuid import uuid4
 
 from android_world_adapter import AndroidWorldSession
-from android_world_adapter.admission import protocol
+from android_world_adapter.admission import GroupSlot, protocol
 from android_world_adapter.sampling import InferenceBackend
 from android_world_adapter.trajectory import (
     DEFAULT_CODEC,
@@ -33,6 +34,18 @@ from android_world_adapter.trajectory import (
     Verifier,
     sample_trajectory,
 )
+from android_world_adapter.video import VideoSession
+
+
+def _slot(group_id, size, position, original=None):
+    if original is None:
+        return GroupSlot(group_id, size, position)
+    source = original.steps[0].start_source
+    if not source or not source.get("episode_id"):
+        return None
+    return GroupSlot(
+        group_id, size, position, source["episode_id"], original.environment_fault
+    )
 
 
 @dataclass(frozen=True)
@@ -59,7 +72,13 @@ class GroupResult:
         audits = [ep.admission for ep in self.episodes if ep.admission]
         if len({a.cohort for a in audits}) > 1:
             issues.add("mixed_cohort")
+        retries = dict(self.replaced)
+        if len(retries) != len(self.replaced):
+            issues.add("invalid_replacement")
         for slot, original in self.replaced:
+            if not 1 <= slot <= len(self.episodes) or not replaceable(original):
+                issues.add("invalid_replacement")
+                continue
             final = self.episodes[slot - 1]
             if (
                 original.environment_fault == "undispatched_pixel_drift"
@@ -69,6 +88,19 @@ class GroupResult:
                 issues.add("replacement_recipe_mismatch")
         if len({a.episode_id for a in audits}) != len(audits):
             issues.add("duplicate_episode")
+        if not issues:
+            first = audits[0].slot
+            if (
+                not first
+                or not first.group_id
+                or any(
+                    not audit.slot
+                    or audit.slot
+                    != _slot(first.group_id, len(audits), i, retries.get(i))
+                    for i, audit in enumerate(audits, 1)
+                )
+            ):
+                issues.add("unverified_group_plan")
         ids = [
             step.output.request_id
             for ep in self.episodes
@@ -211,10 +243,13 @@ def sample_group(
     start = failure = None
     seen = set()
     replaced = []
+    group_id = uuid4().hex
 
-    def attempt(factory, *args):
+    def attempt(factory, position, original=None):
         try:
-            session = factory(*args)
+            session = factory() if original is None else factory(position)
+            if isinstance(session, VideoSession):
+                session.group_slot = _slot(group_id, group_size, position, original)
         except SESSION_ERRORS as exc:
             return TrajectoryResult(
                 "session_error", scenario, (), detail=f"{type(exc).__name__}: {exc}"
@@ -234,12 +269,12 @@ def sample_group(
         )
 
     for position in range(1, group_size + 1):
-        result = attempt(make_session)
+        result = attempt(make_session, position)
         if start is None and result.steps:
             start = result.steps[0]
         if replacement is not None and replaceable(result):
             replaced.append((position, result))
-            result = attempt(replacement, position)
+            result = attempt(replacement, position, result)
         episodes.append(result)
         if result.status in ("duplicate_response_error", "different_start_error"):
             failure = failure or result.status.removesuffix("_error")

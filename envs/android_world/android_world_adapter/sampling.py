@@ -69,14 +69,24 @@ def action_schema(
     normalized: bool,
     allowed_apps: tuple[str, ...],
     verified_only: bool = False,
+    experimental_actions: bool = False,
 ) -> dict:
     """Constrain JSON syntax and arguments, never the choice of a target."""
 
+    allowed = VERIFIED_ACTIONS
+    text_pattern = "^[ -~]+$"
+    if experimental_actions:
+        from .interaction import EDITS, EXTRA, TEXT
+
+        if not verified_only:
+            raise ValueError("Experimental actions require the restricted codec")
+        allowed += EXTRA
+        text_pattern = TEXT
     choices = []
 
     def add(kinds: tuple[str, ...], **fields: dict) -> None:
         if verified_only:
-            kinds = tuple(kind for kind in kinds if kind in VERIFIED_ACTIONS)
+            kinds = tuple(kind for kind in kinds if kind in allowed)
             if not kinds:
                 return
         properties = {"type": {"type": "string", "enum": list(kinds)}, **fields}
@@ -99,7 +109,23 @@ def action_schema(
     add(_POINT, x=coordinate(size[0]), y=coordinate(size[1]))
     add(_DIRECTION, direction={"type": "string", "enum": list(_DIRECTIONS)})
     add(_SIMPLE + _REPORT)
-    add(("input_text",), text={"type": "string", "pattern": "^[ -~]+$"})
+    add(("input_text",), text={"type": "string", "pattern": text_pattern})
+    if experimental_actions:
+        pair = {
+            "type": "array",
+            "prefixItems": [coordinate(n) for n in size],
+            "minItems": 2,
+            "maxItems": 2,
+        }
+        add(
+            ("gesture",),
+            start=pair,
+            end=pair,
+            duration_ms={"type": "integer", "minimum": 100, "maximum": 2000},
+            hold={"type": "boolean"},
+        )
+        add(("input_text",), edit={"type": "string", "enum": list(EDITS)})
+        add(("answer",), text={"type": "string", "minLength": 1, "maxLength": 512})
     if allowed_apps:
         add(("open_app",), app_name={"type": "string", "enum": list(allowed_apps)})
     return {"anyOf": choices}
@@ -115,19 +141,33 @@ class Action:
     direction: str | None = None
     text: str | None = None
     app_name: str | None = None
+    edit: str | None = None
+    start: tuple[int, int] | None = None
+    end: tuple[int, int] | None = None
+    duration_ms: int | None = None
+    hold: bool | None = None
+
+    @property
+    def action_type(self) -> str:
+        """Native session interface for commands handled by the experimental adapter."""
+        return self.type
 
     @property
     def terminal(self) -> bool:
-        return self.type in _REPORT
+        return self.type in _REPORT or self.type == "answer"
 
     def as_dict(self) -> dict:
         """Return the canonical history representation without unused fields."""
         return {k: v for k, v in asdict(self).items() if v is not None}
 
-    def to_android_world(self) -> JSONAction:
+    def to_android_world(self) -> "JSONAction | Action":
         """Convert a validated device action. Reports never reach the device."""
         if self.terminal:
             raise ValueError("Terminal reports are not device actions")
+        # Keep every argument in the one-shot dispatch permit. AndroidWorld's
+        # JSONAction cannot represent a path or an explicit selection edit.
+        if self.type == "gesture" or self.edit is not None:
+            return self
         fields = self.as_dict()
         return JSONAction(action_type=fields.pop("type"), **fields)
 
@@ -222,6 +262,7 @@ def normalize_action(
     *,
     normalized: bool,
     allowed_apps: tuple[str, ...],
+    experimental_actions: bool = False,
 ) -> Action:
     """Validate a codec's output before it can control Android or stop a run."""
     if isinstance(data, list):
@@ -230,6 +271,50 @@ def normalize_action(
         raise TypeError("Expected one action")
     kind = data.get("type")
     keys = set(data)
+    if experimental_actions:
+        from .interaction import EDITS, check_text
+
+        if kind == "gesture" and keys == {
+            "type",
+            "start",
+            "end",
+            "hold",
+            "duration_ms",
+        }:
+            duration = data["duration_ms"]
+            if (
+                type(duration) is not int
+                or not 100 <= duration <= 2000
+                or type(data["hold"]) is not bool
+            ):
+                raise ValueError("Invalid gesture timing")
+
+            def point(pair):
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("Invalid gesture endpoint")
+                pos = _point(kind, pair, size, normalized)
+                return pos.x, pos.y
+
+            start, end = point(data["start"]), point(data["end"])
+            if start == end:
+                raise ValueError("Use click or long_press for a stationary gesture")
+            return Action(
+                kind, start=start, end=end, duration_ms=duration, hold=data["hold"]
+            )
+        if kind == "answer" and keys == {"type", "text"}:
+            text = data["text"]
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text) > 512
+                or not text.isprintable()
+            ):
+                raise ValueError("Invalid answer")
+            return Action(kind, text=text)
+        if kind == "input_text":
+            if keys == {"type", "edit"} and data["edit"] in EDITS:
+                return Action(kind, edit=data["edit"])
+            check_text(data.get("text"))
     if kind in _POINT and keys == {"type", "x", "y"}:
         return _point(kind, [data["x"], data["y"]], size, normalized)
     if kind in _SIMPLE + _REPORT and keys == {"type"}:
@@ -418,7 +503,11 @@ def validate_dispatch_state(
             return state, check
         if state.ui_elements != expected.ui_elements:
             raise ControlMismatch("Observation changed during inference: controls")
-        same_pixels = np.array_equal(state.pixels, expected.pixels)
+        same_pixels = (
+            session.video.same_pixels(state.pixels, expected.pixels)
+            if getattr(session, "structured_editor", False)
+            else np.array_equal(state.pixels, expected.pixels)
+        )
         if same_pixels and (not check or matched):
             return state, check
         matched = same_pixels

@@ -31,10 +31,12 @@ from android_world_adapter.admission import (
     input_record,
     protocol,
 )
+from android_world_adapter.grading import Finding
 from android_world_adapter.groups import GroupResult, sample_group
 from android_world_adapter.observations import read_events
 from android_world_adapter.sampling import Action, ModelOutput, StaleObservation
 from android_world_adapter.trajectory import (
+    JsonActionCodec,
     ObservationPolicy,
     TrajectoryResult,
     sample_trajectory,
@@ -175,6 +177,62 @@ def traced_episode(s, *replies, **options):
     )
 
 
+def verify_switch(s, _):
+    enabled = bool(s.env.wifi)
+    return Finding(
+        "completed" if enabled else "miss", s.task.goal, {"enabled": enabled}
+    )
+
+
+def test_raw_reply_must_support_the_recorded_action(tmp_path):
+    class Mismatched(JsonActionCodec):
+        def parse(self, text):
+            return {"type": "completed"}
+
+    result = traced_episode(
+        session(tmp_path / "changed"),
+        UNAVAILABLE,
+        codec=Mismatched(),
+        verify=verify_switch,
+    )
+    assert result.reward is None and "unverified_action" in result.detail
+
+
+@pytest.mark.parametrize("foreign", [True, False])
+def test_history_must_be_the_actual_suffix(tmp_path, foreign):
+    s = session(tmp_path / "history")
+    request = s.request_frame
+
+    def attach(png, prompt, frames):
+        if frames and foreign:
+            frames[0] = (frames[0][0], Action("navigate_home"))
+        request(png, prompt, frames)
+
+    class Backend:
+        def __call__(self, image, prompt):
+            return output(image, prompt, CLICK, 1)
+
+        def infer_with_history(self, image, prompt, frames):
+            reply = output(image, prompt, DONE, 2)
+            reply.training_trace["input_sha256"] = digest(
+                encode(input_record(image, prompt, frames))
+            )
+            return reply
+
+    s.request_frame = attach
+    result = sample_trajectory(
+        s,
+        Backend(),
+        max_steps=2,
+        codec=JsonActionCodec(history_frames=1),
+        policy=ObservationPolicy(effect=lambda *_: Effect("changed", "stable")),
+        verify=verify_switch,
+    )
+    assert result.trainable is not foreign, result.detail
+    if foreign:
+        assert "unverified_action" in result.detail and result.reward is None
+
+
 def test_export_complete_group_only(tmp_path):
     seq = count()
     reads = iter(
@@ -192,7 +250,7 @@ def test_export_complete_group_only(tmp_path):
         group_size=2,
         max_steps=2,
         policy=ObservationPolicy(effect=lambda *_: next(reads)),
-        verify=lambda s, _: "completed" if s.env.wifi else "miss",
+        verify=verify_switch,
     )
     assert group.trainable, (group.exclusions, [e.detail for e in group.episodes])
     assert [e.reward for e in group.episodes] == [1, 0]
@@ -207,6 +265,14 @@ def test_export_complete_group_only(tmp_path):
     files = manifest["files"]
     post = record["post"]
     assert check_evidence(events, record, 0, files)
+    # The journal and record can agree on a command that does not match the action.
+    forged = dict(
+        record, calls=[dict(c, call_sha256="0" * 64) for c in record["calls"]]
+    )
+    altered = [
+        dict(e, call_sha256="0" * 64) if e["event"] == "adb" else e for e in events
+    ]
+    assert not check_evidence(altered, forged, 0, files)
     # A different PTS in the same recording is still the wrong observation.
     assert record["selected"]["pts"] != post["pts"]
     for source, other in ((record["selected"], post), (post, record["selected"])):
@@ -227,6 +293,16 @@ def test_export_complete_group_only(tmp_path):
     assert not check_evidence(events + [tree], record, 0, files)
     early = [dict(e, t=0) if e["event"] == "effect_read" else e for e in events]
     assert not check_evidence(early, record, 0, files)
+    # Earlier attempts cannot substitute for either of the final two reads.
+    reads = [e for e in events if e["event"] == "effect_read"]
+    first, last = reads[-2:]
+    for invalid in (
+        dict(first, tree=last["tree"]),
+        dict(first, evidence="wrong"),
+        dict(first, t=post["verified"] + 1),
+    ):
+        altered = [invalid if e is first else e for e in events]
+        assert not check_evidence(altered, record, 0, files)
     late = [
         dict(e, t=post["verified"] + 1) if e["event"] == "receipt" else e
         for e in events
@@ -277,6 +353,8 @@ def test_export_complete_group_only(tmp_path):
         ("text_sha256", "wrong"),
         ("output_ids", []),
         ("input_ids", [True]),
+        ("processor_ids", [98]),
+        ("processor_ids", [99.0]),
         ("loss_mask", [0, 0]),
         ("logprobs", [-1]),
         ("logprobs", [float("nan"), -1]),
@@ -417,7 +495,7 @@ def test_held_frame_needs_two_live_no_effect_witnesses(tmp_path):
         s,
         lambda *_: ModelOutput(next(replies)),
         max_steps=2,
-        verify=lambda *_: "miss",
+        verify=verify_switch,
         policy=ObservationPolicy(effect=no_change),
     )
     assert result.status == "scored" and result.reward == 0
@@ -440,7 +518,7 @@ def test_click_with_unchanged_state_requires_evidence(tmp_path):
     result = traced_episode(
         s,
         CLICK,
-        verify=lambda *_: "miss",
+        verify=verify_switch,
         policy=ObservationPolicy(
             effect=lambda *_: Effect("no_effect", "verified disabled")
         ),
@@ -460,7 +538,7 @@ def test_unknown_effect_cannot_trigger_followup(tmp_path):
         s,
         lambda *_: ModelOutput(CLICK),
         max_steps=3,
-        verify=lambda *_: "miss",
+        verify=verify_switch,
         policy=ObservationPolicy(effect=fail),
     )
     assert result.status == "settle_error" and result.reward is None
@@ -501,7 +579,7 @@ def test_only_evidence_backed_clean_samples_can_train(tmp_path, flag):
             original(kind, **fields)
 
         s.log = tamper
-    result = traced_episode(s, DONE, verify=lambda *_: "miss")
+    result = traced_episode(s, DONE, verify=verify_switch)
     assert not result.trainable
     if flag == "rewritten_reply":
         assert result.status == "audit_error" and result.reward is None
@@ -529,7 +607,7 @@ def test_new_window_guard_applies_before_publishing_to_model(tmp_path):
     result = traced_episode(
         s,
         CLICK,
-        verify=lambda *_: "completed",
+        verify=verify_switch,
         policy=ObservationPolicy(effect=lambda *_: Effect("changed", "device")),
     )
     events = read_events(s.video.directory)
@@ -575,7 +653,7 @@ def test_capture_must_survive_until_sealing(tmp_path, change):
         log(kind, **fields)
 
     s.log = corrupt
-    result = traced_episode(s, DONE, verify=lambda *_: "miss")
+    result = traced_episode(s, DONE, verify=verify_switch)
     assert result.status == "audit_error" and result.label == "unverified_evidence"
     assert result.reward is None and not result.trainable
     assert "incomplete_evidence" in result.detail
@@ -657,7 +735,7 @@ def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_poli
         group_size=2,
         max_steps=1,
         scenario="unavailable",
-        verify=lambda *_: "blocked",
+        verify=lambda s, _: Finding("blocked", s.task.goal, {"reachable": False}),
         replacement=make,
         policy=ObservationPolicy(pixel_rechecks=0, max_replans=0),
     )
@@ -685,7 +763,7 @@ def test_export_eight_only_with_full_replacement_evidence(tmp_path):
         group_size=8,
         max_steps=2,
         policy=ObservationPolicy(effect=lambda *_: Effect("changed", "stable")),
-        verify=lambda s, _: "completed" if s.env.wifi else "miss",
+        verify=verify_switch,
     )
     assert [(i, ep.environment_fault) for i, ep in group.replaced] == [
         (2, "start_drift")
@@ -696,6 +774,23 @@ def test_export_eight_only_with_full_replacement_evidence(tmp_path):
     members = json.loads((tmp_path / "export.json").read_text())["members"]
     assert len(members) == 8
     assert members[1]["manifest"] == str(tmp_path / "2-retry/episode.json")
+    first, second, *rest = group.episodes
+    assert (
+        second.admission.slot.replaces
+        == group.replaced[0][1].steps[0].start_source["episode_id"]
+    )
+    foreign = replace(first.admission.slot, group_id="another")
+    mixed = replace(first, admission=replace(first.admission, slot=foreign))
+    for edited in (
+        replace(group, requested_size=2, episodes=(first, second)),
+        replace(group, episodes=(second, first, *rest)),
+        replace(group, episodes=(mixed, second, *rest)),
+        replace(group, replaced=()),
+    ):
+        assert not edited.trainable
+        with pytest.raises(ValueError, match="unverified_group_plan"):
+            export_group(edited, tmp_path / "edited.json")
+        assert not (tmp_path / "edited.json").exists()
     (tmp_path / "2-retry/initial.json").write_bytes(b"tampered")
     with pytest.raises(ValueError):
         export_group(group, tmp_path / "tampered.json")

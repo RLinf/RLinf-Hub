@@ -15,6 +15,7 @@
 
 """Index an episode once and bind observations to their original captures."""
 
+import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -136,6 +137,30 @@ class Evidence:
             for path, e in self.trees.items()
         )
 
+    def captured_between(self, tree, start, stop):
+        """The complete read belongs inside this interval, including its endpoints."""
+        capture = self.trees[tree]
+        return start <= capture["begin"] <= capture["end"] <= stop
+
+    def confirms_effect(self, index, post, effect, start):
+        """The two final probes must follow their respective post-action reads."""
+        reads = self.probes[index, "effect_read"][-2:]
+        if [e["tree"] for e in reads] != [post["first_tree"], post["tree"]]:
+            return False
+        for read in reads:
+            if not self.captured_between(read["tree"], start, read["t"]) or effect != {
+                "verdict": read["verdict"],
+                "evidence": read["evidence"],
+            }:
+                return False
+            start = read["t"]
+        return start <= post["verified"]
+
+    def probe(self, index, kind, tree):
+        """Device proofs require one unambiguous event per capture, even on retries."""
+        (event,) = [e for e in self.probes[index, kind] if e["tree"] == tree]
+        return event
+
     def confirms(self, selection, files, root):
         first, last = selection["first_tree"], selection["tree"]
         event = self.selections.get(last)
@@ -146,8 +171,11 @@ class Evidence:
             or not all(path in files and path in self.trees for path in (first, last))
         ):
             return False
-        a, b = self.trees[first], self.trees[last]
-        if not a["end"] <= b["begin"] <= b["end"] <= event["verified"] <= event["t"]:
+        a = self.trees[first]
+        if not (
+            self.captured_between(last, a["end"], event["verified"])
+            and event["verified"] <= event["t"]
+        ):
             return False
         if "sha256" in a or files[first] == files[last]:
             return True
@@ -159,3 +187,92 @@ class Evidence:
 
 def indexed(events):
     return events if isinstance(events, Evidence) else Evidence(events)
+
+
+def _packets(path):
+    """The recorder emits one packet per frame in display order without B frames."""
+    import av
+
+    last = -1
+    count = 0
+    with av.open(str(path)) as video:
+        (stream,) = video.streams.video
+        stream.thread_count = 1
+        for packet in video.demux(stream):
+            if not packet.size:
+                continue
+            stamp = round(packet.pts * packet.time_base * 1_000_000)
+            if stamp <= last or packet.is_corrupt:
+                raise ValueError("Invalid video packet")
+            last = stamp
+            count += 1
+            yield stamp, packet
+        if not count or (stream.frames and count != stream.frames):
+            raise ValueError("Incomplete recording")
+
+
+def decoded_frames(path, *, lossless):
+    """Verify decoded samples and the recording-side digest before returning."""
+    source = hashlib.sha256()
+    for stamp, packet in _packets(path):
+        (frame,) = packet.decode()
+        if frame.is_corrupt or frame.pts != packet.pts:
+            raise ValueError("Invalid video frame")
+        rgb = None
+        if lossless:
+            rgb = frame.to_ndarray(format="rgb24")
+            source.update(stamp.to_bytes(8, "big"))
+            source.update(rgb)
+        yield stamp, rgb
+    if lossless and source.digest() != (path.parent / "screen.rgb.sha256").read_bytes():
+        raise ValueError("Recording disagrees with source pixels")
+
+
+def recording_covers(
+    path, events, records=(), lossless=False, *, editor=False, changes=None
+):
+    """Match selected frames and optionally append lossless change times for replay."""
+    import av
+    import numpy as np
+    from PIL import Image
+
+    required = {int(e["pts"] * 1_000_000) for e in events if e["event"] == "selected"}
+    if not required:
+        return False
+    images = {}
+    try:
+        if editor:
+            # The editor audit decodes this stream once with its own pixel projection.
+            return not required.difference(stamp for stamp, _ in _packets(path))
+        if lossless:
+            for i, record in enumerate(records):
+                images.setdefault(int(record["selected"]["pts"] * 1e6), []).append(
+                    f"{i:02}.png"
+                )
+                if post := record.get("post"):
+                    images.setdefault(int(post["pts"] * 1e6), []).append(post["image"])
+        previous = None
+        for stamp, rgb in decoded_frames(path, lossless=lossless):
+            if lossless and changes is not None:
+                if previous is not None and not np.array_equal(previous, rgb):
+                    changes.append(stamp / 1e6)
+                previous = rgb
+            required.discard(stamp)
+            for name in images.pop(stamp, ()):
+                with Image.open(path.parent / name) as im:
+                    if (
+                        im.mode != "RGB"
+                        or im.size != rgb.shape[1::-1]
+                        or im.tobytes() != rgb.tobytes()
+                    ):
+                        return False
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        LookupError,
+        OverflowError,
+        av.error.FFmpegError,
+    ):
+        return False
+    return not required and not images

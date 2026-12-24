@@ -107,6 +107,30 @@ Cold-start sampling requires an independent task verifier. Truthful completion a
 
 Keep the task, initial state and decoding policy fixed within each GRPO group. Groups with uncertain episodes or uniform rewards cannot be exported. By default, `SGLangBackend` ignores unsolicited training traces. Use `SGLangBackend(trace_recipe=...)` with matching server-side hooks to verify generated token IDs and log probabilities.
 
+### Local Transformers worker
+
+Run Qwen3-Omni-30B-A3B-Instruct on one BF16 device under Linux. The S5000 test used PyTorch and torch_musa 2.11.0.post1, Transformers 5.5.4, XGrammar 0.1.29 and SDPA. Use a compatible accelerator image with Accelerate, Pillow and the AndroidWorld dependencies above. Set `MODEL` to the read-only checkpoint directory and `MANIFEST` to a trusted JSON object mapping every checkpoint filename to its SHA-256 digest. Set `DEVICE` to the assigned PyTorch device and `RECEIPTS` to a new private directory on shared local storage. Start one worker per directory from the repository root.
+
+```bash
+export PYTHONPATH="$PWD/envs/android_world:${PYTHONPATH:-}"
+python -m android_world_adapter.thinker_worker "$MODEL" "$MANIFEST" "$RECEIPTS" --device "$DEVICE"
+```
+
+Wait for `recipe.json` and `worker.sock`. Check the recipe against the planned run, mount the directory read-only for the sampler and pass this backend to `collect_group`.
+
+```python
+import json
+import os
+from pathlib import Path
+from android_world_adapter.local_inference import LocalBackend
+
+root = Path(os.environ["RECEIPTS"])
+backend = LocalBackend(root, json.loads((root / "recipe.json").read_bytes()))
+```
+
+The worker records the processor IDs, generated IDs through EOS and behavior log probabilities after grammar constraints, temperature and top-p. The client checks each response against a separate worker record before dispatch. Keep the records with the episodes. Only `export_group` can publish an eligible group. This check covers collection and export. RLinf optimizer replay remains untested.
+
+
 ### Conditional Wi-Fi and app task
 
 Use a fresh `env` on a dedicated single-user Android 13 AOSP emulator and the imports and `backend` above. All scenarios start with Wi-Fi off. `available` requires an enabled, launchable app. `recoverable` also starts in Display settings. `unavailable` requires an absent or disabled app with no launcher activity. Set up the device beforehand. The fixture never installs, removes, enables or disables apps.
@@ -198,11 +222,29 @@ The command checks the saved hashes and controls, then prints `matched`, `semant
 
 By default, a mismatch, an unscored episode or a repeated response ID (when supplied) leaves the variance `None` and stops sampling. If device startup times out, `group.episodes` retains earlier attempts and an unscored `session_error` with no steps. The factory must clean up any resources it acquired before failing. Replacement is disabled by default. Compare the starting state across arms separately.
 
-`collect_group` uses `JsonActionCodec(verified_only=True)` for cold starts and snapshot restores. It excludes `double_tap`, `scroll`, `swipe`, `keyboard_enter` and `input_text` from the prompt and schema and rejects them before dispatch. A `wait` sends no input. The screen may change during the wait, but two fresh observations must agree before the next decision.
+By default, `collect_group` uses `JsonActionCodec(verified_only=True)` for cold starts and snapshot restores. It excludes `double_tap`, `scroll`, `swipe`, `keyboard_enter` and `input_text` from the prompt and schema and rejects them before dispatch. A `wait` sends no input. The screen may change during the wait, but two fresh observations must agree before the next decision.
 
 Immediately before a click or long press, the collector checks the latest device reading against the validated screen and target. A mismatch stops the episode without sending the input or retrying. Cold-start and snapshot sessions reject double taps because the first tap can change the target of the second.
 
 For a fixed experiment, pass `experiment=True` to `android_world_adapter.collect.collect_group`. This sets `continue_after_failure=True` on `sample_group`. Sampling continues through all planned slots without retries by default. If startup fails, the first available initial observation becomes the baseline. Any unscored slot still blocks group export and leaves variance at `None`. Check `experiment.json` for the ordered results, including startup errors, and `group.trainable` before export.
+
+On a disposable emulator, set `experiment=True, experimental_actions=True` to try the actions below. The model observes the screen after each step and decides separately whether to confirm.
+
+| Action | Behavior and limits |
+| --- | --- |
+| `{"type":"scroll","direction":"down"}` | Reveal content in the requested direction (`up`, `down`, `left` or `right`). Swipe once inside the innermost pane of a single scroll path. Stop on sibling panes. Check that at least two distinct labels move in the expected direction. |
+| `{"type":"input_text","text":"Alex 42"}` | Insert at the cursor or replace the selection in the sole focused non-password field. Never clear the field or press Enter automatically. Accept 1 to 80 ASCII letters, digits, spaces and `._@+-`. Derive the expected value and cursor position from the original selection. |
+| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | Swipe one finger along a straight line for 100 to 2000 ms using the same units as a tap. Set `hold=true` to long-press before dragging. Check label motion after a swipe. A drag needs a distinct label moving from the start to the end and a stationary reference. |
+| `{"type":"input_text","edit":"select_all"}` | Select all for replacement by the next input. Use `backspace` to remove the selection or the preceding character. Supply exactly one of `text` and `edit`. |
+| `{"type":"answer","text":"Friday"}` | End the episode with 1 to 512 printable Unicode characters. Pass the answer to the AndroidWorld evaluator without sending device input. |
+
+Combine scrolling and tapping to locate an entry, or tapping and typing to fill a draft. Use test data only. Text appears in recordings and traces. Before typing, check native Android View focus and selection. Two fresh reads must agree on the full field value, cursor and native selection. A placeholder is never treated as entered text. Field verification does not waive video stability checks. A blinking cursor may still prevent frame selection. The entire experiment is diagnostic, with no training reward or export even if the model only chose existing actions. Default training admission stays unchanged.
+
+To compare observations, also set `structured_editor=True` in `collect_group`. This option defaults to off and requires both experimental flags above. For a uniquely focused, non-password field, the backend sees a black rectangle and a JSON record with its pixel bounds, text, selection, hint and description. The collector checks the native selection and compares pixels outside the rectangle exactly. An overlapping window blocks this view. Without an eligible field, the collector uses the full image.
+
+`NN.png` and `NN.txt` contain the actual request. `NN-raw.png` preserves the selected frame for each structured view. Structured experiments use lossless RGB recording with `libx264rgb`. The recorder hashes each timestamp and frame before encoding. Keep `screen.rgb.sha256` with the MP4. Allow extra disk space for these recordings.
+
+At sealing, the editor audit reconstructs the field from saved trees, checks native selections and edit receipts, and compares the pixels outside the field in every recorded frame through dispatch or the final evaluation. To repeat this check offline, call `android_world_adapter.editor_audit.replay_editor(directory)` with a sealed episode directory as a `Path`. An empty tuple means the editor evidence passed. An older lossy recording cannot establish pixel equality over the interval. Visual details inside the field and changes between device reads can go unobserved. The original display, generation and grading checks still apply. All experimental trajectories stay excluded from training.
 
 Add `regional_recheck=True` only in experiment mode to test an undispatched single tap. The collector checks the active tree, touch history and video for changes. A passive label in a separate system window may change. A thin strip along a scrollable ancestor must return to its original pixels. Two fresh device reads must agree with the live stream. A tap accepted through this recheck excludes the episode and its group from training.
 
@@ -221,9 +263,15 @@ To inspect archived normalized JSON taps, run `python -m android_world_adapter.r
 from android_world_adapter.collect import collect_group
 
 group = collect_group(
-    name, backend, source=source, folder=folder,
-    console_port=5556, grpc_port=8556, size=8,
-    snapshot=True, retry_environment=False,
+    name,
+    backend,
+    source=source,
+    folder=folder,
+    console_port=5556,
+    grpc_port=8556,
+    size=8,
+    snapshot=True,
+    retry_environment=False,
 )
 ```
 
@@ -236,6 +284,23 @@ Only `retry_environment=True` allows one replacement per slot. A retry starts a 
 Before replacing an episode for pixel drift, the collector checks every response, including the last one. The original and replacement must use the same policy, tokenizer, template, processor and decoding settings throughout. A changed initialization fingerprint, cleanup failure or invalid request ID blocks group export.
 
 In `experiment.json`, `replaced` retains originals and `slots` names final directories such as `2-retry`. Compare scored, zero-reward and eligible counts across initial, replacement and final attempts in `selection`. Unknown rewards preclude an unbiasedness claim. Check `group.trainable` and use `export_group`. An unresolved replacement blocks export.
+
+### Run groups in parallel
+
+Check the worker assignments from the repository root. Use an output directory that does not exist yet. This command starts no emulator or model.
+
+```bash
+python envs/android_world/run_groups.py --worker left --worker right \
+  --group alpha --group beta --output group-check -- \
+  python -c 'import sys; print(sys.argv[1:])'
+cat group-check/0001/launcher.log group-check/0002/launcher.log
+```
+
+The logs should pair `left` with `alpha` and `right` with `beta`. Each line ends with the absolute path to the group directory.
+
+For collection, replace the command after `--` with your launcher. It receives the worker ID, the `--group` value and the absolute path to the group directory as three final arguments. Give each worker a private emulator, isolated ports and its own inference endpoint. Each worker runs one whole group at a time. Snapshot branches and retries stay serial within the group.
+
+`plan.json` records the round-robin assignment before launch. A nonzero launcher exit leaves `launcher.log` and `exit-code` in the group directory. The remaining groups still run and the scheduler returns a nonzero exit code. Check `group.trainable` separately for each group.
 
 ## Temporary single-step VLM check
 
@@ -305,8 +370,12 @@ from android_world_adapter.video import VideoSession
 
 session = VideoSession(env, task, directory=episode_dir, grpc_port=grpc_port)
 result = sample_trajectory(
-    session, backend, max_steps=12, allowed_apps=("settings",),
-    scenario=task.sampling_scenario, verify=verify_wifi_app,
+    session,
+    backend,
+    max_steps=12,
+    allowed_apps=("settings",),
+    scenario=task.sampling_scenario,
+    verify=verify_wifi_app,
 )
 ```
 

@@ -107,6 +107,30 @@ print(result.status, result.termination, result.outcome, result.reward)
 
 GRPO 组内须固定任务、初始状态和解码策略。含未判定轨迹或奖励无差异的组不能导出。`SGLangBackend` 默认忽略服务端主动附带的训练记录。要核对模型生成的词元 ID 和对数概率，请使用 `SGLangBackend(trace_recipe=...)` 并部署配套的服务端追踪钩子。
 
+### 同机 Transformers 推理
+
+在 Linux 上用一张支持 BF16 的卡运行 Qwen3-Omni-30B-A3B-Instruct。S5000 实测使用 PyTorch 和 torch_musa 2.11.0.post1、Transformers 5.5.4、XGrammar 0.1.29 和 SDPA。镜像还需安装兼容的 Accelerate、Pillow 和前文的 AndroidWorld 依赖。将 `MODEL` 设为只读权重目录，`MANIFEST` 指向可信的 JSON 文件，键为目录中的每个文件名，值为对应的 SHA-256 摘要。`DEVICE` 指定分配到的 PyTorch 设备，`RECEIPTS` 指向尚未创建的本机私有目录。每个进程独占一个目录，在仓库根目录启动。
+
+```bash
+export PYTHONPATH="$PWD/envs/android_world:${PYTHONPATH:-}"
+python -m android_world_adapter.thinker_worker "$MODEL" "$MANIFEST" "$RECEIPTS" --device "$DEVICE"
+```
+
+等待 `recipe.json` 和 `worker.sock` 出现。先核对推理配置与实验计划是否一致，再将该目录只读挂载给采集器，将下列后端传给 `collect_group`。
+
+```python
+import json
+import os
+from pathlib import Path
+from android_world_adapter.local_inference import LocalBackend
+
+root = Path(os.environ["RECEIPTS"])
+backend = LocalBackend(root, json.loads((root / "recipe.json").read_bytes()))
+```
+
+生成端记录处理器输入 ID、含 EOS 的输出 ID，以及经过语法约束、温度和 top-p 筛选的逐词元行为对数概率。采集器在派发前将响应与生成端单独保存的记录交叉核对。保留对应轨迹和凭据，只用 `export_group` 导出合格组。验证范围为采集和导出，尚未测试 RLinf 优化器回放。
+
+
 ### 条件任务：Wi-Fi 与前台应用
 
 沿用上面的导入和 `backend`，在专用的单用户 Android 13 AOSP 模拟器上新建 `env`。三个场景开始时均关闭 Wi-Fi。`available` 要求目标应用已启用且可启动，`recoverable` 还会从显示设置子页开始。`unavailable` 要求应用未安装或已禁用，且系统找不到启动入口。请预先配置设备，任务不会安装、卸载、启用或禁用应用。
@@ -198,11 +222,29 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 
 默认情况下，起点不一致、轨迹无法判分或后端提供的回复 ID 重复，都会终止该组，方差为 `None`。如果设备启动超时，`group.episodes` 会保留之前的轨迹，并记录一条无步骤、无奖励的 `session_error`。创建会话失败时，`make_session` 负责释放已申请的资源。默认不补采。不同策略之间的初始状态需要另外核对。
 
-冷启动和快照恢复时，`collect_group` 都使用 `JsonActionCodec(verified_only=True)`。采集器从提示词和输出格式中移除 `double_tap`、`scroll`、`swipe`、`keyboard_enter` 和 `input_text`，并在派发前拒绝这些动作。`wait` 不发送设备输入。等待期间页面可以变化，连续两次新观测一致后才能继续决策。
+默认情况下，冷启动和快照恢复时，`collect_group` 都使用 `JsonActionCodec(verified_only=True)`。采集器从提示词和输出格式中移除 `double_tap`、`scroll`、`swipe`、`keyboard_enter` 和 `input_text`，并在派发前拒绝这些动作。`wait` 不发送设备输入。等待期间页面可以变化，连续两次新观测一致后才能继续决策。
 
 点击或长按前，采集器用设备的最新读数复核已验证的画面和目标。若两次读数不一致，采集器立即结束该条轨迹，不发送输入，也不补采。双击的第一下可能改变第二下的目标，因此冷启动和快照会话都拒绝双击。
 
 按预定位置采集实验数据时，给 `android_world_adapter.collect.collect_group` 传入 `experiment=True`。它会给 `sample_group` 设置 `continue_after_failure=True`。单条轨迹隔离后继续采集剩余位置，默认不重试。如果启动失败，首次取得的初始观测作为后续比对基准。任一位置无法判分，整组仍不可导出，方差为 `None`。按位置查看 `experiment.json` 中的结果和启动错误，导出前检查 `group.trainable`。
+
+在一次性模拟器上设置 `experiment=True, experimental_actions=True`，可以试用下列动作。模型仍需逐步观察画面，再决定是否点击确认。
+
+| 动作 | 用途和限制 |
+| --- | --- |
+| `{"type":"scroll","direction":"down"}` | 方向指要查看的内容，可选 `up`、`down`、`left`、`right`。在唯一滚动路径的最内层滑动一次。存在多个并列区域时停止。检查至少两个可辨认的文本标记是否同向移动。 |
+| `{"type":"input_text","text":"Alex 42"}` | 在唯一聚焦的非密码框内插入文字或替换选区，不清空、不按回车。仅支持 1 至 80 个 ASCII 字母、数字、空格和 `._@+-`。按原文与选区推导输入后的完整字段值和光标位置。 |
+| `{"type":"gesture","start":[500,760],"end":[500,425],"duration_ms":450,"hold":false}` | 坐标单位与点击一致。沿直线单指滑动 100 至 2000 毫秒。设置 `hold=true` 先长按再拖动。滑动后检查标记位移。拖动须有可区分的标记从起点移至终点，且有静止参照。 |
+| `{"type":"input_text","edit":"select_all"}` | 在同一输入框全选，下一步输入可替换选区。用 `backspace` 删除选区或光标前一个字符。`edit` 和 `text` 只选其一。 |
+| `{"type":"answer","text":"星期五"}` | 用 1 至 512 个可打印字符回答问题，支持中文。将答案交给 AndroidWorld 终局评估器，结束本条轨迹，不向设备发送输入。 |
+
+例如，查找条目可以组合滚动和点击，填写草稿可以组合点击和输入。输入内容会写入本地录像和轨迹，只使用测试数据。输入前核对 Android 原生视图的焦点和选区。输入后连续两次核对控件树中的完整字段值、光标位置及原生视图的选区。占位提示不充当正文。字段验证通过后仍须满足视频稳定性要求，光标闪烁也可能阻止选帧。实验仅用于诊断。即使整组只用了旧动作，也不给训练奖励，不允许导出。默认训练准入条件保持不变。
+
+对照观测表示时，可在 `collect_group` 中另设 `structured_editor=True`。此开关默认关闭，依赖上述两个实验开关。采集器对唯一聚焦的非密码输入框核对原生选区，将框内画面置黑，在提示中附上像素边界、正文、选区、提示文字和描述组成的 JSON。框外画面逐像素核对。其他窗口遮挡输入框时阻止使用该表示。没有符合条件的字段时沿用全图。
+
+`NN.png` 和 `NN.txt` 保存实际请求。每次使用结构化表示时，另存选中帧的原图 `NN-raw.png`。结构化实验使用 `libx264rgb` 录制无损 RGB 视频。录制器对编码前的时间戳和逐帧像素计算摘要。请将 `screen.rgb.sha256` 与 MP4 一起保存，并为无损录像预留额外磁盘空间。
+
+封存时，输入框审计从控件树重建字段，核对原生选区和编辑回执，逐帧比较从选帧到派发或终局评估的框外画面。离线复核时，将已封存轨迹目录的 `Path` 传给 `android_world_adapter.editor_audit.replay_editor(directory)`。返回空元组只表示输入框证据通过。旧有损录像无法证明这段时间内像素一致。框内视觉细节与设备两次读取之间的变化仍可能遗漏。原始画面、推理凭据和评分检查全部保留，所有实验轨迹继续禁止入训。
 
 实验模式下可另设 `regional_recheck=True`，复查尚未派发的单次点击。采集器核对活动窗口的控件树、点击历史和视频。独立系统窗口内的非交互标签可以变化，滚动容器边缘的窄条必须恢复原貌。设备连续两次新读数须与实时视频一致。只要采集器通过区域复查放行过一次点击，该轨迹和整组都不得用于训练。
 
@@ -221,9 +263,15 @@ PYTHONPATH=envs/android_world python -m android_world_adapter.replay_start "$REF
 from android_world_adapter.collect import collect_group
 
 group = collect_group(
-    name, backend, source=source, folder=folder,
-    console_port=5556, grpc_port=8556, size=8,
-    snapshot=True, retry_environment=False,
+    name,
+    backend,
+    source=source,
+    folder=folder,
+    console_port=5556,
+    grpc_port=8556,
+    size=8,
+    snapshot=True,
+    retry_environment=False,
 )
 ```
 
@@ -236,6 +284,23 @@ group = collect_group(
 因像素偏差补采前，采集器会核对包括最后一轮在内的所有回复。首采与补采各轮的策略、分词器、模板、预处理器和解码设置必须一致。初始化指纹变化、清理失败或请求 ID 无效都会阻止整组导出。
 
 `experiment.json` 的 `replaced` 保留被替换的首次尝试，`slots` 按位置指向最终目录（如 `2-retry`）。`selection` 分开报告首次、补采和最终样本的判分、零分和准入数量。未知轨迹没有反事实奖励，不能据此宣称无偏。用 `group.trainable` 和 `export_group` 检查最终整组，替换仍失败时禁止导出。
+
+### 组间并行采样
+
+在仓库根目录运行以下命令，检查分组结果。请指定一个尚不存在的输出目录。此检查无需启动模拟器或模型。
+
+```bash
+python envs/android_world/run_groups.py --worker left --worker right \
+  --group alpha --group beta --output group-check -- \
+  python -c 'import sys; print(sys.argv[1:])'
+cat group-check/0001/launcher.log group-check/0002/launcher.log
+```
+
+两行输出应分别列出 `left` 和 `alpha`、`right` 和 `beta`，每行末尾都是对应组目录的绝对路径。
+
+实际采集时，把 `--` 后的命令换成采集启动脚本。调度器会在命令末尾依次追加工作进程标识、`--group` 的值和组目录的绝对路径。为每个工作进程分配独立的模拟器、端口和推理服务。每个工作进程一次采一整组，组内的快照分叉和补采仍按顺序执行。
+
+调度器在启动前将各组轮流分给各个工作进程，并将分配结果写入 `plan.json`。启动脚本返回非零退出码后，组目录保留 `launcher.log` 和 `exit-code`。调度器继续执行剩余任务，最后返回非零退出码。训练前逐组检查 `group.trainable`。
 
 ## 临时单步 VLM 开发验证
 
@@ -305,8 +370,12 @@ from android_world_adapter.video import VideoSession
 
 session = VideoSession(env, task, directory=episode_dir, grpc_port=grpc_port)
 result = sample_trajectory(
-    session, backend, max_steps=12, allowed_apps=("settings",),
-    scenario=task.sampling_scenario, verify=verify_wifi_app,
+    session,
+    backend,
+    max_steps=12,
+    allowed_apps=("settings",),
+    scenario=task.sampling_scenario,
+    verify=verify_wifi_app,
 )
 ```
 

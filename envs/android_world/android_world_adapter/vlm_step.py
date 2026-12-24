@@ -169,19 +169,15 @@ def verify_trace(payload: dict, body: dict, inputs: dict, recipe: dict) -> None:
         )
     ):
         raise ValueError("Invalid worker trace or snapshot")
-    processor_ids = trace.get("processor_ids")
     logprobs = body["choices"][0].get("logprobs")
     reports = logprobs.get("content") if isinstance(logprobs, dict) else None
     if (
-        not isinstance(processor_ids, list)
-        or len(processor_ids) != len(trace["input_ids"])
-        or not all(type(token) is int and token >= 0 for token in processor_ids)
-        or trace["loss_mask"] != [1] * len(trace["output_ids"])
+        trace["loss_mask"] != [1] * len(trace["output_ids"])
         or not isinstance(reports, list)
         or not all(isinstance(entry, dict) for entry in reports)
         or [entry.get("logprob") for entry in reports] != trace["logprobs"]
     ):
-        raise ValueError("Incomplete processor IDs or inconsistent behavior logprobs")
+        raise ValueError("Invalid loss mask or inconsistent behavior logprobs")
     cfg = json.loads(trace["decoding"])
     if (
         cfg["engine"] != "sglang-tp2-pytorch-seeded-v1"

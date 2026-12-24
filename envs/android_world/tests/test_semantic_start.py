@@ -25,7 +25,7 @@ from android_world_adapter.groups import sample_group
 from android_world_adapter.semantic_start import assess_start
 from android_world_adapter.trajectory import Decision
 
-from tests.test_admission import output, session
+from tests.test_admission import output, session, verify_switch
 from tests.test_video_recovery import make_tree
 
 
@@ -188,7 +188,7 @@ def test_shadow_match_still_blocks_the_request_and_excludes_group(tmp_path):
         group_size=2,
         max_steps=2,
         continue_after_failure=True,
-        verify=lambda *_: "miss",
+        verify=verify_switch,
     )
     assert len(calls) == 1 and not group.trainable and group.reward_variance is None
     second = group.episodes[1]

@@ -111,6 +111,78 @@ def capture_start(session: "VideoSession", turn: "Decision", png: bytes) -> dict
     return source
 
 
+def _system_reads(checks, initial, comparison, request):
+    """Replay the device checks against the independently saved reset witness."""
+    if "initial.json" not in checks.files:
+        return True  # Missing reset files already exclude the episode.
+    reset = json.loads((checks.root / "initial.json").read_bytes())
+    state = reset.get("witness", {}).get("start_conditions")
+    reads = [
+        e
+        for e in checks.evidence.by_kind["start_conditions"]
+        if e["phase"] in ("witness", "request")
+    ]
+    if state is None:
+        return not reads and "schema" not in reset
+    target = state.pop("target_epoch")
+    return (
+        [r["phase"] for r in reads] == ["witness", "witness", "request"]
+        and reads[1]["t"] <= initial["t"]
+        and comparison["t"] <= reads[-1]["t"] <= request["t"]
+        and all(
+            r["state"] == state and target <= r["epoch"] < target + 60 for r in reads
+        )
+    )
+
+
+def verify_start(checks, fingerprint):
+    """A first request must follow one intact, successful start comparison."""
+    kinds = checks.evidence.by_kind
+    files = checks.files
+
+    def artifact(suffix):
+        name = "start-00" + suffix
+        return {"path": name, "sha256": files[name]}
+
+    try:
+        (initial,) = kinds["initialization"]
+        (snapshot,) = kinds["start_snapshot"]
+        (comparison,) = kinds["start_comparison"]
+        request = kinds["request"][0]
+        source = snapshot["source"]
+        report = json.loads((checks.root / "start-00-diff.json").read_bytes())
+        matched = True if report["compared"] else None
+        return (
+            initial["t"] <= snapshot["t"] <= comparison["t"] <= request["t"]
+            and _system_reads(checks, initial, comparison, request)
+            and initial["fingerprint"] == source["fingerprint"] == fingerprint
+            and source["episode_id"] == request["episode_id"]
+            and source["index"] == comparison["index"] == request["frame"] == 0
+            and source["selected"] == request["selected"]
+            and all(
+                source["trees"][key] == files[source["selected"][key]]
+                for key in ("tree", "first_tree")
+            )
+            and source["image"]["sha256"] == request["inputs"]["image"]
+            and source["prompt"]["sha256"] == request["inputs"]["prompt"]
+            and source["image"] == artifact(".png")
+            and source["prompt"] == artifact(".txt")
+            and source["controls"] == artifact("-controls.json")
+            and comparison["evidence"] == artifact("-diff.json")
+            and report["current"] == source
+            and report["matched"] is comparison["matched"] is matched
+            and (
+                not report["compared"]
+                or all(
+                    source[key]["sha256"] == report["reference"][key]["sha256"]
+                    for key in ("image", "prompt", "controls")
+                )
+            )
+        )
+    except (OSError, LookupError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def compare_start(expected: "Decision", turn: "Decision") -> dict:
     """Compute the exact match and its diagnostics from the same inputs."""
     left, right = expected.observation, turn.observation

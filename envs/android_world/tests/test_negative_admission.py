@@ -14,14 +14,122 @@
 
 """End-to-end negative controls with valid traces, no replay exclusions."""
 
+import json
+import time
 from itertools import count
 
 import pytest
-from android_world_adapter.admission import Effect, export_group
+from android_world_adapter.admission import WAIT_EFFECT, Effect, export_group
 from android_world_adapter.groups import sample_group
-from android_world_adapter.trajectory import ObservationPolicy
+from android_world_adapter.observations import read_events
+from android_world_adapter.trajectory import ObservationPolicy, sample_trajectory
 
-from tests.test_admission import output, session
+from tests.test_admission import DONE, output, session, verify_switch
+from tests.test_interaction import _encode_trace
+
+
+@pytest.mark.parametrize(
+    "window,accepted",
+    [
+        ("before_wait", False),
+        ("during_wait", True),
+        ("grading_report", False),
+        ("grading_limit", False),
+        ("after_grading", True),
+    ],
+)
+def test_display_window_uses_acquisition_time(tmp_path, window, accepted):
+    s = session(tmp_path / "window")
+    video = s.video
+    video.lossless = True
+    execute = s.env.execute_action
+    acquired = None
+
+    def pulse():
+        pixels = video.latest[1]
+        video._publish(time.monotonic(), pixels ^ 128)
+        time.sleep(0.002)
+        video._publish(time.monotonic(), pixels)
+
+    def step(action):
+        if window == "during_wait":
+            pulse()
+        execute(action)
+
+    def infer(png, prompt):
+        if window == "before_wait":
+            pulse()
+        text = (
+            DONE if window in ("grading_report", "after_grading") else '{"type":"wait"}'
+        )
+        return output(png, prompt, text, 0)
+
+    def verify(session, transitions):
+        nonlocal acquired
+        if window.startswith("grading_"):
+            acquired = time.monotonic()
+        return verify_switch(session, transitions)
+
+    def close():
+        # A reader preempted after acquisition can publish only after grading.
+        if acquired or window == "after_grading":
+            video._publish(acquired or time.monotonic(), video.latest[1] ^ 128)
+        _encode_trace(video)
+
+    s.env.execute_action = step
+    video.close = close
+    result = sample_trajectory(
+        s,
+        infer,
+        max_steps=1,
+        verify=verify,
+        policy=ObservationPolicy(effect=lambda *_: WAIT_EFFECT),
+    )
+    assert result.trainable is accepted
+    if accepted:
+        assert result.reward == 0
+    else:
+        assert result.reward is None and "unverified_display_window" in result.detail
+        assert not (video.directory / "episode.json").exists()
+
+
+def corrupt_before_seal(root, fault):
+    if fault == "video":
+        av = pytest.importorskip("av")
+        path = root / "screen.mp4"
+        with av.open(str(path)) as stream:
+            first = next(packet for packet in stream.demux(video=0) if packet.size)
+        # Leave the container index and every PTS intact.
+        with path.open("r+b") as f:
+            f.seek(first.pos)
+            f.write(bytes(first.size))
+    elif fault == "intent":
+        (claim,) = root.glob("*.sending")
+        claim.write_bytes(b'{"id":"wrong","action":{"type":"wait"}}')
+    else:
+        events = read_events(root)
+        if fault == "start":
+            events = [e for e in events if e["event"] != "start_comparison"]
+        elif fault == "facts":
+            for e in events:
+                if e["event"] == "verifier_read":
+                    e["facts"] = {}
+        else:
+            event = next(e for e in events if e["event"] == fault)
+            events.insert(events.index(event), dict(event, action_id="orphan"))
+        (root / "events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events)
+        )
+
+
+CORRUPTIONS = {
+    "video": "unmatched_video_pts",
+    "intent": "incomplete_evidence",
+    "start": "unverified_start",
+    "facts": "unverified_terminal",
+    "adb": "incomplete_log",
+    "receipt": "incomplete_log",
+}
 
 
 @pytest.mark.parametrize(
@@ -36,6 +144,10 @@ from tests.test_admission import output, session
         "contradictory_receipt",
         "late_frame",
         "missing_witness",
+        "recovered",
+        "quarantined",
+        "missing_start",
+        *CORRUPTIONS,
     ],
 )
 def test_ambiguous_group_never_exported(tmp_path, fault):
@@ -54,11 +166,23 @@ def test_ambiguous_group_never_exported(tmp_path, fault):
         devices.append(s)
         if len(devices) > 1:
             return s
+        if fault in CORRUPTIONS:
+            close = s.video.close
+
+            def flush():
+                close()
+                corrupt_before_seal(s.video.directory, fault)
+
+            s.video.close = flush
         env = s.env
         log = s.log
 
         def emit(kind, **data):
+            if kind == "record_start" and fault == "missing_start":
+                return
             log(kind, **data)
+            if kind == "receipt" and fault in ("quarantined", "recovered"):
+                log(fault, frame=0, reward=None)
             if kind == "receipt" and fault == "late_frame":
                 # Only published after send, but acquired inside the observation window.
                 s.video.pixel_changes.append(s.records[-1]["calls"][0]["sent"] - 0.0001)
@@ -102,27 +226,35 @@ def test_ambiguous_group_never_exported(tmp_path, fault):
             env.publish()
         return output(image, prompt, next(prompts), next(ids))
 
-    def verify(s, _):
-        return "completed" if s.env.wifi else "miss"
-
     group = sample_group(
         create,
         infer,
         group_size=2,
         max_steps=2,
         policy=ObservationPolicy(effect=lambda *_: Effect("changed", "proof")),
-        verify=verify,
+        verify=verify_switch,
     )
     path = tmp_path / "train.json"
     if fault == "clean":
         assert [ep.reward for ep in group.episodes] == [1, 0]
+        extra = devices[0].video.directory / "unknown.sending"
+        extra.write_bytes(b"{}")
+        with pytest.raises(ValueError, match="inventory"):
+            export_group(group, path)
+        assert not path.exists()
+        extra.unlink()
         export_group(group, path)
         assert path.exists()
         return
     assert not group.trainable
     assert group.episodes[0].reward is None
     episode = group.episodes[0]
-    if fault in ("late_frame", "pulse_handoff", "pulse_inference", "missing_witness"):
+    if fault in ("recovered", "quarantined", "missing_start"):
+        assert "incomplete_log" in episode.detail
+    elif fault in CORRUPTIONS:
+        assert episode.label == "unverified_evidence"
+        assert CORRUPTIONS[fault] in episode.detail
+    elif fault in ("late_frame", "pulse_handoff", "pulse_inference", "missing_witness"):
         assert "unverified_display_window" in episode.detail
         assert "unmatched_video_pts" not in episode.detail
     elif fault == "contradictory_receipt":

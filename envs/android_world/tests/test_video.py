@@ -135,3 +135,44 @@ def test_post_limits_are_opt_in_and_cannot_shorten_quiet():
         Selection(post_pixel_quiet=0.5)
     with pytest.raises(ValueError):
         Selection(post_search_timeout=20)
+
+
+def test_lossless_editor_replay_checks_all_intervening_frames(tmp_path):
+    from android_world_adapter.editor_audit import _stream
+    from android_world_adapter.observations import recording_covers
+    from PIL import Image
+
+    video = EmulatorVideo(tmp_path, 0)
+    video.lossless = True
+    base = np.random.default_rng(42).integers(0, 256, (240, 108, 3), dtype=np.uint8)
+    pulse = base.copy()
+    pulse[15, 25, 1] ^= 1
+
+    def stream():
+        for rgb in (base, pulse, base, base):
+            yield SimpleNamespace(
+                format=SimpleNamespace(width=108, height=240), image=rgb.tobytes()
+            )
+        video.stop.set()
+
+    video.stream = stream()
+    video._run()
+    video.check()
+    Image.fromarray(base).save(tmp_path / "raw.png")
+    path = tmp_path / "screen.mp4"
+    selections = [{"event": "selected", "pts": 0.0}]
+    records = [{"selected": selections[0]}]
+    Image.fromarray(base).save(tmp_path / "00.png")
+    assert recording_covers(path, selections, records, lossless=True)
+    Image.fromarray(pulse).save(tmp_path / "00.png")
+    assert not recording_covers(path, selections, records, lossless=True)
+    pts, _ = decode(tmp_path)
+    final = (video.latest[0] - video.origin, pts[-1], "raw.png", None)
+    window = (0, pts[2], "raw.png", (20, 10, 30, 20))
+    _stream(tmp_path, [window, final])
+    # Same original and final frames. One changed color channel in between.
+    with pytest.raises(ValueError):
+        _stream(tmp_path, [(*window[:3], (0, 0, 5, 5)), final])
+    (tmp_path / "screen.rgb.sha256").write_bytes(bytes(32))
+    with pytest.raises(ValueError):
+        _stream(tmp_path, [window, final])
