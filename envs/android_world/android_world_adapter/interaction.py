@@ -18,8 +18,8 @@ import re
 from dataclasses import dataclass
 
 from .admission import Effect, digest, encode
-from .click_target import contains, index_tree, subtree
-from .device_evidence import _active
+from .click_target import contains, index_tree, resolve_click, subtree
+from .device_evidence import _active, overlaps, transition_windows
 from .sampling import Action, StaleObservation
 from .touch import owner_at
 from .view_state import edit_selection, read_view
@@ -200,17 +200,10 @@ class EditorView:
         if node is None:
             return None
         editor = EditorState.read(state, node=node)
-        x, y, right, bottom = editor.identity[3:]
         for window in state.forest.windows:
-            box = window.bounds_in_screen
             if (
                 not window.is_active or window.window_type != window.TYPE_APPLICATION
-            ) and (
-                box.left < right
-                and x < box.right
-                and box.top < bottom
-                and y < box.bottom
-            ):
+            ) and overlaps(window.bounds_in_screen, editor.identity[3:]):
                 raise StaleObservation("Obscured editor")
         return cls(editor, node.hint_text, node.content_description)
 
@@ -241,6 +234,8 @@ def input_effect(action: Action, before, after) -> Effect | None:
     """Pure replay of an edit. Live collection also needs the native View."""
     source, target = EditorState.read(before), EditorState.read(after)
     if source is None or target is None:
+        return None
+    if not transition_windows(before, after, editor=target.identity[3:]):
         return None
     return source.effect(action, target)
 
@@ -322,14 +317,80 @@ def _anchors(state, pane, axis=None):
     return {k: v for k, v in seen.items() if v is not None}
 
 
+def _selection(state, action):
+    target = resolve_click(state.forest, action.x, action.y)
+    if target is None or target.window != _active(state)[0]:
+        return None
+    nodes = target.visible_nodes(state.forest)
+    owner = nodes[target.owner]
+    labels = sorted(
+        n.text or n.content_description
+        for n in nodes.values()
+        if n.text or n.content_description
+    )
+    if not labels or owner.package_name != _active(state)[1]:
+        return None
+    return (_identity(owner), labels), owner.is_selected or (
+        owner.is_checkable and owner.is_checked
+    )
+
+
+def _drag(action, before, after, start, end, axis):
+    a, b = _anchors(before, start), _anchors(after, end)
+    source = [k for k, n in a.items() if contains(n, *action.start)]
+    target = [k for k, n in b.items() if contains(n, *action.end)]
+    if len(source) != 1 or source != target:
+        return None
+    key = source[0]
+    if contains(a[key], *action.end) or contains(b[key], *action.start):
+        return None
+    peers = (a.keys() & b.keys()) - {key}
+    if not peers or _identity(start) != _identity(end):
+        return None
+
+    def position(node):
+        return getattr(node.bounds_in_screen, axis)
+
+    # A pinned header can stay fixed even when the tree omits the scroll flag.
+    # Look for a swap, or an isolated move with every other anchor unchanged.
+    old, new = position(a[key]), position(b[key])
+    crossed = []
+    for k in peers:
+        first, last = position(a[k]), position(b[k])
+        if (old - first) * (new - last) < 0 and (new - old) * (last - first) < 0:
+            crossed.append(k)
+    if not crossed and (
+        start.is_scrollable
+        or end.is_scrollable
+        or a.keys() != b.keys()
+        or any(_identity(a[k]) != _identity(b[k]) for k in peers)
+    ):
+        return None
+    proof = (
+        "drag",
+        key,
+        _identity(a[key]),
+        _identity(b[key]),
+        sorted(crossed or peers),
+    )
+    return Effect("changed", digest(encode(proof)))
+
+
 def observe(action: Action, before, after) -> Effect | None:
     """Describe a candidate effect for diagnostic video selection only."""
     if action.type == "input_text":
         return input_effect(action, before, after)
-    if _active(before) != _active(after):
-        return None
     path = (action.start, action.end) if action.type == "gesture" else None
-    end = _target(after, action.type, path)
+    end = _target(after, action.type, path) if action.type != "long_press" else None
+    editor = _identity(end)[3:] if action.type == "click" and end else None
+    windows = transition_windows(before, after, editor=editor)
+    if not windows or windows[0] != windows[1]:
+        return None
+    if action.type == "long_press":
+        prior, current = _selection(before, action), _selection(after, action)
+        if not prior or prior[1] or current != (prior[0], True):
+            return None
+        return Effect("changed", digest(encode(("selected", prior[0]))))
     if end is None:
         return None
     start = _target(before, action.type, path)
@@ -351,23 +412,11 @@ def observe(action: Action, before, after) -> Effect | None:
         and start
         and _identity(start)[:3] == _identity(end)[:3]
     ):
-        if action.hold:
-            # A list moving under the finger is not evidence of a dropped item.
-            a, b = _anchors(before, start), _anchors(after, end)
-            source = [k for k, n in a.items() if contains(n, *action.start)]
-            target = [k for k, n in b.items() if contains(n, *action.end)]
-            if len(source) != 1 or source != target:
-                return None
-            key = source[0]
-            if contains(a[key], *action.end) or contains(b[key], *action.start):
-                return None
-            if not any(_identity(a[k]) == _identity(b[k]) for k in a.keys() & b.keys()):
-                return None
-            proof = ("drag", key, _identity(a[key]), _identity(b[key]))
-            return Effect("changed", digest(encode(proof)))
         if path:
             dx, dy = (v - u for u, v in zip(*path, strict=True))
             axis, delta = ("top", dy) if abs(dy) >= abs(dx) else ("left", dx)
+            if action.hold:
+                return _drag(action, before, after, start, end, axis)
             sign = 1 if delta > 0 else -1
         else:
             axis = "top" if action.direction in ("up", "down") else "left"
@@ -383,7 +432,7 @@ def observe(action: Action, before, after) -> Effect | None:
             start.bounds_in_screen, axis
         )
         a, b = _anchors(before, start, axis), _anchors(after, end, axis)
-        offsets = [b[k] - a[k] for k in a.keys() & b.keys()]
+        offsets = [b[k] - a[k] for k in a.keys() & b.keys() if b[k] != a[k]]
         if len(offsets) < 2 or any(sign * v <= max(0, sign * shift) for v in offsets):
             return None
         proof = ("scroll", _identity(end), axis, sorted(b.items()))

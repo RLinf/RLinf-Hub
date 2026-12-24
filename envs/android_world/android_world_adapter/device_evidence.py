@@ -160,7 +160,14 @@ def launch_activity(name: str, package: str | None = None) -> str | None:
     return component
 
 
-def _overlays(state, active):
+def overlaps(box, bounds) -> bool:
+    left, top, right, bottom = bounds
+    return (
+        box.left < right and left < box.right and box.top < bottom and top < box.bottom
+    )
+
+
+def _overlays(state, active, editor=None):
     """Identify foreign windows above the active one, ignoring stable system bars."""
     windows = state.forest.windows
     layer = next(w.layer for w in windows if w.id == active[0])
@@ -170,10 +177,17 @@ def _overlays(state, active):
         package = nodes[0].package_name if nodes else None
         if window.layer > layer and package != active[1]:
             bounds = window.bounds_in_screen
+            if (
+                editor is not None
+                and window.window_type == window.TYPE_INPUT_METHOD
+                and not overlaps(bounds, editor)
+            ):
+                continue
             overlays.add(
                 (
                     window.id,
                     package,
+                    window.window_type,
                     bounds.left,
                     bounds.top,
                     bounds.right,
@@ -183,13 +197,22 @@ def _overlays(state, active):
     return overlays
 
 
-def visual_candidate(action: Action, before, after, *, home=None) -> tuple | None:
-    """Reconstruct the same transition from live or archived observations."""
+def transition_windows(before, after, *, editor=None) -> tuple | None:
+    """Reject ambiguous foregrounds and new or resized foreign overlays."""
     old, new = _active(before), _active(after)
     if not old or not new or not old[1] or not new[1]:
         return None
-    if _overlays(after, new) - _overlays(before, old):
+    if _overlays(after, new, editor) - _overlays(before, old):
         return None
+    return old, new
+
+
+def visual_candidate(action: Action, before, after, *, home=None) -> tuple | None:
+    """Reconstruct the same transition from live or archived observations."""
+    windows = transition_windows(before, after)
+    if not windows:
+        return None
+    old, new = windows
     owner = owner_at(before.forest, action)
     if action.type in TOUCH and (not owner or (owner.window, owner.package) != old):
         return None

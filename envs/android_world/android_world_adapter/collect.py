@@ -56,7 +56,7 @@ def _probe(s, action, before, after):
 def _experimental_probe(s, action, before, after):
     from .interaction import EXTRA, confirm_input, observe
 
-    if action.type in EXTRA or action.type == "click":
+    if action.type in EXTRA or action.type in ("click", "long_press"):
         effect = observe(action, before, after)
         if effect is not None:
             if action.type in ("input_text", "click") and not confirm_input(s, after):

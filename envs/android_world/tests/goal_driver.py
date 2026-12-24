@@ -15,8 +15,12 @@
 """Deterministic control trajectories. Never send the scripts to the prompt."""
 
 import re
+from pathlib import PurePosixPath
 
 from android_world_adapter import collect
+from android_world_adapter.admission import Effect, digest, encode
+from android_world_adapter.click_target import contains
+from android_world_adapter.device_evidence import transition_windows
 from android_world_adapter.trajectory import (
     JsonActionCodec,
     ObservationPolicy,
@@ -30,8 +34,15 @@ from tests.run_complex import DONE, Script, launch
 EXPERIMENTS = {"contacts", "query", "transfer", "files", "display"}
 
 
+def _label(state, label):
+    matches = [n for n in visible(state) if label in (n.text, n.content_description)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def point(s, label, kind="click"):
-    (n,) = [n for n in visible(s._state) if label in (n.text, n.content_description)]
+    n = _label(s._state, label)
+    if n is None:
+        raise ValueError(f"Expected one visible {label!r}")
     b = n.bounds_in_screen
     w, h = s.env.logical_screen_size
     return {
@@ -120,17 +131,42 @@ def script(s):
     yield DONE
 
 
+def _file_effect(session, action, before, after):
+    """Bind a folder drop to the actual file move, including its content hash."""
+    if not action.hold:
+        return collect._experimental_probe(session, action, before, after)
+    windows = transition_windows(before, after)
+    if not windows or windows[0] != windows[1]:
+        return None
+    result = verify(session, ())
+    if result.outcome != "completed":
+        return None
+    old = result.facts["before"]["files"]
+    new = result.facts["after"]["files"]
+    added = new.keys() - old.keys()
+    if len(added) != 1:
+        return None
+    dest = PurePosixPath(added.pop())
+    for label, xy in ((dest.name, action.start), (dest.parent.name, action.end)):
+        node = _label(before, label)
+        if node is None or not contains(node, *xy):
+            return None
+    if any(dest.name in (n.text, n.content_description) for n in visible(after)):
+        return None
+    return Effect("changed", digest(encode(result.facts)))
+
+
 def execute(session):
     experimental = session.task.name in EXPERIMENTS
+    effect = collect._experimental_probe if experimental else collect._probe
+    if session.task.name == "files":
+        effect = _file_effect
     return sample_trajectory(
         session,
         Script(session, script(session)),
         max_steps=10,
         constrained=True,
-        policy=ObservationPolicy(
-            effect=collect._experimental_probe if experimental else collect._probe,
-            max_replans=0,
-        ),
+        policy=ObservationPolicy(effect=effect, max_replans=0),
         codec=JsonActionCodec(
             normalized=True,
             verified_only=True,

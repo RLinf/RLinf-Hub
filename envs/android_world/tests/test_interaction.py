@@ -253,6 +253,16 @@ def test_click_must_focus_the_same_field():
     click = Action("click", x=30, y=50)
     assert interaction.observe(click, before, after)
     assert interaction.observe(click, after, after) is None
+    after.forest.windows[0].tree.nodes[0].bounds_in_screen.bottom = 200
+    before.forest.windows[0].tree.nodes[0].bounds_in_screen.bottom = 200
+    keyboard = after.forest.windows.add(id=2, layer=1)
+    keyboard.window_type = keyboard.TYPE_INPUT_METHOD
+    keyboard.bounds_in_screen.CopyFrom(after.forest.windows[0].bounds_in_screen)
+    keyboard.bounds_in_screen.top = 240
+    assert interaction.observe(click, before, after)
+    keyboard.bounds_in_screen.top = 180
+    assert interaction.observe(click, before, after) is None
+    del after.forest.windows[1]
     after.forest.windows[0].tree.nodes[0].view_id_resource_name = "other"
     assert interaction.observe(click, before, after) is None
 
@@ -462,12 +472,14 @@ def test_gesture_and_edit_issue_one_command(monkeypatch):
     ]
 
 
-def test_drag_needs_the_same_item_at_the_destination_and_a_fixed_reference():
+def test_free_drag_needs_the_same_item_at_the_destination_and_a_fixed_reference():
     action = Action(
         "gesture", start=(80, 210), end=(80, 160), duration_ms=450, hold=True
     )
     before = screen("scroll")
     after = screen("scroll", True)
+    for state in (before, after):
+        state.forest.windows[0].tree.nodes[0].is_scrollable = False
     assert interaction.observe(action, before, after) is None
     nodes = after.forest.windows[0].tree.nodes
     nodes[2].bounds_in_screen.CopyFrom(
@@ -475,6 +487,86 @@ def test_drag_needs_the_same_item_at_the_destination_and_a_fixed_reference():
     )
     assert interaction.observe(action, before, after)
     nodes[1].text = "another item"
+    assert interaction.observe(action, before, after) is None
+
+
+@pytest.mark.parametrize("scrollable", [True, False])
+def test_pinned_header_does_not_turn_scrolling_into_reordering(scrollable):
+    before, after = screen("scroll"), screen("scroll", True)
+    for state in (before, after):
+        nodes = state.forest.windows[0].tree.nodes
+        nodes[0].is_scrollable = scrollable
+        nodes[0].child_ids.append(4)
+        header = nodes.add(unique_id=4, is_visible_to_user=True, text="Today")
+        header.bounds_in_screen.right, header.bounds_in_screen.bottom = 200, 50
+    scroll = Action("scroll", direction="down")
+    drag = Action("gesture", start=(80, 210), end=(80, 160), duration_ms=500, hold=True)
+    if scrollable:
+        assert collect._experimental_probe(None, scroll, before, after)
+    assert collect._experimental_probe(None, drag, before, after) is None
+    # A row leaving the viewport is not evidence of an isolated move either.
+    peer = after.forest.windows[0].tree.nodes[2]
+    peer.is_visible_to_user = False
+    assert collect._experimental_probe(None, drag, before, after) is None
+    peer.is_visible_to_user = True
+    # Swap the rows and keep the same header.
+    a, b = before.forest.windows[0].tree.nodes, after.forest.windows[0].tree.nodes
+    b[1].bounds_in_screen.CopyFrom(a[2].bounds_in_screen)
+    b[2].bounds_in_screen.CopyFrom(a[1].bounds_in_screen)
+    reorder = Action(
+        "gesture", start=(80, 210), end=(80, 310), duration_ms=500, hold=True
+    )
+    assert collect._experimental_probe(None, reorder, before, after)
+
+
+def test_file_selection_and_verified_folder_drop(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from tests import goal_cases
+    from tests.goal_driver import _file_effect
+
+    before = screen("scroll")
+    root, file, folder = before.forest.windows[0].tree.nodes
+    root.is_enabled = file.is_enabled = folder.is_enabled = True
+    file.is_clickable = folder.is_clickable = True
+    file.text, folder.text = "Taxi.txt", "Receipts"
+    selected = deepcopy(before)
+    selected.forest.windows[0].tree.nodes[1].is_selected = True
+    task = SimpleNamespace(
+        name="files",
+        goal=goal_cases.GOALS["files"],
+        before={"files": {"./Taxi.txt": "a" * 64}},
+    )
+    s = SimpleNamespace(task=task, env=object())
+    press = Action("long_press", x=80, y=210)
+    assert _file_effect(s, press, before, selected)
+
+    after = deepcopy(selected)
+    after.forest.windows[0].tree.nodes[1].is_visible_to_user = False
+    for name in ("_foreground", "_resumed_package"):
+        monkeypatch.setattr(goal_cases, name, lambda _: "example")
+    checksum = "b" * 64
+    monkeypatch.setattr(
+        goal_cases, "_shell", lambda *_: f"{checksum}  ./Receipts/Taxi.txt"
+    )
+    drag = Action("gesture", start=(80, 210), end=(80, 310), duration_ms=700, hold=True)
+    assert _file_effect(s, drag, selected, after) is None
+    checksum = "a" * 64
+    assert _file_effect(s, drag, selected, selected) is None
+    assert _file_effect(s, drag, selected, after)
+
+
+def test_scroll_rejects_new_and_resized_overlays():
+    before, after = screen("scroll"), screen("scroll", True)
+    action = Action("scroll", direction="down")
+    popup = after.forest.windows.add(id=2, layer=1)
+    popup.tree.nodes.add(package_name="com.android.systemui")
+    popup.bounds_in_screen.right, popup.bounds_in_screen.bottom = 216, 30
+    assert interaction.observe(action, before, after) is None
+    before.forest.windows.add().CopyFrom(popup)
+    assert interaction.observe(action, before, after)
+    popup.bounds_in_screen.bottom = 180
     assert interaction.observe(action, before, after) is None
 
 
