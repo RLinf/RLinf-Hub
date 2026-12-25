@@ -285,7 +285,8 @@ def test_training_budget_preserves_whole_groups(monkeypatch, tmp_path, budget, r
         assert not (root / "0001/group.json").exists()
 
 
-def test_export_complete_group_only(tmp_path):
+@pytest.mark.parametrize("extended", [False, True])
+def test_export_complete_group_only(tmp_path, extended):
     seq = count()
     reads = iter(
         [
@@ -296,11 +297,15 @@ def test_export_complete_group_only(tmp_path):
             Effect("changed", "C"),
         ]
     )
+    backend = traced_backend(CLICK, DONE, UNAVAILABLE)
+    backend.with_schema = lambda schema: backend
     group = sample_group(
         lambda: session(tmp_path / str(next(seq))),
-        traced_backend(CLICK, DONE, UNAVAILABLE),
+        backend,
         group_size=2,
         max_steps=2,
+        constrained=extended,
+        codec=JsonActionCodec(verified_only=True, experimental_actions=extended),
         policy=ObservationPolicy(effect=lambda *_: next(reads)),
         verify=verify_switch,
     )

@@ -340,3 +340,69 @@ def test_explicit_launch(monkeypatch, tmp_path, mapped, available):
         s.prepare(action, NS(forest=None))
         s._execute_action(action.to_android_world())
         assert calls == [launch_activity("example", "org.target")]
+
+
+def test_passive_handoff_requires_the_bound_pair_and_unbroken_window(tmp_path):
+    from android_world_adapter.admission import artifact_digests
+    from android_world_adapter.observations import Evidence
+    from android_world_adapter.regional import passive_handoff
+    from google.protobuf.json_format import MessageToJson
+    from PIL import Image
+
+    (tmp_path / "screen.rgb.sha256").write_bytes(b"digest")
+    (tmp_path / "start").write_text(MessageToJson(forest()))
+    image = np.zeros((480, 216, 3), np.uint8)
+    Image.fromarray(image).save(tmp_path / "00.png")
+    image[455, 12] = 255
+    events = [
+        {"event": "request", "frame": 0, "t": 1},
+        {"event": "reply", "frame": 0, "t": 2},
+    ]
+    for i, tree in enumerate(("probe1", "probe2", "executor")):
+        (tmp_path / tree).write_text(MessageToJson(forest("Tue")))
+        Image.fromarray(image).save(tmp_path / (tree + ".png"))
+        events.append(
+            {
+                "event": "tree",
+                "phase": "pre_dispatch",
+                "path": tree,
+                "begin": 2.1 + i,
+                "end": 2.2 + i,
+                "video_pts": 1.5,
+            }
+        )
+        if i < 2:
+            events.append(
+                {
+                    "event": "regional_read",
+                    "frame": 0,
+                    "t": 2.3 + i,
+                    "tree": tree,
+                    "image": tree + ".png",
+                }
+            )
+    events.extend(
+        [
+            {"event": "regional_recheck", "frame": 0, "t": 3.5},
+            {"event": "validated", "frame": 0, "t": 4},
+        ]
+    )
+    record = {
+        "action": TAP.as_dict(),
+        "selected": {"tree": "start", "pts": 0},
+        "pre": {"tree": "probe2", "image": "executor.png"},
+        "calls": [{"actuation": True, "sent": 4.3, "last_pixel_change": 1.5}],
+    }
+    checks = NS(
+        root=tmp_path,
+        records=[record],
+        evidence=Evidence(events),
+        files=artifact_digests(tmp_path),
+        changes=[1.5],
+    )
+    assert passive_handoff(checks, 0)
+    checks.changes.append(4.1)
+    assert not passive_handoff(checks, 0)
+    checks.changes.pop()
+    checks.evidence.by_kind["regional_read"].pop()
+    assert not passive_handoff(checks, 0)

@@ -61,6 +61,8 @@ def _experimental_probe(s, action, before, after):
         if effect is not None:
             if action.type in ("input_text", "click") and not confirm_input(s, after):
                 return None
+            # Even a standard tap can rely on a diagnostic-only focus/selection probe.
+            s.exclusions.add("experimental_actions")
             return effect
         if action.type in EXTRA:
             return None
@@ -146,6 +148,19 @@ def _stats(episodes) -> dict:
     }
 
 
+def collection_codec(
+    *, experimental_actions: bool, structured_editor: bool
+) -> JsonActionCodec:
+    """Share the explicit model observation contract with custom rollout drivers."""
+    return JsonActionCodec(
+        normalized=True,
+        verified_only=True,
+        touch_hints=True,
+        experimental_actions=experimental_actions,
+        structured_editor=structured_editor,
+    )
+
+
 def collect_group(
     name: str,
     backend: InferenceBackend,
@@ -172,7 +187,7 @@ def collect_group(
     owns export and must check GroupResult.trainable. In experiment mode,
     attempt every registered position and retain a ledger of all outcomes.
     A regional recheck can continue an experiment but excludes it from training.
-    Experimental actions exclude every episode, even when the model never uses them.
+    Actual experimental actions and selected editor views exclude the episode.
     Training batches stop a group once a final slot is ineligible.
     """
     if type(experiment) is not bool or type(regional_recheck) is not bool:
@@ -269,10 +284,7 @@ def collect_group(
             budget=budget,
             replacement=make if retry_environment else None,
             max_steps=12,
-            codec=JsonActionCodec(
-                normalized=True,
-                verified_only=True,
-                touch_hints=True,
+            codec=collection_codec(
                 experimental_actions=experimental_actions,
                 structured_editor=structured_editor,
             ),

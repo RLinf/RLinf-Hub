@@ -214,7 +214,9 @@ def test_diagnostic_group_never_exports(tmp_path, monkeypatch, reply):
     assert len(group.episodes) == 2
     for episode in group.episodes:
         assert episode.admission, (episode.status, episode.detail)
-        assert "experimental_actions" in episode.admission.reasons
+        assert ("experimental_actions" in episode.admission.reasons) == (
+            kind != "completed"
+        )
         assert episode.reward is None and episode.outcome == "unsupported"
     if kind == "answer":
         assert all(s.interaction_cache == "星期五" for s in devices)
@@ -246,12 +248,16 @@ def test_scroll_stops_before_an_obscured_path():
         interaction.execute(None, state, Action("scroll", direction="down"))
 
 
-def test_click_must_focus_the_same_field():
+def test_click_must_focus_the_same_field(monkeypatch, tmp_path):
     before = screen("input_text")
     before.forest.windows[0].tree.nodes[0].is_focused = False
     after = screen("input_text")
     click = Action("click", x=30, y=50)
     assert interaction.observe(click, before, after)
+    s = session(tmp_path / "diagnostic")
+    monkeypatch.setattr(interaction, "confirm_input", lambda *_: True)
+    assert collect._experimental_probe(s, click, before, after)
+    assert "experimental_actions" in s.exclusions
     assert interaction.observe(click, after, after) is None
     after.forest.windows[0].tree.nodes[0].bounds_in_screen.bottom = 200
     before.forest.windows[0].tree.nodes[0].bounds_in_screen.bottom = 200
@@ -541,9 +547,10 @@ def test_file_selection_and_verified_folder_drop(monkeypatch):
         goal=goal_cases.GOALS["files"],
         before={"files": {"./Taxi.txt": "a" * 64}},
     )
-    s = SimpleNamespace(task=task, env=object())
+    s = SimpleNamespace(task=task, env=object(), exclusions=set())
     press = Action("long_press", x=80, y=210)
     assert _file_effect(s, press, before, selected)
+    assert "experimental_actions" in s.exclusions
 
     after = deepcopy(selected)
     after.forest.windows[0].tree.nodes[1].is_visible_to_user = False
@@ -799,3 +806,27 @@ def test_editor_view_keeps_original_video_and_detects_transient_outside_changes(
     assert video.visible_change == 4.0 and video.pixel_changes == [1.0, 2.0, 3.0, 4.0]
     node.text = "other"
     assert interaction.EditorView.read(state) != view
+
+
+def test_unused_editor_capability_still_requires_raw_admission(tmp_path):
+    from android_world_adapter.trajectory import sample_trajectory
+
+    from tests.test_admission import verify_switch
+
+    s = session(tmp_path / "full")
+    s.video.close = lambda: _encode_trace(s.video)
+    backend = traced_backend(DONE)
+    backend.with_schema = lambda schema: backend
+    result = sample_trajectory(
+        s,
+        backend,
+        max_steps=1,
+        constrained=True,
+        codec=collect.collection_codec(
+            experimental_actions=True, structured_editor=True
+        ),
+        verify=verify_switch,
+    )
+    assert s.structured_editor and s.video.lossless
+    assert not list(s.video.directory.glob("*-raw.png"))
+    assert result.trainable and result.reward == 0, (result.detail, result.exclusions)

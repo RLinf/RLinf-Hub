@@ -25,6 +25,8 @@ from .click_target import resolve_click, subtree
 from .sampling import Action
 from .touch import Owner, owner_at
 
+RECHECK_SECONDS = 3.5
+
 
 def _box(node):
     b = node.bounds_in_screen
@@ -211,3 +213,69 @@ def tap_veto(
     if any(not 0 <= i < len(request_ids) - 1 or i not in confirmed for i in history):
         return "unconfirmed_touch"
     return None
+
+
+def passive_handoff(checks, index: int) -> bool:
+    """Explain a recovered click using already video-bound probes. Never grant credit."""
+    from PIL import Image
+
+    from .observations import read_forest
+
+    events = checks.evidence
+    kinds = events.by_kind
+    record = checks.records[index]
+    root, files = checks.root, checks.files
+    if (record.get("action") or {}).get(
+        "type"
+    ) != "click" or "screen.rgb.sha256" not in files:
+        return False
+    try:
+        _, reply, validated = events.turns[index]
+        (mark,) = [e for e in kinds["regional_recheck"] if e["frame"] == index]
+        a, b = [e for e in kinds["regional_read"] if e["frame"] == index]
+        (call,) = [c for c in record["calls"] if c["actuation"]]
+        selected, pre = record["selected"], record["pre"]
+        start, sent = selected["pts"], call["sent"]
+        # Require both on-device probes and the executor to witness one state.
+        reads = [
+            c
+            for c in events.trees.values()
+            if c["phase"] == "pre_dispatch" and reply["t"] <= c["begin"] <= sent
+        ]
+        stamp = call["last_pixel_change"]
+        if not (
+            reply["t"] <= a["t"] < b["t"] <= mark["t"] <= validated["t"] <= sent
+            and mark["t"] - reply["t"] <= RECHECK_SECONDS
+            and a["tree"] != b["tree"] == pre["tree"]
+            and reads[-1]["begin"] >= validated["t"]
+            and all(
+                c["end"] <= sent and files[c["path"]] == files[pre["tree"]]
+                for c in reads
+            )
+            and all(
+                events.captured_between(e["tree"], begin, e["t"])
+                and events.trees[e["tree"]]["video_pts"] == stamp
+                and files[e["image"]] == files[pre["image"]]
+                for begin, e in ((reply["t"], a), (a["t"], b))
+            )
+            and {int(t * 1e6) for t in checks.changes if start < t <= sent}
+            == {int(stamp * 1e6)}
+            and start < stamp <= a["t"]
+        ):
+            return False
+        with (
+            Image.open(root / f"{index:02}.png") as original,
+            Image.open(root / pre["image"]) as live,
+        ):
+            region = tap_region(
+                read_forest(root / selected["tree"]),
+                [read_forest(root / pre["tree"])],
+                Action(**record["action"]),
+                original.size,
+            )
+            return (
+                region is not None
+                and region.compare(np.asarray(original), np.asarray(live)) == "passive"
+            )
+    except (KeyError, IndexError, TypeError, ValueError, OSError):
+        return False

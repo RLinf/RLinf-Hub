@@ -366,7 +366,9 @@ def _judge(
     for i in range(2 if recorded else 1):
         if i:
             sleep(0.25)
-        if recorded and session.interaction:
+        if recorded and session.exclusions.intersection(
+            {"experimental_actions", "structured_editor"}
+        ):
             # Experimental effects have no independent training witnesses.
             raw = "unsupported"
         elif verify is not None:
@@ -760,10 +762,8 @@ def sample_trajectory(
                 from . import interaction
 
                 video.interaction = interaction
-                video.exclusions.add("experimental_actions")
                 if codec.structured_editor:
                     video.structured_editor = True
-                    video.exclusions.add("structured_editor")
             state = session.reset(require_fresh=True)
             size = tuple(session.env.logical_screen_size)
             _validate(state, size)

@@ -539,6 +539,8 @@ class VideoSession(AndroidWorldSession):
             raise RuntimeError("Unresolved control at dispatch")
         if owner:
             record["owner"] = asdict(owner)
+        if self.interaction and action.type in self.interaction.EXTRA:
+            self.exclusions.add("experimental_actions")
         record.update(action=action.as_dict(), pre=self.snapshot(before, "pre"))
         if not action.terminal:
             record["action_id"] = record["observation_id"]
@@ -724,7 +726,7 @@ class VideoSession(AndroidWorldSession):
 
     def recheck_experimental_tap(self, size, expected, action):
         """Revalidate one undispatched proposal on a disposable experiment device."""
-        from .regional import tap_region, tap_veto
+        from .regional import RECHECK_SECONDS, tap_region, tap_veto
         from .sampling import same_observation
 
         video = self.video
@@ -762,7 +764,10 @@ class VideoSession(AndroidWorldSession):
         if veto:
             return reject(veto)
         selected = video.origin + self.selected["pts"]
-        if not selected <= started <= reply or time.perf_counter() > reply + 3.5:
+        if (
+            not selected <= started <= reply
+            or time.perf_counter() > reply + RECHECK_SECONDS
+        ):
             return reject("timing")
         region = tap_region(expected.forest, self._check_forests, action, size)
         if region is None:
@@ -814,7 +819,7 @@ class VideoSession(AndroidWorldSession):
             video.check()
             if (
                 video.latest[0] != history[-1][0]
-                or time.perf_counter() > reply + 3.5
+                or time.perf_counter() > reply + RECHECK_SECONDS
                 or not np.array_equal(video.latest[1], state.pixels)
             ):
                 return reject("stream_advanced_or_timeout")
@@ -1114,6 +1119,9 @@ class VideoSession(AndroidWorldSession):
                 ):
                     continue
                 verified = time.perf_counter()
+            if video.editor is not None:
+                # The projection also governs post-action and terminal selections.
+                self.exclusions.add("structured_editor")
             self._state = replace(latest, pixels=rgb)
             self.selected = {
                 "pts": ts - video.origin,

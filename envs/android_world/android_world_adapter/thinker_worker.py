@@ -24,7 +24,9 @@ import math
 import os
 import re
 import socketserver
+import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
 
@@ -97,13 +99,18 @@ def load_worker(model_dir: Path, manifest: Path, device: str):
         "eos": eos,
     }
 
+    # Reuse the compiled grammar, never the per-request token matcher.
+    compile_schema = lru_cache(maxsize=1)(compiler.compile_json_schema)
+
     @torch.inference_mode()
     def generate(req):
         from PIL import Image
 
         seed = req["seed"]
         cfg = decoding(req["schema"])
-        grammar = compiler.compile_json_schema(cfg["json_schema"])
+        start = time.perf_counter()
+        grammar = compile_schema(cfg["json_schema"])
+        compiled = time.perf_counter()
         prompt = req["prompt"]
         history = [
             (base64.b64decode(b, validate=True), Action(**a)) for b, a in req["history"]
@@ -150,6 +157,7 @@ def load_worker(model_dir: Path, manifest: Path, device: str):
             output_scores=True,
             output_logits=True,
         )
+        prepared = time.perf_counter()
         torch.manual_seed(seed)
         y = model.generate(
             **x,
@@ -195,6 +203,12 @@ def load_worker(model_dir: Path, manifest: Path, device: str):
             "grid": x["image_grid_thw"].tolist(),
             "text": answer,
         }
+        print(
+            f"generation {req['id']} grammar={compiled - start:.4f} "
+            f"prepare={prepared - compiled:.4f} decode_and_score={time.perf_counter() - prepared:.4f} "
+            f"tokens={len(ids)}",
+            flush=True,
+        )
         return record, {
             "id": req["id"],
             "text": answer,
@@ -204,6 +218,24 @@ def load_worker(model_dir: Path, manifest: Path, device: str):
         }
 
     return recipe, generate
+
+
+def warmup(generate, *, size, schema):
+    """Exercise a full constrained turn before publishing worker readiness."""
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", tuple(size), "gray").save(image, format="PNG")
+    generate(
+        {
+            "id": "warmup",
+            "seed": 0,
+            "schema": schema,
+            "prompt": 'Wait for the screen. Return only {"type":"wait"}.',
+            "image": base64.b64encode(image.getvalue()).decode("ascii"),
+            "history": [],
+        }
+    )
 
 
 def serve(root: Path, recipe: dict, generate) -> None:
@@ -237,6 +269,12 @@ if __name__ == "__main__":
     parser.add_argument("manifest", type=Path)
     parser.add_argument("root", type=Path)
     parser.add_argument("--device", required=True)
+    parser.add_argument(
+        "--warmup", type=Path, help="JSON with size [width, height] and action schema"
+    )
     args = parser.parse_args()
     os.umask(0o077)
-    serve(args.root, *load_worker(args.model, args.manifest, args.device))
+    recipe, generate = load_worker(args.model, args.manifest, args.device)
+    if args.warmup:
+        warmup(generate, **json.loads(args.warmup.read_bytes()))
+    serve(args.root, recipe, generate)

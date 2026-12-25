@@ -229,7 +229,7 @@ def decoded_frames(path, *, lossless):
 
 
 def recording_covers(
-    path, events, records=(), lossless=False, *, editor=False, changes=None
+    path, events, records=(), lossless=False, *, editor=False, changes=None, probes=()
 ):
     """Match selected frames and optionally append lossless change times for replay."""
     import av
@@ -245,6 +245,8 @@ def recording_covers(
             # The editor audit decodes this stream once with its own pixel projection.
             return not required.difference(stamp for stamp, _ in _packets(path))
         if lossless:
+            for pts, name in probes:
+                images.setdefault(int(pts * 1e6), []).append(name)
             for i, record in enumerate(records):
                 images.setdefault(int(record["selected"]["pts"] * 1e6), []).append(
                     f"{i:02}.png"

@@ -106,3 +106,20 @@ def test_receipt_before_dispatch(tmp_path, fault):
     else:
         with pytest.raises((ValueError, FileNotFoundError)):
             backend.verify(reply, rid, 315, inputs)
+
+
+def test_warmup_uses_the_requested_screen_and_action_schema():
+    import base64
+    import io
+
+    from android_world_adapter.thinker_worker import warmup
+    from PIL import Image
+
+    requests = []
+    schema = {"type": "object"}
+    warmup(requests.append, size=[24, 48], schema=schema)
+    (request,) = requests
+    assert request["schema"] == schema
+    assert request["id"] == "warmup" and request["history"] == []
+    with Image.open(io.BytesIO(base64.b64decode(request["image"]))) as image:
+        assert image.size == (24, 48) and image.mode == "RGB"

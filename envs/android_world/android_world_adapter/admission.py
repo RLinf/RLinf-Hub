@@ -201,6 +201,11 @@ class _EpisodeChecks:
             lossless,
             editor=editor,
             changes=self.changes,
+            probes=(
+                (self.evidence.trees[e["tree"]]["video_pts"], e["image"])
+                for e in self.evidence.by_kind["regional_read"]
+                if e["image"] in self.files
+            ),
         )
         self.changes.sort()
         return valid
@@ -645,7 +650,20 @@ def _verify_turn(session, result, checks, i, reasons):
             reasons.add("unconfirmed_dispatch")
     answer = experimental and kind == "answer"
     if not answer and not _stable_until_handoff(record, checks):
-        reasons.add("unverified_display_window")
+        # Retain a diagnostic score only for an already excluded experiment.
+        # The raw training window, recovery exclusion and export check stay strict.
+        from .regional import passive_handoff
+
+        if (
+            session.recovered
+            and "experimental_recheck" in session.exclusions
+            and "structured_editor" not in reasons
+            and "unmatched_video_pts" not in reasons
+            and passive_handoff(checks, i)
+        ):
+            record["regional_evidence"] = "passive"
+        else:
+            reasons.add("unverified_display_window")
     if not checks.sequence(i, answer) or not _same_post(record, files):
         reasons.add("incomplete_evidence")
     if i and not result.discarded:
@@ -716,8 +734,8 @@ def seal_episode(session, result, goal):
     checks = _EpisodeChecks(root, records, evidence, files, session.video.pixel_changes)
     kinds = evidence.by_kind
     editor = (
-        getattr(session, "structured_editor", False)
-        or bool(kinds["editor_view"])
+        bool(kinds["editor_view"])
+        or any(name.endswith("-raw.png") for name in files)
         or "structured_editor" in reasons
     )
     if not checks.recording_matches(session.video, editor):
