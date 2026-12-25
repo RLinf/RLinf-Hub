@@ -227,6 +227,39 @@ def test_worker_lifecycle(dataset, simulator, runtime, trace):
     simulator.return_value.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize("stage", ["reset", "xml", "state", "verify"])
+def test_worker_reset_failure(dataset, simulator, runtime, trace, stage):
+    worker, _ = runtime
+    failed = simulator.return_value
+    recovered = _simulator(trace)
+    simulator.side_effect = [failed, recovered]
+    if stage == "verify":
+        failed.sim.get_state.side_effect = [trace.states[1]]
+        error = AssertionError
+    else:
+        method = {
+            "reset": failed.reset,
+            "xml": failed.reset_from_xml_string,
+            "state": failed.sim.set_state_from_flattened,
+        }[stage]
+        method.side_effect = ValueError("restore failed")
+        error = ValueError
+    if stage == "state":
+        failed.close.side_effect = RuntimeError("close failed")
+
+    with pytest.raises(error):
+        worker.reset(str(dataset))
+    failed.close.assert_called_once_with()
+    with pytest.raises(RuntimeError, match="call reset before step"):
+        worker.step(np.zeros(7))
+    failed.step.assert_not_called()
+    np.testing.assert_array_equal(worker.reset(str(dataset)), trace.states[0])
+    np.testing.assert_array_equal(worker.step(np.zeros(7))[0], trace.states[1])
+    worker.close()
+    failed.close.assert_called_once_with()
+    recovered.close.assert_called_once_with()
+
+
 def test_native_step_error(dataset, simulator):
     env = simulator.return_value
     env.step.side_effect = ValueError("step failed")

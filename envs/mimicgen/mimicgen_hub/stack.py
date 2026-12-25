@@ -34,16 +34,20 @@ ACTION_WIDTH = 7
 StepResult = tuple[np.ndarray, float, bool, bool]
 
 
+def _close_after_error(close: Callable[[], object]) -> None:
+    try:
+        close()
+    except Exception:
+        logging.getLogger(__name__).exception("Cleanup also failed during replay")
+
+
 @contextmanager
 def cleanup(close: Callable[[], object]) -> Iterator[None]:
     """Report a cleanup failure without hiding the original replay error."""
     try:
         yield
     except BaseException:
-        try:
-            close()
-        except Exception:
-            logging.getLogger(__name__).exception("Cleanup also failed during replay")
+        _close_after_error(close)
         raise
     else:
         close()
@@ -154,15 +158,19 @@ class StackEpisode:
             reward_shaping=False,
             ignore_done=True,
         )
+        try:
+            env.reset()
+            env.reset_from_xml_string(env.edit_model_xml(demo.model_xml))
+            env.sim.reset()
+            env.sim.set_state_from_flattened(demo.states[0])
+            env.sim.forward()
+            initial = env.sim.get_state().flatten()
+            # MuJoCo renormalizes quaternions in forward().
+            np.testing.assert_allclose(initial, demo.states[0], atol=1e-12, rtol=0)
+        except BaseException:
+            _close_after_error(env.close)
+            raise
         self._env = env
-        env.reset()
-        env.reset_from_xml_string(env.edit_model_xml(demo.model_xml))
-        env.sim.reset()
-        env.sim.set_state_from_flattened(demo.states[0])
-        env.sim.forward()
-        initial = env.sim.get_state().flatten()
-        # MuJoCo renormalizes quaternions in forward().
-        np.testing.assert_allclose(initial, demo.states[0], atol=1e-12, rtol=0)
         return initial
 
     def step(self, action: np.ndarray) -> StepResult:
