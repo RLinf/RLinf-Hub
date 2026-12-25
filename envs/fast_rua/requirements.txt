@@ -1,0 +1,9 @@
+# Historical run: rlinf @ 806a80a57902ef9cd1a00e63d84a02912c6a96b3 (agentic, SGLang).
+# Install RLinf and its matching GPU stack first. The public combination is unverified.
+# The episode process uses the separate upstream Fast-RUA harness environment.
+aiohttp>=3.9
+msgspec==0.23.0
+hydra-core==1.3.2
+omegaconf>=2.3,<2.4
+tensorboard
+pytest>=8
