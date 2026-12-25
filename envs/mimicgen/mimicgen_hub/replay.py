@@ -22,24 +22,33 @@ import hydra
 import numpy as np
 from omegaconf import DictConfig
 
-from .stack import Demo, Trace, load_demo, replay
+from .stack import (
+    STATE_WIDTH,
+    Demo,
+    StepResult,
+    Trace,
+    check_array,
+    cleanup,
+    collect_trace,
+    load_demo,
+    replay,
+)
 
 
 def summarize(demo: Demo, native: Trace, worker: Trace | None = None) -> dict:
     """Report dataset drift separately from native versus worker parity."""
     steps = len(demo.actions)
-    for trace in (native, worker):
+    for label, trace in (("native", native), ("worker", worker)):
         if trace is None:
             continue
-        if trace.states.shape != (steps + 1, 45) or not np.isfinite(trace.states).all():
-            raise ValueError(
-                f"expected {steps + 1} finite simulator states of width 45"
-            )
-        if trace.rewards.shape != (steps,) or not np.isfinite(trace.rewards).all():
-            raise ValueError(f"expected {steps} finite rewards")
-        for flags in (trace.done, trace.success):
+        check_array(f"{label} states", trace.states, (steps + 1, STATE_WIDTH))
+        check_array(f"{label} rewards", trace.rewards, (steps,))
+        for name, flags in (("done", trace.done), ("success", trace.success)):
             if flags.shape != (steps,) or flags.dtype != np.bool_:
-                raise ValueError(f"expected {steps} boolean flags")
+                raise ValueError(
+                    f"expected {label} {name} boolean flags of shape {(steps,)}, "
+                    f"got shape {flags.shape} and dtype {flags.dtype}"
+                )
     successes = np.flatnonzero(native.success)
     if not len(successes):
         raise AssertionError("Stack_D0 never succeeded during native replay")
@@ -80,18 +89,23 @@ def run(dataset: Path, mode: str) -> dict:
 
     from .worker import StackWorker
 
-    try:
+    # Start Ray before robosuite changes MUJOCO_GL in this process.
+    with cleanup(ray.shutdown):
         workers = StackWorker.create_group().launch(
             Cluster(num_nodes=1),
             name="mimicgen_stack_replay",
             placement_strategy=NodePlacementStrategy([0]),
         )
-        pending = workers.run_demo(str(dataset.resolve()))
-        native = replay(demo)
-        [worker] = pending.wait()
-        return summarize(demo, native, worker)
-    finally:
-        ray.shutdown()
+        with cleanup(lambda: workers.close().wait()):
+            [initial] = workers.reset(str(dataset.resolve())).wait()
+            native = replay(demo)
+
+            def step(action: np.ndarray) -> StepResult:
+                [result] = workers.step(action).wait()
+                return result
+
+            worker = collect_trace(initial, demo.actions, step)
+            return summarize(demo, native, worker)
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="stack")

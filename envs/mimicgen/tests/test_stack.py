@@ -16,8 +16,12 @@
 
 import json
 import os
+import sys
 from dataclasses import replace
+from importlib.util import find_spec, module_from_spec
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -75,21 +79,23 @@ def test_config(dataset: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("field", "value", "message"),
     [
-        ("actions", np.zeros((2, 14))),
-        ("states", np.zeros((1, 45))),
-        ("actions", np.full((2, 7), np.nan)),
-        ("actions", np.full((2, 7), 1.1)),
-        ("rewards", [0.0, 0.1]),
+        ("actions", np.zeros((2, 14)), r"actions of shape .*got \(2, 14\)"),
+        ("states", np.zeros((1, 45)), r"states of shape .*got \(1, 45\)"),
+        ("actions", np.full((2, 7), np.nan), "finite values in actions"),
+        ("states", np.full((2, 45), np.inf), "finite values in states"),
+        ("actions", np.full((2, 7), 1.1), "actions .*got 1.1"),
+        ("rewards", [0.0, 0.1], "binary sparse rewards, got 0.1"),
+        ("rewards", [b"0", b"1"], "numeric rewards, got dtype"),
     ],
 )
-def test_bad_data(dataset: Path, field: str, value: object) -> None:
+def test_bad_data(dataset: Path, field: str, value: object, message: str) -> None:
     with h5py.File(dataset, "r+") as file:
         group = file["data/demo_0"]
         del group[field]
         group[field] = value
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         load_demo(dataset)
 
 
@@ -99,7 +105,7 @@ def test_wrong_robot(dataset: Path) -> None:
         metadata = json.loads(data.attrs["env_args"])
         metadata["env_kwargs"]["robots"].append("Panda")
         data.attrs["env_args"] = json.dumps(metadata)
-    with pytest.raises(ValueError, match="one Panda"):
+    with pytest.raises(ValueError, match="robots=.*one Panda, got .*Panda.*Panda"):
         load_demo(dataset)
 
 
@@ -134,10 +140,120 @@ def test_invalid_trace(dataset: Path, trace: Trace) -> None:
     demo = load_demo(dataset)
     with pytest.raises(ValueError, match="finite"):
         summarize(demo, replace(trace, rewards=np.array([np.nan, 0.0])))
-    with pytest.raises(ValueError, match="boolean"):
+    with pytest.raises(ValueError, match=r"worker states .*got \(3, 44\)"):
+        summarize(demo, trace, replace(trace, states=trace.states[:, :-1]))
+    with pytest.raises(ValueError, match="native success boolean.*dtype float64"):
         summarize(demo, replace(trace, success=trace.rewards))
     with pytest.raises(AssertionError, match="never succeeded"):
         summarize(demo, replace(trace, success=np.zeros(2, bool)))
+
+
+def _simulator(trace: Trace) -> Mock:
+    env = Mock()
+    env.edit_model_xml.return_value = "<restored/>"
+    env.sim.get_state.side_effect = trace.states
+    env.step.side_effect = [(None, 0.0, False, {}), (None, 1.0, False, {})]
+    env._check_success.side_effect = [False, True]
+    return env
+
+
+@pytest.fixture
+def simulator(monkeypatch, trace):
+    factory = Mock(return_value=_simulator(trace))
+    monkeypatch.setitem(
+        sys.modules, "mimicgen.envs.robosuite.stack", SimpleNamespace(Stack_D0=factory)
+    )
+    return factory
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    # Load the real adapter with a local Worker base without caching it for live tests.
+    class Worker:
+        create_group = Mock()
+
+    scheduler = SimpleNamespace(
+        Worker=Worker, Cluster=Mock(), NodePlacementStrategy=Mock()
+    )
+    ray = SimpleNamespace(shutdown=Mock())
+    monkeypatch.setitem(sys.modules, "rlinf.scheduler", scheduler)
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    spec = find_spec("mimicgen_hub.worker")
+    module = module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    worker = module.StackWorker()
+    group = Worker.create_group.return_value.launch.return_value
+    for name in ("reset", "step", "close"):
+        method = getattr(worker, name)
+        getattr(group, name).side_effect = lambda *args, fn=method: SimpleNamespace(
+            wait=lambda: [fn(*args)]
+        )
+    return worker, ray
+
+
+def test_native_replay(dataset, simulator):
+    env = simulator.return_value
+    result = run(dataset, "native")
+    assert (
+        result["native_recorded_max_abs"] == result["recorded_success_mismatches"] == 0
+    )
+    env.edit_model_xml.assert_called_once_with("<mujoco/>")
+    env.reset_from_xml_string.assert_called_once_with("<restored/>")
+    env.sim.reset.assert_called_once_with()
+    np.testing.assert_array_equal(
+        env.sim.set_state_from_flattened.call_args.args[0], load_demo(dataset).states[0]
+    )
+    env.sim.forward.assert_called_once_with()
+    assert env.step.call_count == 2
+    env.close.assert_called_once_with()
+
+
+def test_worker_lifecycle(dataset, simulator, runtime, trace):
+    worker, _ = runtime
+    action = np.linspace(-1, 1, 7)
+    with pytest.raises(RuntimeError, match="reset"):
+        worker.step(action)
+    np.testing.assert_array_equal(worker.reset(str(dataset)), trace.states[0])
+    with pytest.raises(ValueError, match="finite values in action"):
+        worker.step(np.full(7, np.nan))
+    simulator.return_value.step.assert_not_called()
+    state, reward, done, success = worker.step(action)
+    np.testing.assert_array_equal(state, trace.states[1])
+    np.testing.assert_array_equal(simulator.return_value.step.call_args.args[0], action)
+    assert (reward, done, success) == (0.0, False, False)
+    worker.close()
+    worker.close()
+    simulator.return_value.close.assert_called_once_with()
+
+
+def test_native_step_error(dataset, simulator):
+    env = simulator.return_value
+    env.step.side_effect = ValueError("step failed")
+    env.close.side_effect = RuntimeError("close failed")
+    with pytest.raises(ValueError, match="step failed"):
+        run(dataset, "native")
+    env.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("fail_step", [False, True])
+def test_worker_driver_cleanup(dataset, simulator, runtime, trace, fail_step):
+    _, ray = runtime
+    native, remote = simulator.return_value, _simulator(trace)
+    # Start the worker before the driver's first robosuite import.
+    simulator.side_effect = [remote, native]
+    if fail_step:
+        remote.step.side_effect = ValueError("step failed")
+        remote.close.side_effect = RuntimeError("close failed")
+        ray.shutdown.side_effect = RuntimeError("shutdown failed")
+        with pytest.raises(ValueError, match="step failed"):
+            run(dataset, "worker")
+    else:
+        assert run(dataset, "worker")["reward_done_success"] == "exact"
+    assert native.step.call_count == 2
+    native.close.assert_called_once_with()
+    remote.close.assert_called_once_with()
+    ray.shutdown.assert_called_once_with()
 
 
 @pytest.mark.skipif(

@@ -12,18 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a full demo in one CPU worker without per-step transport."""
+"""Drive a persistent Stack_D0 simulator through RLinf worker calls."""
 
 from pathlib import Path
 
+import numpy as np
 from rlinf.scheduler import Worker
 
-from .stack import Trace, load_demo, replay
+from .stack import StackEpisode, StepResult, load_demo
 
 
 class StackWorker(Worker):
-    """Replay a fixed Stack_D0 demo on the worker's local filesystem."""
+    """Host one Panda simulator in the worker process."""
 
-    def run_demo(self, dataset: str) -> Trace:
-        """Return all simulated states, rewards and flags to the driver."""
-        return replay(load_demo(Path(dataset)))
+    def __init__(self) -> None:
+        super().__init__()
+        self._episode = StackEpisode()
+
+    def reset(self, dataset: str) -> np.ndarray:
+        """Restore the source episode from the local dataset."""
+        return self._episode.reset(load_demo(Path(dataset)))
+
+    def step(self, action: np.ndarray) -> StepResult:
+        """Apply a driver-supplied action and return state, reward and flags."""
+        return self._episode.step(action)
+
+    def close(self) -> None:
+        """Release the simulator before shutting down Ray."""
+        self._episode.close()
