@@ -1,0 +1,6 @@
+# Tested with rlinf ce1128578c8beaeb17f46dff9e77c2ddeeceab52 (editable checkout)
+gymnasium==1.2.2
+mujoco==3.17.0
+mujoco-warp==3.17.0
+warp-lang==1.16.0
+regex==2026.12.25
