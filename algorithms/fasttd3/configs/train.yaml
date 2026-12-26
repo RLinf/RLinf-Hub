@@ -1,0 +1,28 @@
+backend: cpu
+worker: true
+steps: 6
+resume: null
+checkpoint: null
+training:
+  task: hopper
+  seed: 917
+  worlds: 4
+  horizon: 4
+  capacity: 256
+  batch: 8
+  warmup: 8
+  n: 1
+  gamma: 0.97
+  atoms: 33
+  lower: -16.0
+  upper: 48.0
+  width: 64
+  lr: 0.001
+  tau: 0.005
+  delay: 2
+  exploration: 0.1
+  smoothing: 0.2
+  clip: 0.5
+hydra:
+  job:
+    chdir: false
