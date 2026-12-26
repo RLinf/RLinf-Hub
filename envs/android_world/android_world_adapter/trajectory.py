@@ -33,6 +33,7 @@ from android_world_adapter.sampling import (
     Action,
     InferenceBackend,
     ModelOutput,
+    PassiveControlDrift,
     PixelMismatch,
     StaleObservation,
     StructuredBackend,
@@ -52,7 +53,7 @@ from .admission import Admission, Effect, encode, input_record, seal_episode
 from .grading import Finding, Outcome, grade
 from .start_evidence import capture_start, compare_start, record_comparison
 from .touch import touch_hints
-from .video import VideoSession
+from .video import HandoffDrift, VideoSession
 
 if TYPE_CHECKING:
     from android_world.env.interface import State
@@ -252,6 +253,7 @@ class TrajectoryResult:
     admission: Admission | None = None
     label: str = "unresolved"
     environment_fault: str | None = None
+    regional_rejection: str | None = None
 
     def assessment(self) -> dict:
         """Fields shared by the evaluation event and the sealed episode."""
@@ -541,7 +543,10 @@ class _Episode:
             if recovery is None:
                 self.record(stale_reason=str(exc))
                 if len(self.discarded) >= self.policy.max_replans:
-                    if isinstance(exc, PixelMismatch) and not self.discarded:
+                    if (
+                        isinstance(exc, (PixelMismatch, PassiveControlDrift))
+                        and not self.discarded
+                    ):
                         self.retry_error = exc
                     raise
                 self.discarded.append(self.steps.pop())
@@ -643,7 +648,12 @@ class _Episode:
                         raise ValueError("Answer cache already populated")
                     self.session.env.interaction_cache = action.text
                 return state, action.type
-            transition = checked_step(self.session, action, size)
+            try:
+                transition = checked_step(self.session, action, size)
+            except HandoffDrift as exc:
+                self.record(stale_reason=str(exc))
+                self.retry_error = exc
+                raise
             self.record(transition=transition)
             state = self.settle(
                 size,
@@ -656,6 +666,9 @@ class _Episode:
     def failure(self, exc, scenario, termination, score) -> TrajectoryResult:
         recording = self.recording
         detail = f"{type(exc).__name__}: {exc}"
+        rejection = None
+        if isinstance(exc, StaleObservation) and recording and recording.records:
+            rejection = recording.records[-1].get("regional_rejection")
         if exc.__cause__:
             detail += f": {exc.__cause__}"
         notes = getattr(exc, "__notes__", ())
@@ -668,11 +681,14 @@ class _Episode:
             if self.retry_error is not exc or notes:
                 self.stage = "cleanup"
             elif recording is None or not recording.recovered:
-                fault = (
-                    "undispatched_pixel_drift"
-                    if isinstance(exc, PixelMismatch)
-                    else "start_drift"
-                )
+                if rejection:
+                    fault = "undispatched_recheck_rejected"
+                elif isinstance(exc, PixelMismatch):
+                    fault = "undispatched_pixel_drift"
+                elif isinstance(exc, PassiveControlDrift):
+                    fault = "undispatched_passive_drift"
+                else:
+                    fault = "start_drift"
         failure_label = {
             "terminal_consistency": "sampling_drift",
             "settle": "unconfirmed_effect",
@@ -685,7 +701,7 @@ class _Episode:
             "audit": "unverified_evidence",
             "evaluation": "evaluation_failure",
         }.get(self.stage, "unresolved")
-        if isinstance(exc, StaleObservation):
+        if self.stage == "dispatch" and isinstance(exc, StaleObservation):
             failure_label = (
                 "ambiguous_target"
                 if str(exc).startswith("Unresolved")
@@ -712,6 +728,7 @@ class _Episode:
             detail=detail,
             label=failure_label,
             environment_fault=fault,
+            regional_rejection=rejection,
             discarded=tuple(self.discarded),
         )
 
@@ -746,7 +763,7 @@ def sample_trajectory(
     seen = set() if seen_request_ids is None else seen_request_ids
     episode = _Episode(session, policy, seen, expected_start)
     video = episode.recording
-    if video and codec.structured_editor:
+    if video and (codec.structured_editor or video.experimental_recheck):
         video.video.lossless = True
     score = termination = None
     try:
@@ -767,6 +784,10 @@ def sample_trajectory(
             state = session.reset(require_fresh=True)
             size = tuple(session.env.logical_screen_size)
             _validate(state, size)
+            # Bind the device schema before choosing the first model frame.
+            episode.stage = "adapter"
+            infer = _prepare_backend(infer, constrained, codec, size, allowed_apps)
+            goal = session.task.goal
             state = episode.settle(size, state)
             if video and video.fingerprint is not None:
                 episode.stage = "initialization"
@@ -777,9 +798,6 @@ def sample_trajectory(
             episode.stage = "precheck"
             if session.evaluate() != 0:
                 raise ValueError("Expected an initially unsolved task")
-            episode.stage = "adapter"
-            infer = _prepare_backend(infer, constrained, codec, size, allowed_apps)
-            goal = session.task.goal
             state, termination = episode.run(
                 state, size, goal, infer, codec, allowed_apps, max_steps
             )

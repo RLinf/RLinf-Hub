@@ -33,7 +33,7 @@ from android_world_adapter.admission import (
     protocol,
 )
 from android_world_adapter.grading import Finding
-from android_world_adapter.groups import GroupResult, sample_group
+from android_world_adapter.groups import GroupResult, replaceable, sample_group
 from android_world_adapter.observations import read_events
 from android_world_adapter.sampling import (
     Action,
@@ -435,9 +435,9 @@ def test_claim_survives_reopen(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "failure", ["duplicate", "lost_ack", "wrong_coord", "changed_screen"]
+    "failure", ["duplicate", "lost_ack", "wrong_coord", "changed_screen", "cleanup"]
 )
-def test_uncertain_dispatch_never_retries(tmp_path, failure):
+def test_only_a_clean_pre_transport_veto_can_replace_a_slot(tmp_path, failure):
     s = session(tmp_path / "run")
     env = s.env
     original = env.execute_action
@@ -445,7 +445,7 @@ def test_uncertain_dispatch_never_retries(tmp_path, failure):
     def execute(action):
         if failure == "wrong_coord":
             action.x += 1
-        if failure == "changed_screen":
+        if failure in ("changed_screen", "cleanup"):
             s.video.latest[1].fill(55)
         original(action)
         if failure == "duplicate":
@@ -454,10 +454,22 @@ def test_uncertain_dispatch_never_retries(tmp_path, failure):
             raise TimeoutError("receipt lost")
 
     env.execute_action = execute
-    result = sample_trajectory(s, lambda *_: ModelOutput(CLICK), max_steps=2)
+    if failure == "cleanup":
+
+        def fail_close():
+            raise OSError("Failed to close device")
+
+        env.close = fail_close
+    result = traced_episode(s, CLICK)
     assert result.reward is None and not result.trainable
     assert len(env.taps) == int(failure in ("duplicate", "lost_ack"))
-    assert "dispatch_unknown" in (s.video.directory / "events.jsonl").read_text()
+    assert replaceable(result) is (failure == "changed_screen")
+    if failure == "cleanup":
+        assert result.status == "cleanup_error" and result.label == "cleanup_failure"
+    events = [e["event"] for e in read_events(s.video.directory)]
+    aborted = failure in ("changed_screen", "cleanup")
+    assert ("dispatch_aborted" in events) is aborted
+    assert ("dispatch_unknown" in events) is not aborted
 
 
 @pytest.mark.parametrize("kind", ["click", "long_press"])
@@ -802,28 +814,40 @@ def test_historical_selection_reuses_live_control_comparison(tmp_path):
 
 
 @pytest.mark.parametrize("changed_policy", [False, True])
-def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_policy):
+@pytest.mark.parametrize("drift", ["pixel", "passive"])
+def test_retry_preserves_original_generation_policy(tmp_path, changed_policy, drift):
+    from android_world.env.representation_utils import forest_to_ui_elements
+
+    from tests.test_regional import forest
+
     sessions = []
     replies = iter((CLICK, DONE, UNAVAILABLE))
+    drifted = None
 
     def make(slot=None):
         s = session(tmp_path / str(len(sessions)))
+        read = s.env.get_state
+
+        def observe(**kwargs):
+            state = read(**kwargs)
+            changed = s is drifted
+            if drift == "passive":
+                state.forest = forest("Three bars" if changed else "Full")
+                state.ui_elements = forest_to_ui_elements(state.forest)
+            if changed:
+                state.pixels[456, 20] = 255
+            return state
+
+        s.env.get_state = observe
         sessions.append(s)
         return s
 
     def infer(image, prompt):
+        nonlocal drifted
         reply = output(image, prompt, next(replies), len(sessions))
         if len(sessions) == 1:
-            device = sessions[0].env
-            read = device.get_state
-
-            def drift(**kwargs):
-                state = read(**kwargs)
-                state.pixels[0, 0] = 255
-                return state
-
-            device.get_state = drift
-            device.publish()
+            drifted = sessions[0]
+            drifted.env.publish()
             if changed_policy:
                 reply.training_trace["policy"] = "previous-checkpoint"
         return reply
@@ -839,6 +863,9 @@ def test_pixel_retry_preserves_original_generation_policy(tmp_path, changed_poli
         policy=ObservationPolicy(pixel_rechecks=0, max_replans=0),
     )
     assert len(group.replaced) == 1 and not sessions[0].env.taps
+    original = group.replaced[0][1]
+    assert original.reward is None and not original.trainable
+    assert original.environment_fault == f"undispatched_{drift}_drift"
     assert all(ep.trainable for ep in group.episodes)
     assert ("replacement_recipe_mismatch" in group.exclusions) is changed_policy
     assert group.trainable is not changed_policy

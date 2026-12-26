@@ -147,7 +147,9 @@ def emulator(
         else:
             raise ValueError("Snapshot requires a private AVD")
         if software:
-            command.extend(["-accel", "off", "-gpu", "swiftshader", "-no-boot-anim"])
+            command.extend(["-accel", "off", "-gpu", "swiftshader"])
+        if software or snapshot == "create":
+            command.append("-no-boot-anim")
         if avd_home is None:
             process = subprocess.Popen(command)
         else:

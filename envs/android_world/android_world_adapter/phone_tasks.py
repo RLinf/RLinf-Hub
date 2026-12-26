@@ -36,6 +36,16 @@ def _shell(env: interface.AsyncEnv, *args: str) -> str:
     return response.generic.output.decode().strip()
 
 
+def _read_batch(env: interface.AsyncEnv, *commands: str) -> list[str]:
+    """Run read-only checks in order. A failed ADB call can retry the whole batch."""
+    # Terminate even empty results (e.g. no disabled packages) to detect truncation.
+    script = "set -e\n" + "".join(f"{cmd}\nprintf '\\000'\n" for cmd in commands)
+    *results, tail = _shell(env, script).split("\0")
+    if tail or len(results) != len(commands):
+        raise RuntimeError("Incomplete ADB read batch")
+    return [result.strip() for result in results]
+
+
 def _foreground(env: interface.AsyncEnv) -> str:
     activity, response = adb_utils.get_current_activity(env.controller)
     adb_utils.check_ok(response)
@@ -87,10 +97,9 @@ class WifiAndApp(SystemWifiTurnOn):
             "scenario": "available",
         }
 
-    def _inventory(self, env: interface.AsyncEnv, *flags: str) -> frozenset[str]:
-        lines = _shell(
-            env, "pm", "list", "packages", *flags, "--user", "0"
-        ).splitlines()
+    @staticmethod
+    def _inventory(output: str) -> frozenset[str]:
+        lines = output.splitlines()
         if not all(line.startswith("package:") for line in lines):
             raise RuntimeError("Malformed package inventory")
         return frozenset(line.removeprefix("package:") for line in lines)
@@ -98,29 +107,24 @@ class WifiAndApp(SystemWifiTurnOn):
     def _fixture(
         self, env: interface.AsyncEnv
     ) -> tuple[frozenset[str], frozenset[str], bool]:
-        if _shell(env, "am", "get-current-user") != "0":
+        user, installed, disabled_list, launcher = _read_batch(
+            env,
+            "am get-current-user",
+            "pm list packages --user 0",
+            "pm list packages -d --user 0",
+            "cmd package resolve-activity --brief -a android.intent.action.MAIN "
+            f"-c android.intent.category.LAUNCHER -p {self.package}",
+        )
+        if user != "0":
             raise RuntimeError("Expected Android user 0")
-        packages = self._inventory(env)
-        disabled = self._inventory(env, "-d")
+        packages = self._inventory(installed)
+        disabled = self._inventory(disabled_list)
         if (
             not {"android", "com.android.settings"} <= packages
             or not disabled <= packages
         ):
             raise RuntimeError("Inconsistent package inventory")
         available = self.package in packages - disabled
-        launcher = _shell(
-            env,
-            "cmd",
-            "package",
-            "resolve-activity",
-            "--brief",
-            "-a",
-            "android.intent.action.MAIN",
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "-p",
-            self.package,
-        )
         if available:
             if not launcher or not launcher.splitlines()[-1].startswith(
                 self.package + "/"
@@ -152,8 +156,8 @@ class WifiAndApp(SystemWifiTurnOn):
 
 def _wifi_enabled(env: interface.AsyncEnv) -> bool | None:
     """Only accept matching service and settings evidence."""
-    service = _shell(env, "cmd", "wifi", "status").splitlines()
-    setting = _shell(env, "settings", "get", "global", "wifi_on")
+    status, setting = _read_batch(env, "cmd wifi status", "settings get global wifi_on")
+    service = status.splitlines()
     if not service or setting not in ("0", "1", "2"):
         return None
     enabled = setting != "0"

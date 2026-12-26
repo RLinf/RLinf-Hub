@@ -588,20 +588,20 @@ def _encode_trace(source):
 
     from android_world_adapter import video
 
+    from tests.test_video import frame
+
     recorder = video.EmulatorVideo(source.directory, 0)
     recorder.lossless = source.lossless
 
     def frames():
-        for _, image in source.history:
-            h, w = image.shape[:2]
-            yield SimpleNamespace(
-                format=SimpleNamespace(width=w, height=h), image=image.tobytes()
-            )
+        for seq, (_, image) in enumerate(source.history):
+            yield frame(image, seq)
         recorder.stop.set()
 
     recorder.stream = frames()
     stamps = iter([t for t, _ in source.history] + [time.perf_counter()])
-    with patch.object(video, "time", SimpleNamespace(perf_counter=stamps.__next__)):
+    clock = SimpleNamespace(perf_counter=stamps.__next__, time_ns=time.time_ns)
+    with patch.object(video, "time", clock):
         recorder._run()
     recorder.check()
 
@@ -808,12 +808,14 @@ def test_editor_view_keeps_original_video_and_detects_transient_outside_changes(
     assert interaction.EditorView.read(state) != view
 
 
-def test_unused_editor_capability_still_requires_raw_admission(tmp_path):
+@pytest.mark.parametrize("editor", [False, True])
+def test_unused_experiments_record_losslessly_and_keep_raw_admission(tmp_path, editor):
     from android_world_adapter.trajectory import sample_trajectory
 
     from tests.test_admission import verify_switch
 
     s = session(tmp_path / "full")
+    s.experimental_recheck = not editor
     s.video.close = lambda: _encode_trace(s.video)
     backend = traced_backend(DONE)
     backend.with_schema = lambda schema: backend
@@ -823,10 +825,11 @@ def test_unused_editor_capability_still_requires_raw_admission(tmp_path):
         max_steps=1,
         constrained=True,
         codec=collect.collection_codec(
-            experimental_actions=True, structured_editor=True
+            experimental_actions=editor, structured_editor=editor
         ),
         verify=verify_switch,
     )
-    assert s.structured_editor and s.video.lossless
+    assert s.structured_editor is editor and s.video.lossless
+    assert (s.video.directory / "screen.rgb.sha256").is_file()
     assert not list(s.video.directory.glob("*-raw.png"))
     assert result.trainable and result.reward == 0, (result.detail, result.exclusions)

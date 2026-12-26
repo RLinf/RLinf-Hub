@@ -449,6 +449,10 @@ class ControlMismatch(StaleObservation):
     """The accessible controls differ within the same context."""
 
 
+class PassiveControlDrift(ControlMismatch):
+    """Discard this decision. Only a fresh episode may replace it."""
+
+
 class PixelMismatch(StaleObservation):
     """Only pixels differed during all pre-dispatch checks."""
 
@@ -519,6 +523,18 @@ def validate_dispatch_state(
             ):
                 raise StaleObservation("Unresolved or changed touch target")
         if state.ui_elements != expected.ui_elements:
+            # Classify only the first read. Never ignore a prior pixel conflict.
+            if not check and action is not None and action.type == "click":
+                from .regional import tap_region
+
+                region = tap_region(expected.forest, [state.forest], action, size)
+                if (
+                    region
+                    and region.passive
+                    and region.compare(expected.pixels, state.pixels)
+                    in ("same", "passive")
+                ):
+                    raise PassiveControlDrift("Passive system label changed before tap")
             raise ControlMismatch("Observation changed during inference: controls")
         same_pixels = (
             session.video.same_pixels(state.pixels, expected.pixels)

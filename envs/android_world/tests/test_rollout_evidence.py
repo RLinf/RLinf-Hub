@@ -119,6 +119,7 @@ def test_preparation_requires_an_unoccupied_centre():
 def test_shadow_read_does_not_replace_the_trained_effect(monkeypatch, tmp_path):
     from android_world_adapter.observations import read_events
     from android_world_adapter.trajectory import ObservationPolicy
+
     from tests import rollout_evidence
     from tests import test_admission as fixture
 
@@ -183,6 +184,7 @@ def test_checked_probe_reads_each_tree_and_never_substitutes_for_pixels(
     from android_world_adapter import collect, device_evidence
     from android_world_adapter.sampling import Action
     from android_world_adapter.touch import owner_at
+
     from tests.test_video_recovery import preference_row
 
     before = preference_row()
@@ -262,6 +264,7 @@ def test_frame_witness_cannot_turn_a_pending_effect_into_success(monkeypatch):
     from types import SimpleNamespace as NS
 
     from android_world_adapter import observations
+
     from tests import rollout_evidence as evidence
 
     class Probe:

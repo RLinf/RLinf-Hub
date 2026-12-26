@@ -57,30 +57,27 @@ class Phone(WifiDevice):
         if adb_call.HasField("get_current_activity"):
             response.get_current_activity.full_activity = self.activity + "/.Main"
         args = list(adb_call.generic.args)[1:]
-        if args == ["am", "get-current-user"]:
-            response.generic.output = b"0"
-        elif args == ["pm", "list", "packages", "--user", "0"]:
-            response.generic.output = "\n".join(
-                "package:" + p for p in self.packages
-            ).encode()
-        elif args == ["pm", "list", "packages", "-d", "--user", "0"]:
-            response.generic.output = (
-                "package:" + PACKAGE if self.disabled else ""
-            ).encode()
-        elif args[:3] == ["cmd", "package", "resolve-activity"]:
-            response.generic.output = (
+        if args and "am get-current-user" in args[0]:
+            assert f"android.intent.category.LAUNCHER -p {PACKAGE}" in args[0]
+            installed = "\n".join("package:" + p for p in self.packages)
+            disabled = "package:" + PACKAGE if self.disabled else ""
+            launcher = (
                 PACKAGE + "/.Main"
-                if args[-1] in self.packages and not self.disabled
+                if PACKAGE in self.packages and not self.disabled
                 else "No activity found"
-            ).encode()
+            )
+            fields = ("0", installed, disabled, launcher, "")
+            response.generic.output = "\0".join(fields).encode()
         elif args == ["am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS"]:
             self.activity = "com.android.settings"
             self.screen = "Display"
             response.generic.output = b"Status: ok\nActivity: com.android.settings/.Settings$DisplaySettingsActivity"
-        elif args == ["cmd", "wifi", "status"]:
-            response.generic.output = self.service or (
+        elif args and "cmd wifi status" in args[0]:
+            service = self.service or (
                 b"Wifi is enabled" if self.wifi else b"Wifi is disabled"
             )
+            setting = b"1" if self.wifi else b"0"
+            response.generic.output = b"\0".join((service, setting, b""))
         elif args == ["dumpsys", "activity", "activities"]:
             response.generic.output = f"topResumedActivity=ActivityRecord{{123 u0 {self.resumed or self.activity}/.Main t1}}".encode()
         return response

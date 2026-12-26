@@ -36,6 +36,12 @@ from android_world_adapter.trajectory import (
 )
 from android_world_adapter.video import VideoSession
 
+_UNDISPATCHED_DRIFT = {
+    "undispatched_pixel_drift",
+    "undispatched_passive_drift",
+    "undispatched_recheck_rejected",
+}
+
 
 def _slot(group_id, size, position, original=None):
     if original is None:
@@ -81,7 +87,7 @@ class GroupResult:
                 continue
             final = self.episodes[slot - 1]
             if (
-                original.environment_fault == "undispatched_pixel_drift"
+                original.environment_fault in _UNDISPATCHED_DRIFT
                 and final.trainable
                 and _recipe(original) != _recipe(final)
             ):
@@ -184,7 +190,7 @@ def replaceable(ep: TrajectoryResult) -> bool:
             and last.output is None
         )
     if not (
-        ep.environment_fault == "undispatched_pixel_drift"
+        ep.environment_fault in _UNDISPATCHED_DRIFT
         and ep.status == "dispatch_error"
         and ep.label == "sampling_drift"
         and last.action is not None

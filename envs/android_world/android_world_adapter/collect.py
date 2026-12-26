@@ -16,7 +16,7 @@
 
 import json
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 
 from android_world.task_evals.single.clock import ClockTimerEntry
@@ -30,6 +30,7 @@ from .groups import GroupResult, TrainingBudget, sample_group
 from .phone_tasks import WifiAndApp, _wifi_enabled, verify_wifi_app
 from .sampling import InferenceBackend
 from .trajectory import JsonActionCodec, ObservationPolicy, TrajectoryResult
+from .video import Selection
 
 
 def _witness(s):
@@ -131,6 +132,7 @@ def _entry(i: int, ep: TrajectoryResult, retry: bool = False) -> dict:
         "eligible": ep.trainable,
         "replies": sum(step.output is not None for step in ep.steps),
         "environment_fault": ep.environment_fault,
+        "regional_rejection": ep.regional_rejection,
     }
 
 
@@ -174,6 +176,8 @@ def collect_group(
     experiment: bool = False,
     regional_recheck: bool = False,
     snapshot: bool = False,
+    restore_budget_s: int = 0,
+    post_search_timeout: float | None = None,
     retry_environment: bool = False,
     experimental_actions: bool = False,
     structured_editor: bool = False,
@@ -187,6 +191,8 @@ def collect_group(
     owns export and must check GroupResult.trainable. In experiment mode,
     attempt every registered position and retain a ledger of all outcomes.
     A regional recheck can continue an experiment but excludes it from training.
+    Reserve restore_budget_s seconds for reaching the first snapshot request.
+    post_search_timeout extends only the search for a stable post-action frame.
     Actual experimental actions and selected editor views exclude the episode.
     Training batches stop a group once a final slot is ineligible.
     """
@@ -204,10 +210,15 @@ def collect_group(
         raise ValueError("Regional rechecks require experiment mode")
     if type(snapshot) is not bool or type(retry_environment) is not bool:
         raise ValueError("Expected boolean snapshot and retry flags")
+    if type(restore_budget_s) is not int or not 0 <= restore_budget_s < 60:
+        raise ValueError("Expected a restore budget of 0 to 59 whole seconds")
+    if restore_budget_s and not snapshot:
+        raise ValueError("A restore budget requires snapshots")
     if type(size) is not int or size < 2:
         raise ValueError("Comparisons require at least two episodes")
     if budget is not None and (experiment or name in ("timer", "draft")):
         raise ValueError("Training requires a verified task outside experiment mode")
+    selection = Selection(post_search_timeout=post_search_timeout)
     task_factory, apps, scenario = _fixture(name)
     folder.mkdir(parents=True, exist_ok=False)
     probe = _experimental_probe if experimental_actions else _probe
@@ -228,22 +239,37 @@ def collect_group(
         plan["experimental_actions"] = True
     if structured_editor:
         plan["structured_editor"] = True
-    storage = (
-        tempfile.TemporaryDirectory(prefix="aw-parent-") if snapshot else nullcontext()
-    )
-    with storage as home:
+    if post_search_timeout is not None:
+        plan["post_search_timeout"] = post_search_timeout
+    with ExitStack() as storage:
         if snapshot:
-            from .snapshot import Branch, Snapshot
+            from .snapshot import Branch, InsufficientStartTime, Snapshot
 
-            try:
-                parent = Snapshot(
+            plan["restore_budget_s"] = restore_budget_s
+
+            def build_parent(directory):
+                home = storage.enter_context(
+                    tempfile.TemporaryDirectory(prefix="aw-parent-")
+                )
+                return Snapshot(
                     Path(home),
-                    folder / "parent",
+                    folder / directory,
                     policy,
                     console_port=console_port,
                     grpc_port=grpc_port,
+                    restore_budget_s=restore_budget_s,
                     **options,
                 )
+
+            try:
+                try:
+                    parent = build_parent("parent")
+                except InsufficientStartTime as exc:
+                    if getattr(exc, "__notes__", None):
+                        raise  # Cleanup failed.
+                    storage.close()
+                    plan["parent_retry"] = str(exc)
+                    parent = build_parent("parent-retry")
             except Exception as exc:
                 # No candidate was sampled. Keep this group in the denominator.
                 cause = exc.__cause__ or exc
@@ -274,6 +300,8 @@ def collect_group(
                     **options,
                 )
             session.experimental_recheck = regional_recheck
+            if post_search_timeout is not None:
+                session.selection = selection
             return session
 
         group = sample_group(
@@ -328,6 +356,8 @@ def collect_training_batch(
     size: int,
     episode_budget: int,
     seed: int = 9127,
+    restore_budget_s: int = 0,
+    post_search_timeout: float | None = None,
     retry_environment: bool = False,
 ) -> list[Path]:
     """Export intact snapshot groups under a fixed attempt cap, including retries.
@@ -359,6 +389,8 @@ def collect_training_batch(
             size=size,
             seed=seed,
             snapshot=True,
+            restore_budget_s=restore_budget_s,
+            post_search_timeout=post_search_timeout,
             retry_environment=retry_environment,
             budget=budget,
         )

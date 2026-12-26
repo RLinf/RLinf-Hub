@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 
 import grpc
@@ -34,9 +35,12 @@ from .action_region import Rule, delta, point, select
 from .admission import Effect, claim, digest, encode, input_record
 from .click_target import resolve_click
 from .observations import same_context, same_controls
-from .sampling import normalized_point
-from .session import AndroidWorldSession
+from .sampling import PixelMismatch, normalized_point
+from .session import AndroidWorldSession, SessionFailure
 from .touch import TOUCH, owner_at, previous_touch
+
+# The local emulator timestamps frames on the host's Unix clock, in microseconds.
+_CLOCK_TICK = max(time.get_clock_info("time").resolution, 1e-6)
 
 
 def region_image(rgb):
@@ -138,6 +142,7 @@ class EmulatorVideo:
         self.history = deque(maxlen=1440)
         # Keep change times independently of the rolling thumbnail buffer.
         self.pixel_changes = []
+        self.source_frames = []
         self.latest = self.anchor = self.error = None
         self.last_change = self.last_pixel_change = self.origin = None
         self.editor = self.editor_change = None
@@ -193,6 +198,21 @@ class EmulatorVideo:
             self.latest = (now, rgb, thumb)
             self.cv.notify_all()
 
+    def source_windows(self):
+        """Bound possible display changes on the recorder's monotonic timeline."""
+        # The reader samples the wall clock second. Use the largest observed
+        # offset plus one clock tick to avoid dating a late frame too recently.
+        origin = max(
+            (f["wall_ns"] / 1e9 - f["pts"] for f in self.source_frames), default=0
+        )
+        changes = set(self.pixel_changes)
+        for previous, frame in pairwise(self.source_frames):
+            gap = frame["seq"] != previous["seq"] + 1
+            if gap or frame["pts"] in changes:
+                # A missing frame could have changed the display and reverted it.
+                first = previous if gap else frame
+                yield first["timestamp_us"] / 1e6 - origin - _CLOCK_TICK, frame["pts"]
+
     def _encode_stream(self, mux):
         from av import VideoFrame
 
@@ -221,8 +241,7 @@ class EmulatorVideo:
         try:
             for msg in self.stream:
                 now = time.perf_counter()
-                if self.stop.is_set():
-                    break
+                wall_ns = time.time_ns()
                 w, h = msg.format.width, msg.format.height
                 if not msg.image or len(msg.image) != w * h * 3:
                     raise RuntimeError("Empty or invalid display")
@@ -235,6 +254,21 @@ class EmulatorVideo:
                 # A selected frame and its MP4 sample must share a unique timestamp.
                 if pts <= last:
                     raise RuntimeError("Ambiguous video timestamp")
+                if not 0 < msg.timestampUs <= wall_ns // 1000 + _CLOCK_TICK * 1e6:
+                    raise RuntimeError("Invalid emulator frame time")
+                if self.source_frames and (
+                    msg.seq <= self.source_frames[-1]["seq"]
+                    or msg.timestampUs < self.source_frames[-1]["timestamp_us"]
+                ):
+                    raise RuntimeError("Emulator frame order changed")
+                self.source_frames.append(
+                    {
+                        "pts": now - self.origin,
+                        "seq": msg.seq,
+                        "timestamp_us": msg.timestampUs,
+                        "wall_ns": wall_ns,
+                    }
+                )
                 rgb = np.frombuffer(msg.image, np.uint8).reshape(h, w, 3)
                 self._publish(now, rgb)
                 write(rgb, pts)
@@ -249,6 +283,8 @@ class EmulatorVideo:
                 mux.mux(encoder.encode())
         if not self.stop.is_set():
             raise RuntimeError("Video stream ended unexpectedly")
+        # The synthetic hold at the end of the MP4 is not a source frame.
+        (self.directory / "screen.frames.json").write_bytes(encode(self.source_frames))
         if self.lossless:
             (self.directory / "screen.rgb.sha256").write_bytes(source.digest())
 
@@ -274,6 +310,10 @@ class EmulatorVideo:
             if self.thread.is_alive():
                 raise RuntimeError("Video encoder did not stop")
         self.check()
+
+
+class HandoffDrift(PixelMismatch):
+    """The live display vetoed the first ADB call before transport."""
 
 
 class VideoSession(AndroidWorldSession):
@@ -604,7 +644,10 @@ class VideoSession(AndroidWorldSession):
                     and self.video.editor_change
                     > self.video.origin + self.selected["verified"]
                 ):
-                    raise RuntimeError("Display changed before ADB handoff")
+                    message = "Display changed before ADB handoff"
+                    if not calls and not self.exclusions and self.video.editor is None:
+                        raise HandoffDrift(message)
+                    raise RuntimeError(message)
                 stamp = self.video.last_pixel_change
                 if stamp is not None:
                     entry["last_pixel_change"] = stamp - self.video.origin
@@ -652,6 +695,7 @@ class VideoSession(AndroidWorldSession):
         self.log("dispatch", action=action.action_type, action_id=action_id)
         record["calls"] = []
         self._sending = armed
+        failure = "dispatch_unknown"
         try:
             transition = super().step(action)
             calls = record["calls"]
@@ -667,10 +711,15 @@ class VideoSession(AndroidWorldSession):
             record["receipt"] = time.perf_counter() - self.video.origin
             self.log("receipt", action_id=action_id, calls=len(calls))
             return transition
+        except SessionFailure as exc:
+            if isinstance(exc.__cause__, HandoffDrift):
+                failure = "dispatch_aborted"
+                raise exc.__cause__ from None
+            raise
         finally:
             self._sending = None
             if "receipt" not in record:
-                self.log("dispatch_unknown", action_id=action_id)
+                self.log(failure, action_id=action_id)
 
     def _consume_reply(self):
         """Both recovery modes get at most one attempt before dispatch."""
@@ -733,6 +782,8 @@ class VideoSession(AndroidWorldSession):
         started, reply = self._consume_reply()
 
         def reject(reason):
+            if self.records:
+                self.records[-1]["regional_rejection"] = reason
             self.log("regional_rejected", frame=self.requests - 1, reason=reason)
 
         if (

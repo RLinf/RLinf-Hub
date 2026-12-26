@@ -14,11 +14,15 @@
 
 """Video selection, timestamps, refusal metrics and recording lifecycle."""
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from android_env.proto import emulator_controller_pb2 as pb
+from android_world_adapter.admission import _EpisodeChecks
 from android_world_adapter.groups import GroupResult
+from android_world_adapter.observations import Evidence
 from android_world_adapter.replay_video import decode, select
 from android_world_adapter.trajectory import TrajectoryResult
 from android_world_adapter.video import EmulatorVideo, Selection, changed
@@ -79,16 +83,23 @@ def test_refusal_metrics_exclude_unscored():
     }
 
 
+def frame(rgb, seq, timestamp_us=None):
+    h, w = rgb.shape[:2]
+    return pb.Image(
+        seq=seq,
+        timestampUs=time.time_ns() // 1000 if timestamp_us is None else timestamp_us,
+        image=rgb.tobytes(),
+        format=pb.ImageFormat(width=w, height=h, format=pb.ImageFormat.RGB888),
+    )
+
+
 def test_real_mp4_static_and_transition(tmp_path):
     pytest.importorskip("av")
     video = EmulatorVideo(tmp_path, 0)
 
     def stream():
-        for value in (0, 200):
-            yield SimpleNamespace(
-                format=SimpleNamespace(width=108, height=240),
-                image=np.full((240, 108, 3), value, np.uint8).tobytes(),
-            )
+        for seq, value in enumerate((0, 200)):
+            yield frame(np.full((240, 108, 3), value, np.uint8), seq)
         video.stop.set()
 
     video.stream = stream()
@@ -99,6 +110,42 @@ def test_real_mp4_static_and_transition(tmp_path):
     assert frames[0].mean() < 5 and frames[-1].mean() > 190
 
 
+@pytest.mark.parametrize(
+    "sequence,expected",
+    [
+        # The last two frames arrive after handoff at 1 s. Only the source
+        # can distinguish a late pulse from a legitimate action animation.
+        ([(1, 0.9, 200), (2, 0.95, 0)], False),
+        ([(2, 1.1, 0), (3, 1.2, 0)], False),
+        ([(1, 1.1, 200), (3, 1.2, 0)], True),
+    ],
+)
+def test_source_window_at_handoff(tmp_path, monkeypatch, sequence, expected):
+    pytest.importorskip("av")
+    recorder = EmulatorVideo(tmp_path, 0)
+    arrivals = iter((10.0, 11.2, 11.3, 11.4))
+    walls = iter((100_000_000_000, 101_200_000_000, 101_300_000_000))
+    clock = SimpleNamespace(perf_counter=arrivals.__next__, time_ns=walls.__next__)
+    monkeypatch.setattr("android_world_adapter.video.time", clock)
+
+    def stream():
+        for seq, generated, value in [(0, 0, 0), *sequence]:
+            yield frame(
+                np.full((240, 108, 3), value, np.uint8),
+                seq,
+                int((100 + generated) * 1e6),
+            )
+        recorder.stop.set()
+
+    recorder.stream = stream()
+    recorder._run()
+    recorder.check()
+    events = Evidence([{"event": "selected", "pts": 0.0, "tree": "start.json"}])
+    checks = _EpisodeChecks(tmp_path, [], events, {}, recorder.pixel_changes)
+    assert checks.recording_matches(recorder, editor=False)
+    assert checks.unchanged(0.0, 1.0) is expected
+
+
 @pytest.mark.parametrize("lossless", [False, True])
 def test_colliding_pts_never_publish_the_second_frame(tmp_path, monkeypatch, lossless):
     pytest.importorskip("av")
@@ -107,13 +154,12 @@ def test_colliding_pts_never_publish_the_second_frame(tmp_path, monkeypatch, los
     recorder = EmulatorVideo(tmp_path, 0)
     recorder.lossless = lossless
     recorder.stream = (
-        SimpleNamespace(
-            format=SimpleNamespace(width=108, height=240),
-            image=np.full((240, 108, 3), gray, np.uint8).tobytes(),
-        )
-        for gray in (0, 225)
+        frame(np.full((240, 108, 3), gray, np.uint8), seq)
+        for seq, gray in enumerate((0, 225))
     )
-    monkeypatch.setattr(video, "time", SimpleNamespace(perf_counter=lambda: 1.0))
+    monkeypatch.setattr(
+        video, "time", SimpleNamespace(perf_counter=lambda: 1.0, time_ns=time.time_ns)
+    )
     recorder._run()
     with pytest.raises(RuntimeError, match="Ambiguous video timestamp"):
         recorder.check()
@@ -170,10 +216,8 @@ def test_lossless_editor_replay_checks_all_intervening_frames(tmp_path):
     pulse[15, 25, 1] ^= 1
 
     def stream():
-        for rgb in (base, pulse, base, base):
-            yield SimpleNamespace(
-                format=SimpleNamespace(width=108, height=240), image=rgb.tobytes()
-            )
+        for seq, rgb in enumerate((base, pulse, base, base)):
+            yield frame(rgb, seq)
         video.stop.set()
 
     video.stream = stream()

@@ -261,8 +261,12 @@ def test_ambiguous_group_never_exported(tmp_path, fault):
         assert "unconfirmed_dispatch" in episode.detail
     elif fault == "terminal_changed":
         assert episode.status == "terminal_consistency_error"
+    elif fault == "handoff_changed":
+        assert episode.label == "sampling_drift"
+        assert episode.environment_fault == "undispatched_pixel_drift"
     else:
         assert episode.label == "unconfirmed_dispatch"
+        assert episode.environment_fault is None
     assert len(devices[0].env.taps) == int(fault != "handoff_changed")
     with pytest.raises(ValueError):
         export_group(group, path)

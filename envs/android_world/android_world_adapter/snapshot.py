@@ -131,10 +131,28 @@ class Attached:
         self.pool.shutdown()
 
 
+class InsufficientStartTime(TimeoutError):
+    """The parent cannot fit the requested restore budget in its start minute."""
+
+
+def _save(port, target, restore_budget_s):
+    # Count guest seconds. Copying the stopped AVD does not advance its clock.
+    epoch = int(adb(port, "shell", "date +%s"))
+    remaining = (target // 60 + 1) * 60 - epoch
+    if remaining <= restore_budget_s:
+        raise InsufficientStartTime(
+            f"{remaining}s left in start minute, need >{restore_budget_s}s"
+        )
+    adb(port, "emu", "avd", "snapshot", "save", "ready")
+    if "ready" not in adb(port, "emu", "avd", "snapshot", "list"):
+        raise RuntimeError("Failed to save snapshot")
+    return epoch
+
+
 class Snapshot:
     """Create one parent and seal its disks after the emulator has exited."""
 
-    def __init__(self, home, parent, policy, **options):
+    def __init__(self, home, parent, policy, *, restore_budget_s=0, **options):
         self.home = home
         self.options = options
         self.port = options["console_port"]
@@ -151,10 +169,7 @@ class Snapshot:
             self.target = s.conditions.target
             self.task = deepcopy(s.task)
             self.boot = boot(self.port)
-            self.epoch = int(adb(self.port, "shell", "date +%s"))
-            adb(self.port, "emu", "avd", "snapshot", "save", "ready")
-            if "ready" not in adb(self.port, "emu", "avd", "snapshot", "list"):
-                raise RuntimeError("Failed to save snapshot")
+            self.epoch = _save(self.port, self.target, restore_budget_s)
         if not (home / self.avd / "snapshots/ready/snapshot.pb").is_file():
             raise RuntimeError("Missing snapshot")
         self.identity = digest(encode(_files(home)))

@@ -364,16 +364,29 @@ def test_wifi_read_timeout_retries_without_restarting_shared_adb(
         calls.append(cmd)
         if len(calls) == 1:
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-        return b"Wifi is disabled\n" if "status" in cmd else b"0\n"
+        return b"Wifi is disabled\n\0" + b"0\n\0"
 
     monkeypatch.setattr(subprocess, "check_output", read)
     device = SimpleNamespace(
         controller=SimpleNamespace(execute_adb_call=adb_parser.parse)
     )
     assert _wifi_enabled(device) is False
-    first, retry, settings = calls
-    assert first == retry and first[-2:] == ["wifi", "status"]
-    assert settings[-1] == "wifi_on"
+    first, retry = calls
+    assert first == retry
+    assert "cmd wifi status" in first[-1] and "settings get global wifi_on" in first[-1]
+
+
+def test_truncated_wifi_read_cannot_confirm_a_miss(monkeypatch, adb_parser):
+    from android_world_adapter.phone_tasks import _wifi_enabled
+
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *_a, **_kw: b"Wifi is disabled\n\0" + b"0"
+    )
+    device = SimpleNamespace(
+        controller=SimpleNamespace(execute_adb_call=adb_parser.parse)
+    )
+    with pytest.raises(RuntimeError, match="Incomplete ADB read batch"):
+        _wifi_enabled(device)
 
 
 @pytest.mark.parametrize(
@@ -552,6 +565,29 @@ def test_only_stale_undispatched_decisions_can_be_resampled(changes_again):
         assert result.steps[0].observation.ui_elements[0].text == "Wi-Fi False"
         assert result.steps[0].observation is result.steps[0].transition.observation
         assert len(result.steps) == 2 and len(calls) == 3
+
+
+def test_first_observation_includes_refresh_during_backend_setup():
+    session = episode()
+    replies = iter([CLICK, DONE])
+
+    class Backend:
+        def with_schema(self, schema):
+            session.env.target = "Use Wi-Fi"
+            return self
+
+        def __call__(self, png, prompt):
+            return ModelOutput(next(replies))
+
+    result = sample_trajectory(
+        session,
+        Backend(),
+        constrained=True,
+        max_steps=2,
+        policy=ObservationPolicy(max_replans=0),
+    )
+    assert result.reward == 1 and session.env.taps == [(12, 3)]
+    assert result.steps[0].observation.ui_elements[0].text == "Use Wi-Fi False"
 
 
 @pytest.mark.parametrize("normalized", [True, False])
@@ -1164,19 +1200,35 @@ def test_missing_launch_mapping_is_not_offered_in_either_scenario(monkeypatch):
 
 def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
     parents = []
+    branches = []
+    # The first clone is too late for a 22 s restore. Only its replacement
+    # may be saved and used for the two positions and the existing slot retry.
+    readings = iter(("40", "13"))
+    saves = []
+
+    def adb(port, *args):
+        if args == ("shell", "date +%s"):
+            return next(readings)
+        if args[-2:] == ("save", "ready"):
+            saves.append(parents[-1])
+        return "ready"
 
     def parent(home, *args, **kwargs):
+        assert all(not previous.exists() for previous in parents)
         parents.append(home)
+        snapshot._save(kwargs["console_port"], 0, kwargs["restore_budget_s"])
         return home
 
     def branch(home, directory):
         assert home.is_dir()
         s = episode()
+        branches.append(s)
         if directory.name == "2":
             s.env.target = "different"
         return s
 
     calls = chat_replies(monkeypatch, DONE, DONE)
+    monkeypatch.setattr(snapshot, "adb", adb)
     monkeypatch.setattr(snapshot, "Snapshot", parent)
     monkeypatch.setattr(snapshot, "Branch", branch)
     monkeypatch.setattr(collect, "_verify", lambda *_: "miss")
@@ -1185,6 +1237,8 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
         "clock-available",
         SGLangBackend("served-model"),
         snapshot=True,
+        restore_budget_s=22,
+        post_search_timeout=45,
         retry_environment=True,
     )
     ledger = json.loads((tmp_path / "out/experiment.json").read_text())
@@ -1207,7 +1261,12 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
         )
         excluded = ("double_tap", "scroll", "swipe", "keyboard_enter", "input_text")
         assert not any(kind in prompt for kind in excluded)
-    assert not parents[0].exists() and len(parents) == 1
+    assert len(parents) == 2 and saves == [parents[1]]
+    assert len(branches) == 3 and ledger["post_search_timeout"] == 45
+    for branch in branches:
+        assert branch.selection.observation_limits(False) == (30, 1.2)
+        assert branch.selection.observation_limits(True) == (45, 1.2)
+    assert not parents[1].exists() and ledger["parent_retry"]
     assert [s["directory"] for s in ledger["slots"]] == ["1", "2-retry"]
     assert ledger["replaced"][0]["environment_fault"] == "start_drift"
     assert ledger["selection"]["first"]["negative"] == 1
@@ -1215,8 +1274,16 @@ def test_snapshot_ledger_and_cleanup(monkeypatch, tmp_path):
     assert not g.trainable
 
 
-def test_failed_parent_aborts_without_substituting_cold_starts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("late", [False, True])
+def test_failed_parent_aborts_without_substituting_cold_starts(
+    monkeypatch, tmp_path, late
+):
+    attempts = []
+
     def fail(*args, **kwargs):
+        attempts.append(args[1].name)
+        if late:
+            raise snapshot.InsufficientStartTime("start minute exhausted")
         raise TimeoutError("not quiet")
 
     monkeypatch.setattr(snapshot, "Snapshot", fail)
@@ -1228,5 +1295,6 @@ def test_failed_parent_aborts_without_substituting_cold_starts(monkeypatch, tmp_
             tmp_path, "clock-available", snapshot=True, retry_environment=True, size=8
         )
     ledger = json.loads((tmp_path / "out/experiment.json").read_text())
+    assert attempts == (["parent", "parent-retry"] if late else ["parent"])
     assert ledger["group_status"] == "parent_error" and not ledger["trainable"]
     assert ledger["requested"] == 8 and not ledger["slots"]

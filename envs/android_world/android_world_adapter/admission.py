@@ -191,6 +191,7 @@ class _EpisodeChecks:
         self.sequence = sequence
 
     def recording_matches(self, video, editor):
+        self.source_windows = tuple(video.source_windows())
         lossless = (
             getattr(video, "lossless", False) or "screen.rgb.sha256" in self.files
         )
@@ -209,6 +210,17 @@ class _EpisodeChecks:
         )
         self.changes.sort()
         return valid
+
+    def unchanged(self, start, stop):
+        """A gap or a late change can overlap even if both endpoints match."""
+        return (
+            start <= stop
+            and bisect_right(self.changes, start) == bisect_right(self.changes, stop)
+            and not any(
+                received > start and earliest <= stop
+                for earliest, received in self.source_windows
+            )
+        )
 
     def complete_log(self, events, session, steps):
         """Check the extent of the log once. Each turn binds the contents and order."""
@@ -558,11 +570,6 @@ def verify_device_witnesses(record, index, events, root) -> bool:
         return False
 
 
-def _unchanged(changes, start, stop):
-    """Use acquisition times from the joined recorder, including late publications."""
-    return start <= stop and bisect_right(changes, start) == bisect_right(changes, stop)
-
-
 def _stable_until_handoff(record, checks=None):
     """At export the sealed manifest already binds the full recording and event log."""
     kind = (record.get("action") or {}).get("type")
@@ -576,13 +583,13 @@ def _stable_until_handoff(record, checks=None):
         if checks is None:
             return True
         events = checks.evidence.actions.get(record.get("action_id"))
-        return bool(events and _unchanged(checks.changes, start, events[0]["t"]))
+        return bool(events and checks.unchanged(start, events[0]["t"]))
     first = next((c for c in record.get("calls", ()) if c["actuation"]), None)
     change = first and first.get("last_pixel_change")
     return (
         type(change) in (float, int)
         and 0 <= change <= start <= first["sent"]
-        and (checks is None or _unchanged(checks.changes, start, first["sent"]))
+        and (checks is None or checks.unchanged(start, first["sent"]))
     )
 
 
@@ -752,9 +759,7 @@ def seal_episode(session, result, goal):
         elif (
             not editor
             and kinds["evaluation"]
-            and not _unchanged(
-                checks.changes, endpoint["pts"], kinds["evaluation"][0]["t"]
-            )
+            and not checks.unchanged(endpoint["pts"], kinds["evaluation"][0]["t"])
         ):
             # Also covers the last post-action state at the step limit.
             reasons.add("unverified_display_window")
@@ -768,7 +773,7 @@ def seal_episode(session, result, goal):
     )
     if not verify_terminal(evidence, files, result, goal=goal, prompts=prompts):
         reasons.add("unverified_terminal")
-    if kinds["dispatch_unknown"]:
+    if kinds["dispatch_unknown"] or kinds["dispatch_aborted"]:
         reasons.add("unconfirmed_dispatch")
     if kinds["repeat_blocked"]:
         reasons.add("repeat_touch")

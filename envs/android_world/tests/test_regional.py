@@ -206,8 +206,19 @@ def test_cold_experimental_recheck(case, monkeypatch, tmp_path):
         assert s.recheck_experimental_tap(SIZE, ref, TAP) is None
         assert len(list(tmp_path.glob("*regional*.png"))) == 2
     else:
-        with pytest.raises(sampling.StaleObservation):
+        with pytest.raises(sampling.StaleObservation) as caught:
             ep.check_freshness(SIZE)
+        failure = ep.failure(caught.value, "available", None, None)
+        if case == "strict":
+            assert failure.environment_fault == "undispatched_passive_drift"
+            assert failure.regional_rejection is None
+        if case == "changed":
+            assert failure.environment_fault is None  # App pixels also changed.
+        if case in ("unstable", "stream"):
+            assert failure.environment_fault == "undispatched_recheck_rejected"
+            assert failure.regional_rejection == (
+                "changed_on_probe" if case == "unstable" else "stream_device_mismatch"
+            )
         assert not s.exclusions
         if case == "unstable":
             assert len(list(tmp_path.glob("*regional*.png"))) == 2
