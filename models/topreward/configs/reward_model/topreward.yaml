@@ -1,0 +1,12 @@
+# env.train.reward_model for RLinf's wan_libero_<suite>_grpo_openvlaoft recipes, replacing the
+# per-suite ResnetRewModel; added as `+reward_model@env.train.reward_model=topreward` together
+# with `env.train.backend=wan_topreward`. The RLinf recipe stays the primary config because it
+# sets hydra.searchpath, which Hydra rejects in any config but the primary one. The threshold
+# and window are the ones calibrated on LIBERO-Spatial; LIBERO-Object reuses them unchanged.
+type: TOPRewardModel
+from_pretrained: /path/to/Qwen3-VL-8B-Instruct
+success_prob_threshold: 0.46 # exp(log P(" True")) at or above this is a success
+window_frames: 16            # frames per call; a chunk alone does not separate outcomes
+fps: 2.0                     # drives the temporal encoding, via the processor's video_metadata
+dtype: bfloat16
+attn_implementation: eager

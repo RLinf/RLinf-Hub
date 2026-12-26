@@ -91,6 +91,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base) ([LeRobot](https://github.com/huggingface/lerobot)) | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | Inference-only LeRobot SmolVLA (450M) policy adapter via `RLINF_EXT_MODULE` |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Inference-only LIBERO evaluation with a single-task parity check |
+| [TOPReward Frozen-VLM Reward](models/topreward/) | [TOPReward (LeRobot port)](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Frozen Qwen3-VL replaces the per-suite ResNet reward in Wan + OpenVLA-OFT GRPO on LIBERO |
 
 ### Simulators & Benchmarks ([`envs/`](envs/))
 
@@ -103,6 +104,8 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [HumanoidMimicGen G1 Push Button](envs/humanoid_mimicgen/) | [HumanoidMimicGen](https://github.com/NVlabs/humanoidmimicgen) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | Recorded G1 action replay in the native simulator and an RLinf worker |
 | [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | Language-conditioned flower insertion replay |
 | [ALFWorld](envs/alfworld/) | [alfworld/alfworld](https://github.com/alfworld/alfworld) | [@KITE919](https://github.com/KITE919) | `4927f14` | TextWorld commands and reference solution replay on one CPU worker |
+| [RoboTwin adjust_bottle Extra Seeds](envs/robotwin_extra_seeds/) | [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 513 more expert-screened `adjust_bottle` initial states for RLinf's `seeds_path` |
+| [Served World-Model Backend](envs/world_model_remote/) | [vLLM-Omni](https://github.com/vllm-project/vllm-omni) `POST /v1/videos/sync` | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | `backend: remote` for world-model envs: frames come from a model served over HTTP, scoring stays local |
 
 ### Real-World Robots ([`robots/`](robots/))
 
