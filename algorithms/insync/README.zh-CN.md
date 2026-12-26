@@ -109,6 +109,15 @@ python "$RLINF_PATH/examples/reasoning/main_grpo.py" \
 
 每步向环境池发送 `rollout_batch_size × group_size` 份计划，`--workers` 要随之调整。安装 `uv pip install flash-linear-attention` 后，Qwen3.5 的线性注意力层有专用 kernel，训练会快很多。
 
+## 多轮（草稿）
+
+`insync/agent_loop.py`、`insync/advantage.py`、`insync/train_multiturn.py` 和 `configs/qwen3.5-4b-grpo-fsdp-insync-mt.yaml` 是 InSync 的多轮循环及其轮级优势 `insync_turn`，从 [RLinf#2050](https://github.com/RLinf/RLinf/pull/2050) 迁来。它们目前不能在 RLinf `main` 上运行：循环通过 `AgentLoopOutput.multi_modal_inputs` 和 `generate(image_data=...)` 给每轮规划单独一行图像，这是 [RLinf#1891](https://github.com/RLinf/RLinf/pull/1891) 合入前的接口，而 #1891 最终合入的是 Session Server 路径。多轮可用之前还差两件事：
+
+- 把循环迁到 RLinf 的 Session Server 多模态路径上。
+- 在 RLinf 核心合入补齐修复：批次带图像时，为对齐数据并行 rank 而补的行要复制一行图像输入、损失为零，否则某个 rank 会跳过视觉塔，FSDP 会死锁。
+
+`insync_turn` 本身能在 `main` 上运行，测试通过。
+
 ## 验证与结果
 
 按“安装”一节导出 `RLINF_PATH` 后，在 RLinf-Hub 根目录运行离线 CPU 测试：
