@@ -35,7 +35,7 @@ from .action_region import Rule, delta, point, select
 from .admission import Effect, claim, digest, encode, input_record
 from .click_target import resolve_click
 from .observations import same_context, same_controls
-from .sampling import PixelMismatch, normalized_point
+from .sampling import PassiveControlDrift, PixelMismatch, normalized_point
 from .session import AndroidWorldSession, SessionFailure
 from .touch import TOUCH, owner_at, previous_touch
 
@@ -312,8 +312,12 @@ class EmulatorVideo:
         self.check()
 
 
-class HandoffDrift(PixelMismatch):
-    """The live display vetoed the first ADB call before transport."""
+class HandoffDrift(RuntimeError):
+    """A device or video check vetoed the action before transport."""
+
+    def __init__(self, drift: PixelMismatch | PassiveControlDrift):
+        super().__init__(str(drift))
+        self.drift = drift
 
 
 class VideoSession(AndroidWorldSession):
@@ -527,13 +531,17 @@ class VideoSession(AndroidWorldSession):
 
             # Validate the same final read that the native executor will use.
             size = self._validated.pixels.shape[1::-1]
-            live, _ = validate_dispatch_state(
-                self,
-                size,
-                expected=self._validated,
-                action=self._sending,
-                pixel_rechecks=0,
-            )
+            try:
+                live, _ = validate_dispatch_state(
+                    self,
+                    size,
+                    expected=self._validated,
+                    action=self._sending,
+                    pixel_rechecks=0,
+                )
+            except (PixelMismatch, PassiveControlDrift) as exc:
+                # The intent exists, but we have not entered either executor.
+                raise HandoffDrift(exc) from exc
             if extra:
                 return self.interaction.execute(
                     self.env.controller, live, self._sending
@@ -644,10 +652,9 @@ class VideoSession(AndroidWorldSession):
                     and self.video.editor_change
                     > self.video.origin + self.selected["verified"]
                 ):
-                    message = "Display changed before ADB handoff"
-                    if not calls and not self.exclusions and self.video.editor is None:
-                        raise HandoffDrift(message)
-                    raise RuntimeError(message)
+                    raise HandoffDrift(
+                        PixelMismatch("Display changed before ADB handoff")
+                    )
                 stamp = self.video.last_pixel_change
                 if stamp is not None:
                     entry["last_pixel_change"] = stamp - self.video.origin
@@ -712,7 +719,12 @@ class VideoSession(AndroidWorldSession):
             self.log("receipt", action_id=action_id, calls=len(calls))
             return transition
         except SessionFailure as exc:
-            if isinstance(exc.__cause__, HandoffDrift):
+            if (
+                isinstance(exc.__cause__, HandoffDrift)
+                and not record["calls"]
+                and not self.exclusions
+                and self.video.editor is None
+            ):
                 failure = "dispatch_aborted"
                 raise exc.__cause__ from None
             raise
@@ -969,14 +981,20 @@ class VideoSession(AndroidWorldSession):
         return self._finish_recovery(state, pts=history[-1][0] - video.origin)
 
     def check_terminal_video(self, expected):
-        with self.video.cv:
-            self.video.check()
-            if max(
-                self.video.last_change, self.video.visible_change or 0
-            ) > self.video.origin + self.selected[
-                "verified"
-            ] or not self.video.same_pixels(self.video.latest[1], expected.pixels):
-                raise RuntimeError("Display changed during terminal verification")
+        video = self.video
+        with video.cv:
+            video.check()
+            change = max(video.last_change, video.visible_change or 0)
+            matches = video.same_pixels(video.latest[1], expected.pixels)
+            if change <= video.origin + self.selected["verified"] and matches:
+                return
+        self.log(
+            "terminal_drift",
+            verified=self.selected["verified"],
+            last_change=change - video.origin,
+            matches=matches,
+        )
+        raise RuntimeError("Display changed during terminal verification")
 
     def stable_score(self, expected, size):
         """Bracket native grading with fresh observations of the reported state."""
@@ -987,10 +1005,19 @@ class VideoSession(AndroidWorldSession):
             if i:
                 time.sleep(0.45)
             score = self.evaluate()
+            read_at = time.perf_counter() - self.video.origin
             live = self.refresh()
             _validate(live, size)
+            # Preserve the raw read even if the display drifted. Only a later
+            # evaluation can bind the verified pair to a reward.
+            self.log(
+                "native_read",
+                index=i,
+                score=score,
+                tree=self.last_tree,
+                read_at=read_at,
+            )
             self.check_terminal_video(expected)
-            self.log("native_read", index=i, score=score, tree=self.last_tree)
             if (
                 not same_windows(expected, live)
                 or not self._editor_matches(live)

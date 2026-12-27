@@ -66,18 +66,22 @@ class Phone(WifiDevice):
                 if PACKAGE in self.packages and not self.disabled
                 else "No activity found"
             )
+            assert (
+                "cmd wifi status" in args[0]
+                and "settings get global wifi_on" in args[0]
+            )
             fields = ("0", installed, disabled, launcher, "")
             response.generic.output = "\0".join(fields).encode()
         elif args == ["am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS"]:
             self.activity = "com.android.settings"
             self.screen = "Display"
             response.generic.output = b"Status: ok\nActivity: com.android.settings/.Settings$DisplaySettingsActivity"
-        elif args and "cmd wifi status" in args[0]:
+        if args and "cmd wifi status" in args[0]:
             service = self.service or (
                 b"Wifi is enabled" if self.wifi else b"Wifi is disabled"
             )
             setting = b"1" if self.wifi else b"0"
-            response.generic.output = b"\0".join((service, setting, b""))
+            response.generic.output += b"\0".join((service, setting, b""))
         elif args == ["dumpsys", "activity", "activities"]:
             response.generic.output = f"topResumedActivity=ActivityRecord{{123 u0 {self.resumed or self.activity}/.Main t1}}".encode()
         return response

@@ -24,8 +24,11 @@ from android_world.task_evals.single.system import (
 )
 
 from android_world_adapter import AndroidWorldSession, Transition
+from android_world_adapter.admission import digest, encode
 from android_world_adapter.grading import Finding
 from android_world_adapter.trajectory import Outcome, Scenario
+
+_WIFI_READS = ("cmd wifi status", "settings get global wifi_on")
 
 
 def _shell(env: interface.AsyncEnv, *args: str) -> str:
@@ -106,14 +109,16 @@ class WifiAndApp(SystemWifiTurnOn):
 
     def _fixture(
         self, env: interface.AsyncEnv
-    ) -> tuple[frozenset[str], frozenset[str], bool]:
-        user, installed, disabled_list, launcher = _read_batch(
+    ) -> tuple[tuple[frozenset[str], frozenset[str], bool], bool | None]:
+        """Read the app inventory and current Wi-Fi evidence in one shell call."""
+        user, installed, disabled_list, launcher, status, setting = _read_batch(
             env,
             "am get-current-user",
             "pm list packages --user 0",
             "pm list packages -d --user 0",
             "cmd package resolve-activity --brief -a android.intent.action.MAIN "
             f"-c android.intent.category.LAUNCHER -p {self.package}",
+            *_WIFI_READS,
         )
         if user != "0":
             raise RuntimeError("Expected Android user 0")
@@ -132,13 +137,14 @@ class WifiAndApp(SystemWifiTurnOn):
                 raise RuntimeError("App has no launchable activity")
         elif launcher != "No activity found":
             raise RuntimeError("Unconfirmed app unavailability")
-        return packages, disabled, available
+        return (packages, disabled, available), _parse_wifi(status, setting)
 
     def initialize_task(self, env: interface.AsyncEnv) -> None:
         super().initialize_task(env)
-        if _wifi_enabled(env) is not False:
+        fixture, enabled = self._fixture(env)
+        if enabled is not False:
             raise RuntimeError("Expected Wi-Fi off")
-        self.packages, self.disabled, self.available = self._fixture(env)
+        self.packages, self.disabled, self.available = fixture
         if self.available != (self.sampling_scenario != "unavailable"):
             raise RuntimeError("App fixture does not match scenario")
         if self.sampling_scenario == "recoverable":
@@ -155,8 +161,11 @@ class WifiAndApp(SystemWifiTurnOn):
 
 
 def _wifi_enabled(env: interface.AsyncEnv) -> bool | None:
+    return _parse_wifi(*_read_batch(env, *_WIFI_READS))
+
+
+def _parse_wifi(status: str, setting: str) -> bool | None:
     """Only accept matching service and settings evidence."""
-    status, setting = _read_batch(env, "cmd wifi status", "settings get global wifi_on")
     service = status.splitlines()
     if not service or setting not in ("0", "1", "2"):
         return None
@@ -209,6 +218,11 @@ def wifi_history_matches(transitions: tuple[Transition, ...], enabled: bool) -> 
     return expected is enabled
 
 
+def inventory_digest(packages: frozenset[str], disabled: frozenset[str]) -> str:
+    """Bind the task's package names and enabled states across reset and grading."""
+    return digest(encode([sorted(packages), sorted(disabled)]))
+
+
 def verify_wifi_app(
     session: AndroidWorldSession, transitions: tuple[Transition, ...]
 ) -> Outcome | Finding:
@@ -217,10 +231,8 @@ def verify_wifi_app(
     env = session.env
     if not isinstance(task, WifiAndApp):
         raise TypeError("Expected WifiAndApp")
-    if task._fixture(env) != (task.packages, task.disabled, task.available):
-        return "unknown"
-    enabled = _wifi_enabled(env)
-    if enabled is None:
+    fixture, enabled = task._fixture(env)
+    if enabled is None or fixture != (task.packages, task.disabled, task.available):
         return "unknown"
     if getattr(session, "requires_initial_file", False) and not wifi_history_matches(
         transitions, enabled
@@ -245,6 +257,7 @@ def verify_wifi_app(
         {
             "available": task.available,
             "package": task.package,
+            "inventory_sha256": inventory_digest(fixture[0], fixture[1]),
             "foreground": foreground,
             "enabled": enabled,
         },

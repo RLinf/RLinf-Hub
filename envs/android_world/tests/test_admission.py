@@ -234,6 +234,52 @@ def test_history_must_be_the_actual_suffix(tmp_path, foreign):
         assert "unverified_action" in result.detail and result.reward is None
 
 
+def _training_batch(monkeypatch, root, branch, replies, *, size, budget, retry):
+    monkeypatch.setattr(snapshot, "Snapshot", lambda home, *args, **kw: home)
+    monkeypatch.setattr(snapshot, "Branch", branch)
+    monkeypatch.setattr(collect, "_probe", lambda *_: Effect("changed", "switch"))
+    monkeypatch.setattr(collect, "_verify", verify_switch)
+    backend = traced_backend(*replies)
+    backend.with_schema = lambda schema: backend
+    exports = collect.collect_training_batch(
+        "clock-available",
+        backend,
+        source=root.parent,
+        folder=root,
+        console_port=6000,
+        grpc_port=8000,
+        size=size,
+        episode_budget=budget,
+        retry_environment=retry,
+    )
+    return exports, json.loads((root / "batch.json").read_bytes())
+
+
+def test_training_batch_skips_uniform_groups_without_replacing_members(
+    monkeypatch, tmp_path
+):
+    root = tmp_path / "batch"
+    success = ('{"type":"click","x":348,"y":211}', DONE)
+    exports, report = _training_batch(
+        monkeypatch,
+        root,
+        lambda _, directory: session(directory),
+        (UNAVAILABLE, UNAVAILABLE, *success, *success, *success, UNAVAILABLE),
+        size=2,
+        budget=7,
+        retry=True,
+    )
+    assert report["elapsed_s"] > 0 and report["remaining"] == 1
+    assert exports == [root / "0003/group.json"]
+    assert [g["attempts"] for g in report["groups"]] == [2, 2, 2]
+    for index, rewards in enumerate(([0, 0], [1, 1], [1, 0]), 1):
+        directory = root / f"{index:04}"
+        ledger = json.loads((directory / "experiment.json").read_bytes())
+        assert [slot["reward"] for slot in ledger["slots"]] == rewards
+        assert not ledger["replaced"]
+        assert (directory / "group.json").exists() == (index == 3)
+
+
 @pytest.mark.parametrize("budget,retry", [(5, False), (4, True), (3, True)])
 def test_training_budget_preserves_whole_groups(monkeypatch, tmp_path, budget, retry):
     # The second restore drifts before inference. Only the next three fresh
@@ -244,26 +290,17 @@ def test_training_budget_preserves_whole_groups(monkeypatch, tmp_path, budget, r
             s.env.target = "Other network"
         return s
 
-    monkeypatch.setattr(snapshot, "Snapshot", lambda home, *args, **kw: home)
-    monkeypatch.setattr(snapshot, "Branch", branch)
-    monkeypatch.setattr(collect, "_probe", lambda *_: Effect("changed", "switch"))
-    monkeypatch.setattr(collect, "_verify", verify_switch)
     click = '{"type":"click","x":348,"y":211}'
-    backend = traced_backend(UNAVAILABLE, click, DONE, UNAVAILABLE, UNAVAILABLE)
-    backend.with_schema = lambda schema: backend
     root = tmp_path / "batch"
-    exports = collect.collect_training_batch(
-        "clock-available",
-        backend,
-        source=tmp_path,
-        folder=root,
-        console_port=6000,
-        grpc_port=8000,
+    exports, report = _training_batch(
+        monkeypatch,
+        root,
+        branch,
+        (UNAVAILABLE, click, DONE, UNAVAILABLE, UNAVAILABLE),
         size=3,
-        episode_budget=budget,
-        retry_environment=retry,
+        budget=budget,
+        retry=retry,
     )
-    report = json.loads((root / "batch.json").read_bytes())
     first = json.loads((root / "0001/experiment.json").read_bytes())
     assert first["slots"][0]["reward"] == 0
     assert report["remaining"] == budget - sum(g["attempts"] for g in report["groups"])
@@ -724,6 +761,7 @@ def test_window_and_toggle_guard_before_publishing_to_model(tmp_path, toggle):
     events = read_events(s.video.directory)
     selected = [e for e in events if e["event"] == "selected"]
     assert selected[-1]["window_seconds"] >= s.selection.window_guard, result.detail
+    assert selected[-1]["quiet_required"] == s.selection.pixel_quiet
     assert selected[-1]["quiet_seconds"] >= s.selection.pixel_quiet
     assert s.env.taps == [(75, 101)]
 
@@ -813,9 +851,13 @@ def test_historical_selection_reuses_live_control_comparison(tmp_path):
         assert evidence.confirms(selected, files, tmp_path) is not changed
 
 
-@pytest.mark.parametrize("changed_policy", [False, True])
+@pytest.mark.parametrize(
+    "changed_policy,at_handoff", [(False, False), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("drift", ["pixel", "passive"])
-def test_retry_preserves_original_generation_policy(tmp_path, changed_policy, drift):
+def test_retry_preserves_original_generation_policy(
+    tmp_path, changed_policy, at_handoff, drift
+):
     from android_world.env.representation_utils import forest_to_ui_elements
 
     from tests.test_regional import forest
@@ -826,11 +868,14 @@ def test_retry_preserves_original_generation_policy(tmp_path, changed_policy, dr
 
     def make(slot=None):
         s = session(tmp_path / str(len(sessions)))
+        s.requires_initial_file = at_handoff and not sessions
         read = s.env.get_state
 
         def observe(**kwargs):
             state = read(**kwargs)
-            changed = s is drifted
+            changed = s is drifted and (
+                not at_handoff or any(s.video.directory.glob("*.sending"))
+            )
             if drift == "passive":
                 state.forest = forest("Three bars" if changed else "Full")
                 state.ui_elements = forest_to_ui_elements(state.forest)
@@ -866,6 +911,9 @@ def test_retry_preserves_original_generation_policy(tmp_path, changed_policy, dr
     original = group.replaced[0][1]
     assert original.reward is None and not original.trainable
     assert original.environment_fault == f"undispatched_{drift}_drift"
+    if at_handoff:
+        events = [e["event"] for e in read_events(sessions[0].video.directory)]
+        assert "dispatch_aborted" in events and "adb" not in events
     assert all(ep.trainable for ep in group.episodes)
     assert ("replacement_recipe_mismatch" in group.exclusions) is changed_policy
     assert group.trainable is not changed_policy

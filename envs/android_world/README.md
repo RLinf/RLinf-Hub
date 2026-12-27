@@ -240,7 +240,9 @@ In both single-step and multi-step sampling, the touch point must resolve to the
 
 Cold-start and snapshot sessions check the latest device reading against the validated screen and target immediately before a click or long press. A mismatch stops the episode without sending the input or retrying. Both sessions reject double taps because the first tap can change the target of the second.
 
-Video sessions resolve the launch component before dispatch. The audit keeps the full ADB log and permits one known read of the logical display size before an action. After tapping a checkable control, the collector waits for the screen to stabilize using the same checks it applies to a new window.
+Video sessions resolve the launch component before dispatch. The audit keeps the full ADB log and permits one known read of the logical display size before an action. After a tap on a checkable control, the collector rechecks the window context after at least 8 seconds by default. A visual refresh restarts the separate 1.2-second pixel stability check. Both checks must pass.
+
+For Wi-Fi and app tasks, each independent verification reads the package inventory, Wi-Fi service and Wi-Fi setting in one read-only ADB call. The commands run in sequence. Each verification still checks the foreground separately and reads fresh evidence.
 
 For a fixed experiment, pass `experiment=True` to `android_world_adapter.collect.collect_group`. This sets `continue_after_failure=True` on `sample_group`. Sampling continues through all planned slots without retries by default. If startup fails, the first available initial observation becomes the baseline. Any unscored slot still blocks group export and leaves variance at `None`. Check `experiment.json` for the ordered results, including startup errors, and `group.trainable` before export.
 
@@ -307,9 +309,9 @@ Both collectors accept `post_search_timeout` (30–120 seconds, default 30). On 
 
 `snapshot` and `retry_environment` default to false for the cold baseline. Use `experiment=True` in all ablation arms and vary one option at a time. Either option continues through all positions.
 
-Only `retry_environment=True` allows one fresh episode per slot. The group checks request IDs across all attempts. A slot qualifies for replacement if the start differs before the first request with the same prompt, the initial freshness check finds persistent pixel drift, or the live video vetoes the action before its first ADB call (`dispatch_aborted`). A failed final device check, an ambiguous target, an unknown dispatch outcome, a startup error or missing generation evidence blocks replacement. Terminal reports and scored episodes are never replaced.
+Only `retry_environment=True` allows one fresh episode per slot. The group checks request IDs across all attempts. A slot can qualify if the start differs before the first request with the same prompt or a freshness check detects pixel drift. After recording intent, only an explicit veto by the final device check or live video before the first ADB call qualifies (`dispatch_aborted`). Missing calls alone prove nothing. Window changes, ambiguous targets, unknown dispatch outcomes, startup errors and missing generation evidence block replacement. Terminal reports and scored episodes are never replaced.
 
-An ordinary signal change can also invalidate a proposed tap. The collector discards the tap and its trajectory. With retries enabled, it can start a fresh episode if the first check finds only changed labels in a noninteractive system window outside the target, with an identical app tree and no changed RGB pixels outside those labels (`undispatched_passive_drift`). A snapshot retry restores the same parent and requests new decisions. No signal adjustment or screen masking occurs during sampling.
+An ordinary signal change can also invalidate a proposed tap. The collector discards the tap and its trajectory. With retries enabled, it can start a fresh episode if the initial or final device check finds only changed labels in a noninteractive system window outside the target, with an identical app tree and no changed RGB pixels outside those labels (`undispatched_passive_drift`). A snapshot retry restores the same parent and requests new decisions. No signal adjustment or screen masking occurs during sampling.
 
 If an experimental regional recheck fails, `detail` keeps the initial mismatch and `regional_rejection` in `experiment.json` gives the final reason. For example, `changed_on_probe` means the controls or pixels changed during the recheck. `stream_device_mismatch` means the live video and device read disagreed. For an otherwise retryable drift, `environment_fault` then reads `undispatched_recheck_rejected`. A failed recheck alone never authorizes a retry.
 
@@ -338,6 +340,10 @@ Each group starts with a new snapshot parent. The collector restores one branch 
 The collector keeps verified zeros, rejects reused request IDs across the batch and never pools episodes across groups. Only complete, verified groups with differing rewards can be exported. Cleanup failure, a reused response ID or a missing or invalid generation trace stops the batch.
 
 `batch.json` lists group directories, attempt counts, exclusions, remaining budget and exports. Each group's `experiment.json` distinguishes originals from replacements. Read only the returned `group.json` files. The list can be empty. The budget limits attempts and cannot guarantee a yield. Use the fixed-position experiment above for comparisons.
+
+For completed batches, report `3600 * len(exports) / elapsed_s` groups per hour and `100 * exported_episodes / (episode_budget - remaining)` exported episodes per 100 attempts. The timer includes parent creation, replacements, discarded groups and export. These rates measure yield. To measure recall, independently review rejected episodes too.
+
+For a Wi-Fi audit, compare `inventory_sha256` in the initial witness with both verifier reads. It covers package names and disabled packages at those times. A `native_read` records a provisional score and its time `read_at` in seconds since recording began. A `terminal_drift` event disqualifies the episode even if the screen returned to its previous appearance (`matches=true`). Never reconstruct a training reward from these events.
 
 ### Run groups in parallel
 

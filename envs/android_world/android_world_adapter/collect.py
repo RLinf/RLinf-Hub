@@ -16,6 +16,7 @@
 
 import json
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from .cold_start import ColdVideoSession
 from .device_evidence import launch_activity, reset_witness, visible_effect
 from .grading import Finding
 from .groups import GroupResult, TrainingBudget, sample_group
-from .phone_tasks import WifiAndApp, _wifi_enabled, verify_wifi_app
+from .phone_tasks import WifiAndApp, _wifi_enabled, inventory_digest, verify_wifi_app
 from .sampling import InferenceBackend
 from .trajectory import JsonActionCodec, ObservationPolicy, TrajectoryResult
 from .video import Selection
@@ -36,14 +37,18 @@ from .video import Selection
 def _witness(s):
     record = reset_witness(s)
     if isinstance(s.task, WifiAndApp):
-        packages, disabled, available = s.task._fixture(s.env)
-        if _wifi_enabled(s.env) is not False or (packages, disabled, available) != (
+        fixture, enabled = s.task._fixture(s.env)
+        if enabled is not False or fixture != (
             s.task.packages,
             s.task.disabled,
             s.task.available,
         ):
             raise ValueError("Unexpected fixture state")
-        record.update(available=available, enabled=False)
+        record.update(
+            available=s.task.available,
+            enabled=False,
+            inventory_sha256=inventory_digest(fixture[0], fixture[1]),
+        )
     return record
 
 
@@ -375,6 +380,7 @@ def collect_training_batch(
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     budget = TrainingBudget(episode_budget)
+    started = time.monotonic()
     exports = []
     groups = []
     while budget.remaining >= size:
@@ -421,6 +427,7 @@ def collect_training_batch(
                 "size": size,
                 "episode_budget": episode_budget,
                 "remaining": budget.remaining,
+                "elapsed_s": time.monotonic() - started,
                 "groups": groups,
                 "exports": [str(p.relative_to(folder)) for p in exports],
                 "exported_episodes": len(exports) * size,

@@ -652,8 +652,8 @@ class _Episode:
                 transition = checked_step(self.session, action, size)
             except HandoffDrift as exc:
                 self.record(stale_reason=str(exc))
-                self.retry_error = exc
-                raise
+                self.retry_error = exc.drift
+                raise exc.drift from None
             self.record(transition=transition)
             state = self.settle(
                 size,

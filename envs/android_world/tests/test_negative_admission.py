@@ -140,6 +140,7 @@ CORRUPTIONS = {
         "pulse_handoff",
         "handoff_changed",
         "ack_lost",
+        "native_drift",
         "terminal_changed",
         "contradictory_receipt",
         "late_frame",
@@ -190,6 +191,12 @@ def test_ambiguous_group_never_exported(tmp_path, fault):
                 log("dispatch_unknown", action_id=data["action_id"])
             if kind == "receipt" and fault == "missing_witness":
                 s.records[-1]["calls"][0].pop("last_pixel_change", None)
+            if kind == "validated" and fault == "native_drift" and data["frame"] == 1:
+                # A transient refresh after the final reply can leave Wi-Fi on.
+                env.wifi = False
+                env.publish()
+                env.wifi = True
+                env.publish()
             if (
                 kind == "verifier_read"
                 and fault == "terminal_changed"
@@ -259,8 +266,15 @@ def test_ambiguous_group_never_exported(tmp_path, fault):
         assert "unmatched_video_pts" not in episode.detail
     elif fault == "contradictory_receipt":
         assert "unconfirmed_dispatch" in episode.detail
-    elif fault == "terminal_changed":
+    elif fault in ("native_drift", "terminal_changed"):
         assert episode.status == "terminal_consistency_error"
+        if fault == "native_drift":
+            events = read_events(devices[0].video.directory)
+            (read,) = [e for e in events if e["event"] == "native_read"]
+            assert read["score"] == 1 and read["read_at"] <= read["t"]
+            (drift,) = [e for e in events if e["event"] == "terminal_drift"]
+            assert drift["matches"] and drift["last_change"] > drift["verified"]
+            assert not any(e["event"] == "evaluation" for e in events)
     elif fault == "handoff_changed":
         assert episode.label == "sampling_drift"
         assert episode.environment_fault == "undispatched_pixel_drift"
