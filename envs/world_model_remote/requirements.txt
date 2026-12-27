@@ -1,0 +1,2 @@
+# Tested with rlinf main (2596b45). requests and imageio[ffmpeg] come with RLinf's
+# embodied install; nothing else is needed on the RLinf side.

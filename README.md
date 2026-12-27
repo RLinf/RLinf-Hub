@@ -82,6 +82,8 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [FPO](algorithms/fpo/) | [Flow Matching Policy Gradients](https://flowreinforce.github.io/) | [@BroSharon](https://github.com/BroSharon) | `28dea4ba` | Train a state-based flow policy on MuJoCo-Warp HalfCheetah via `RLINF_EXT_MODULE` |
 | [VLA-MOPD](algorithms/vla_mopd/) | [VLA-MOPD](https://arxiv.org/abs/2611.12286) ([GitHub](https://github.com/yxuan1234/VLA-MOPD)) | [@yxuan1234](https://github.com/yxuan1234) | `main (e33a868eb)` + [RLinf#2079](https://github.com/RLinf/RLinf/pull/2079) | Multi-teacher on-policy flow-ODE distillation for Pi0.5 on LIBERO via `RLINF_EXT_MODULE` |
 | [GSPO-token](algorithms/gspo_token/) | [GSPO §4.3](https://arxiv.org/html/2507.18071v2#S4.SS3) | [@LeongSaifei](https://github.com/LeongSaifei) | `b5527871` | Policy loss supporting sequence-level clipping and per-token advantages, with a single-turn FSDP math recipe |
+| [CISPO](algorithms/cispo/) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | Clipped importance weights for token-level policy gradients in math reasoning |
+| [InSync Planner](algorithms/insync/) | [InSync](https://arxiv.org/abs/2612.04415) ([GitHub](https://github.com/InSync-robotics/InSync)) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Single-turn GRPO for a Qwen3.5-4B EB-ALFRED planner, rewarded by InSync's environment pool via `RLINF_EXT_MODULE` |
 
 ### Models ([`models/`](models/))
 
@@ -89,6 +91,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 |---|---|---|---|---|
 | [SmolVLA (450M)](models/smolvla/) | [lerobot/smolvla_base](https://huggingface.co/lerobot/smolvla_base) ([LeRobot](https://github.com/huggingface/lerobot)) | [@AsakaTigar](https://github.com/AsakaTigar) | `0.3.0` | Inference-only LeRobot SmolVLA (450M) policy adapter via `RLINF_EXT_MODULE` |
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Inference-only LIBERO evaluation with a single-task parity check |
+| [TOPReward Frozen-VLM Reward](models/topreward/) | [TOPReward (LeRobot port)](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Frozen Qwen3-VL replaces the per-suite ResNet reward in Wan + OpenVLA-OFT GRPO on LIBERO |
 | [VITRA-VLA-3B](models/vitra/) | [Microsoft VITRA](https://github.com/microsoft/VITRA) | [@cook000](https://github.com/cook000) | `0.5.0.dev0 (a293781)` | Inference-only human hand motion prediction on one GPU |
 
 ### Simulators & Benchmarks ([`envs/`](envs/))
@@ -102,6 +105,8 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [HumanoidMimicGen G1 Push Button](envs/humanoid_mimicgen/) | [HumanoidMimicGen](https://github.com/NVlabs/humanoidmimicgen) | [@Andzy324](https://github.com/Andzy324) | `0.3.0` | Recorded G1 action replay in the native simulator and an RLinf worker |
 | [VLABench](envs/vlabench/) | [OpenMOSS/VLABench](https://github.com/OpenMOSS/VLABench) | [@cyanseek](https://github.com/cyanseek) | `28dea4b` | Language-conditioned flower insertion replay |
 | [ALFWorld](envs/alfworld/) | [alfworld/alfworld](https://github.com/alfworld/alfworld) | [@KITE919](https://github.com/KITE919) | `4927f14` | TextWorld commands and reference solution replay on one CPU worker |
+| [RoboTwin adjust_bottle Extra Seeds](envs/robotwin_extra_seeds/) | [RoboTwin 2.0](https://github.com/RoboTwin-Platform/RoboTwin) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 513 more expert-screened `adjust_bottle` initial states for RLinf's `seeds_path` |
+| [Served World-Model Backend](envs/world_model_remote/) | [vLLM-Omni](https://github.com/vllm-project/vllm-omni) `POST /v1/videos/sync` | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | `backend: remote` for world-model envs: frames come from a model served over HTTP, scoring stays local |
 
 ### Real-World Robots ([`robots/`](robots/))
 

@@ -1,0 +1,2 @@
+# Tested with RLinf commit ee2cab65adfc836305b258da44fab2679179e1ae.
+# The extension uses the PyTorch installation in RLinf's agentic environment.

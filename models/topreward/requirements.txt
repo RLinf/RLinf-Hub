@@ -1,0 +1,5 @@
+# Tested with rlinf main (2596b45), installed with
+# `bash requirements/install.sh embodied --model openvla-oft --env wan`.
+# Qwen3-VL needs transformers >= 4.57, newer than the version OpenVLA-OFT pins;
+# the policy path still runs on it.
+transformers==4.57.6

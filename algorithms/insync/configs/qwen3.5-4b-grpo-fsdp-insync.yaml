@@ -1,0 +1,41 @@
+# RLINF_PATH is the RLinf source checkout containing examples/reasoning.
+defaults:
+  - qwen3-vl-2b-grpo-fsdp-geo3k
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:RLINF_PATH}/examples/reasoning/config/vqa
+
+runner:
+  experiment_name: grpo-qwen3.5-4b-insync
+  val_check_interval: -1 # validation would score on the same environment pool
+  seq_length: 7424 # 6144 prompt (frame + planner prompt reach ~5.4k tokens) + InSync's 1280 response tokens
+  enable_dynamic_batch_size: False # packing leaks Gated DeltaNet state across sequences (#2045)
+
+rollout:
+  model:
+    model_type: qwen3_5
+
+data:
+  dataset_name: insync # RLinf's base VLM dataset plus apply_chat_template_kwargs
+  max_prompt_length: 6144
+  rollout_batch_size: 8
+  prompt_key: prompt
+  apply_chat_template_kwargs:
+    enable_thinking: False # the planner was fine-tuned with thinking off
+  val_data_paths: null
+  system_prompt: null # the prompt column already holds EmbodiedBench's planner prompt
+
+actor:
+  model:
+    variable_seq_lengths: False
+  optim:
+    weight_decay: 0.01 # InSync's RL stage (embodiedbench/scripts/train_rl.sh)
+  fsdp_config:
+    use_liger_kernel: False # Liger kernels do not cover Qwen3.5
+
+reward:
+  reward_type: insync
+  pool_url: http://localhost:18765 # InSync environment pool (insync_eb.pool)
+  max_workers: 64 # concurrent /score requests
