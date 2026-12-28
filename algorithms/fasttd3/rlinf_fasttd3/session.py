@@ -13,6 +13,7 @@
 # limitations under the License.
 """Rollout and checkpoint lifecycle shared by the driver and Worker."""
 
+import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
@@ -23,8 +24,29 @@ from typing import Any
 
 import torch
 
-from .device import CPU, check_stream, require_device
+from .device import CPU, require_device
 from .learning import Learner, Replay, Settings, finite
+
+
+def _rlinf_revision() -> str | None:
+    """Return the installed RLinf git HEAD for an editable checkout, else None."""
+    import rlinf
+
+    repo_root = Path(rlinf.__file__).resolve().parents[1]
+    if not (repo_root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except OSError:
+        return None
+    head = proc.stdout.strip()
+    return head if proc.returncode == 0 and head else None
 
 
 def _runtime(task: str, device: torch.device, legacy: bool = False) -> dict:
@@ -36,7 +58,7 @@ def _runtime(task: str, device: torch.device, legacy: bool = False) -> dict:
         if legacy
         else {
             "backend": device.type,
-            "core": "ce1128578c8beaeb17f46dff9e77c2ddeeceab52",
+            "core": _rlinf_revision(),
             "generator": device.type,
         }
     )
@@ -55,6 +77,61 @@ def _runtime(task: str, device: torch.device, legacy: bool = False) -> dict:
             for key in ("rlinf", "torch", "numpy", "mujoco", "mujoco-warp", "warp-lang")
         },
     }
+
+
+def _diff_mapping(expected: dict, actual: Any) -> tuple[list[str], dict, Any]:
+    if not isinstance(actual, dict):
+        return ["<type>"], expected, actual
+    keys = sorted(
+        k for k in set(expected) | set(actual) if expected.get(k) != actual.get(k)
+    )
+    return (
+        keys,
+        {k: expected.get(k) for k in keys},
+        {k: actual.get(k) for k in keys},
+    )
+
+
+def _validate_checkpoint(
+    state: dict,
+    c: Settings,
+    device: torch.device,
+    *,
+    check_runtime: bool,
+) -> None:
+    ckpt_version = state.get("version")
+    if ckpt_version not in (1, 2):
+        raise ValueError(
+            f"Incompatible checkpoint: expected version in (1, 2), got {ckpt_version!r}"
+        )
+    if ckpt_version == 1 and device.type != "cpu":
+        raise ValueError(
+            "Incompatible checkpoint: version 1 supports backend='cpu' only, "
+            f"got backend={device.type!r}"
+        )
+    ckpt_backend = state.get("backend", "cpu")
+    if ckpt_backend != device.type:
+        raise ValueError(
+            f"Incompatible checkpoint: expected backend={device.type!r}, "
+            f"got {ckpt_backend!r}"
+        )
+    expected_training = asdict(c)
+    if state.get("training") != expected_training:
+        keys, exp_sub, got_sub = _diff_mapping(expected_training, state.get("training"))
+        raise ValueError(
+            f"Incompatible checkpoint: training mismatch on {keys} "
+            f"(expected {exp_sub!r}, got {got_sub!r})"
+        )
+    if check_runtime:
+        expected_runtime = _runtime(c.task, device, ckpt_version == 1)
+        if state.get("runtime") != expected_runtime:
+            keys, exp_sub, got_sub = _diff_mapping(
+                expected_runtime, state.get("runtime")
+            )
+            raise ValueError(
+                f"Incompatible checkpoint: runtime mismatch on {keys} "
+                f"(expected {exp_sub!r}, got {got_sub!r})"
+            )
 
 
 @contextmanager
@@ -89,46 +166,68 @@ class Session:
         self.replay = Replay(c, env.obs_dim, len(low), device)
         self.steps = self.discarded = 0
         initial = env.reset()[0]["states"]
-        check_stream()
         self.obs = initial.clone()
         self._groups = self._optimizer_settings()
         self._check()
-        if (
-            self.obs.device != device
-            or self.obs.shape != (c.worlds, env.obs_dim)
-            or self.obs.dtype != torch.float32
-            or not self.obs.isfinite().all()
-        ):
-            raise ValueError("Expected finite float32 state vectors at reset")
+        if self.obs.device != device:
+            raise ValueError(
+                f"Expected reset states on device {device}, got {self.obs.device}"
+            )
+        expected_shape = (c.worlds, env.obs_dim)
+        if self.obs.shape != expected_shape:
+            raise ValueError(
+                f"Expected reset states shape {expected_shape}, got {tuple(self.obs.shape)}"
+            )
+        if self.obs.dtype != torch.float32:
+            raise ValueError(
+                f"Expected reset states dtype torch.float32, got {self.obs.dtype}"
+            )
+        if not self.obs.isfinite().all():
+            raise ValueError(
+                "Expected finite float32 reset states, got nonfinite values"
+            )
 
     def _optimizer_settings(self):
         groups = []
-        for optimizer, module in (
-            (self.agent.policy, self.agent.actor),
-            (self.agent.critic, self.agent.q),
+        for name, optimizer, module in (
+            ("policy", self.agent.policy, self.agent.actor),
+            ("critic", self.agent.critic, self.agent.q),
         ):
             (group,) = optimizer.param_groups
             if list(map(id, group["params"])) != list(map(id, module.parameters())):
-                raise ValueError("Optimizer parameter order changed")
+                raise ValueError(
+                    f"Expected {name} optimizer parameters to match module parameter order"
+                )
             groups.append({k: v for k, v in group.items() if k != "params"})
         return groups
 
     def _check(self):
-        if self._optimizer_settings() != self._groups:
-            raise ValueError("Optimizer settings changed")
-        if (
-            self.c != self.agent.c
-            or self.c != self.replay.c
-            or self.env.task_name != self.c.task
-            or self.env.seed != self.c.seed
-            or self.env.num_envs != self.c.worlds
-            or self.env.max_episode_steps != self.c.horizon
-            or not self.env.auto_reset
-            or self.env.ignore_terminations
-            or self.env.reward_scale != 1
-            or self.env.use_rel_reward
+        actual_groups = self._optimizer_settings()
+        if actual_groups != self._groups:
+            raise ValueError(
+                f"Expected optimizer settings {self._groups!r}, got {actual_groups!r}"
+            )
+        if self.c != self.agent.c:
+            raise ValueError(
+                f"Expected agent settings {self.c!r}, got {self.agent.c!r}"
+            )
+        if self.c != self.replay.c:
+            raise ValueError(
+                f"Expected replay settings {self.c!r}, got {self.replay.c!r}"
+            )
+        for attr, expected in (
+            ("task_name", self.c.task),
+            ("seed", self.c.seed),
+            ("num_envs", self.c.worlds),
+            ("max_episode_steps", self.c.horizon),
+            ("auto_reset", True),
+            ("ignore_terminations", False),
+            ("reward_scale", 1),
+            ("use_rel_reward", False),
         ):
-            raise ValueError("Environment settings changed")
+            actual = getattr(self.env, attr)
+            if actual != expected:
+                raise ValueError(f"Expected env.{attr}={expected!r}, got {actual!r}")
 
     def step(self) -> dict:
         """Take exactly one chunk substep, keeping policy and bootstrap states separate."""
@@ -138,7 +237,6 @@ class Session:
             a = self.agent.action(self.obs, self.c.exploration)
         finite(a)
         obs, r, d, h, info = self.env.chunk_step(a[:, None])
-        check_stream()
         next_obs = obs[-1]["states"].clone()
         y = next_obs
         done = (d | h)[:, 0]
@@ -150,10 +248,22 @@ class Session:
             )
         else:
             torch._assert_async((~done).all(), "Missing final observation")
-        if next_obs.shape != self.obs.shape or any(
-            x.device != self.device for x in (r, y, next_obs, d, h)
+        if next_obs.shape != self.obs.shape:
+            raise ValueError(
+                f"Expected next_obs shape {tuple(self.obs.shape)}, "
+                f"got {tuple(next_obs.shape)}"
+            )
+        for name, tensor in (
+            ("reward", r),
+            ("bootstrap_obs", y),
+            ("next_obs", next_obs),
+            ("terminated", d),
+            ("truncated", h),
         ):
-            raise ValueError("Invalid transition shape or device")
+            if tensor.device != self.device:
+                raise ValueError(
+                    f"Expected {name} on device {self.device}, got {tensor.device}"
+                )
         for x in (r, y, next_obs):
             finite(x)
         self.replay.add(self.obs, a, r[:, 0], y, d[:, 0], h[:, 0])
@@ -187,12 +297,7 @@ class Session:
 
     def restore(self, state: dict, *, fresh_world: bool) -> None:
         """Load into a newly created session, cutting unfinished returns on reset."""
-        if (
-            state["version"] not in (1, 2)
-            or state.get("backend", "cpu") != self.device.type
-            or state["training"] != asdict(self.c)
-        ):
-            raise ValueError("Incompatible checkpoint")
+        _validate_checkpoint(state, self.c, self.device, check_runtime=False)
         for obj, data in zip(self._parts(), state["parts"], strict=True):
             obj.load_state_dict(data)
         self._check()
@@ -202,15 +307,33 @@ class Session:
         self.replay.data = [x.to(self.device) for x in state["data"]]
         self.replay.count = state["count"].to(self.device)
         if self.c.n == 1:
-            if state["pending"] or not (state["count"] == self.steps).all():
-                raise ValueError("Inconsistent single-step replay")
+            if state["pending"]:
+                raise ValueError(
+                    "Expected empty pending transitions for training.n=1, "
+                    f"got {len(state['pending'])} entries"
+                )
+            if not (state["count"] == self.steps).all():
+                raise ValueError(
+                    f"Expected replay count == steps ({self.steps}) for training.n=1, "
+                    f"got {state['count'].tolist()}"
+                )
             self.replay.writes = self.steps
-        for opt in (self.agent.policy, self.agent.critic):
+        for opt_name, opt in (
+            ("policy", self.agent.policy),
+            ("critic", self.agent.critic),
+        ):
             for moments in opt.state.values():
-                if moments["step"].device.type != "cpu" or any(
-                    moments[k].device != self.device for k in ("exp_avg", "exp_avg_sq")
-                ):
-                    raise ValueError("Unexpected Adam state device")
+                if moments["step"].device.type != "cpu":
+                    raise ValueError(
+                        f"Expected {opt_name} Adam step tensor on cpu, "
+                        f"got {moments['step'].device}"
+                    )
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if moments[key].device != self.device:
+                        raise ValueError(
+                            f"Expected {opt_name} Adam {key} tensor on {self.device}, "
+                            f"got {moments[key].device}"
+                        )
         if fresh_world:
             self.discarded += sum(int(row[-1].sum()) for row in state["pending"])
         else:
@@ -229,7 +352,6 @@ class Session:
             tmp = Path(f.name)
             try:
                 torch.save(state, f)
-                check_stream()
                 f.close()
                 tmp.replace(path)
             finally:
@@ -249,14 +371,7 @@ def start(
     state = None
     if resume is not None:
         state = torch.load(resume, map_location="cpu", weights_only=True)
-        if (
-            state["version"] not in (1, 2)
-            or (state["version"] == 1 and device.type != "cpu")
-            or state.get("backend", "cpu") != device.type
-            or state["training"] != asdict(c)
-            or state["runtime"] != _runtime(c.task, device, state["version"] == 1)
-        ):
-            raise ValueError("Incompatible checkpoint")
+        _validate_checkpoint(state, c, device, check_runtime=True)
     env = MujocoWarpEnv(
         {
             "task_name": c.task,
@@ -267,13 +382,13 @@ def start(
         num_envs=c.worlds,
     )
     with managed_env(env, keep_on_success=True):
-        check_stream()
         if state is not None:
             env._np_generator.bit_generator.state = state["reset_rng"]
         if env.world.device != device:
-            raise RuntimeError("Warp device mismatch")
+            raise RuntimeError(
+                f"Expected Warp world on device {device}, got {env.world.device}"
+            )
         session = Session(c, env, device)
         if state is not None:
             session.restore(state, fresh_world=True)
-        check_stream()
         return session

@@ -3,4 +3,5 @@ gymnasium==1.2.2
 mujoco==3.17.0
 mujoco-warp==3.17.0
 warp-lang==1.16.0
+# Required at import time by editable rlinf when installed outside requirements/install.sh
 regex==2026.12.25

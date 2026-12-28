@@ -14,17 +14,15 @@
 """Launch a synchronous FastTD3 job."""
 
 import logging
-from contextlib import ExitStack
 from dataclasses import fields
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import hydra
 from omegaconf import DictConfig
 from rlinf.utils.ext_module import load_user_extension_module
 
 from . import checked_loss
-from .device import check_stream, cuda_active, execution
+from .device import execution
 from .learning import Settings
 from .session import managed_env, start
 
@@ -33,27 +31,45 @@ def validate(cfg: DictConfig) -> Settings:
     """Check all task overrides before allocating scheduler or simulation resources."""
     expected = {"backend", "worker", "steps", "checkpoint", "resume", "training"}
     if set(cfg) != expected:
-        raise ValueError(f"Missing or unknown options: {sorted(set(cfg) ^ expected)}")
+        missing = sorted(expected - set(cfg))
+        unknown = sorted(set(cfg) - expected)
+        raise ValueError(
+            f"Invalid top-level config keys: missing={missing}, unknown={unknown}"
+        )
     if type(cfg.worker) is not bool:
-        raise ValueError("worker must be true or false")
+        raise ValueError(
+            f"Expected worker to be bool, got {type(cfg.worker).__name__} ({cfg.worker!r})"
+        )
     if type(cfg.steps) is not int or cfg.steps < 1:
-        raise ValueError("steps must be a positive integer")
+        raise ValueError(f"Expected steps to be int >= 1, got {cfg.steps!r}")
     for key in ("checkpoint", "resume"):
         path = cfg[key]
         if path is not None and (not isinstance(path, str) or not path.strip()):
-            raise ValueError(f"{key} must be a path or null")
+            raise ValueError(
+                f"Expected {key} to be a non-empty string path or null, got {path!r}"
+            )
     names = {field.name for field in fields(Settings)}
     if not isinstance(cfg.training, DictConfig):
-        raise TypeError("training must be a mapping")
+        raise TypeError(
+            f"Expected training to be DictConfig, got {type(cfg.training).__name__}"
+        )
     if set(cfg.training) != names:
+        missing = sorted(names - set(cfg.training))
+        unknown = sorted(set(cfg.training) - names)
         raise ValueError(
-            f"Missing or unknown training options: {sorted(set(cfg.training) ^ names)}"
+            f"Invalid training config keys: missing={missing}, unknown={unknown}"
         )
     settings = Settings(**cfg.training)
     if cfg.backend not in ("cpu", "cuda"):
-        raise ValueError("Expected backend=cpu or cuda")
-    if cfg.backend == "cuda" and (cfg.worker or settings.n != 1):
-        raise ValueError("CUDA supports only worker=false and training.n=1")
+        raise ValueError(f"Expected backend to be 'cpu' or 'cuda', got {cfg.backend!r}")
+    if cfg.backend == "cuda" and cfg.worker:
+        raise ValueError(
+            f"Expected worker=false when backend='cuda', got worker={cfg.worker!r}"
+        )
+    if cfg.backend == "cuda" and settings.n != 1:
+        raise ValueError(
+            f"Expected training.n=1 when backend='cuda', got training.n={settings.n!r}"
+        )
     load_user_extension_module()
     checked_loss()
     return settings
@@ -62,44 +78,24 @@ def validate(cfg: DictConfig) -> Settings:
 def train(cfg: DictConfig) -> dict:
     """Run additional vector steps and report cumulative update counts."""
     c = validate(cfg)
-    with ExitStack() as resources:
-        with execution(cfg.backend) as device:
-            run = start(c, cfg.resume, device=device)
-            with managed_env(run.env):
-                check_stream()
-                reward = 0.0
-                for _ in range(cfg.steps):
-                    result = run.step()
-                    check_stream()
-                    reward += result["reward"]
-                    if device.type == "cpu":
-                        logging.getLogger(__name__).info(
-                            "step %d %s", run.steps, result
-                        )
-                if cfg.checkpoint:
-                    path = Path(cfg.checkpoint)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    staging = resources.enter_context(
-                        TemporaryDirectory(dir=path.parent)
-                    )
-                    pending = Path(staging) / path.name
-                    run.save(pending)
-                    check_stream()
-                summary = {
-                    "transitions": run.steps * c.worlds,
-                    "critic": run.agent.updates,
-                    "actor": run.agent.updates // c.delay,
-                    "discarded": run.discarded,
-                    "run_reward_sum": float(reward),
-                }
-        if cfg.checkpoint:
-            if cuda_active():
-                # An outer scope can still fail. Publish only a fresh name,
-                # atomically refusing even dangling links or racing writers.
-                path.hardlink_to(pending)
-            else:
-                pending.replace(path)
-        return summary
+    with execution(cfg.backend) as device:
+        run = start(c, cfg.resume, device=device)
+        with managed_env(run.env):
+            reward = 0.0
+            for _ in range(cfg.steps):
+                result = run.step()
+                reward += result["reward"]
+                if device.type == "cpu":
+                    logging.getLogger(__name__).info("step %d %s", run.steps, result)
+            if cfg.checkpoint:
+                run.save(Path(cfg.checkpoint))
+            return {
+                "transitions": run.steps * c.worlds,
+                "critic": run.agent.updates,
+                "actor": run.agent.updates // c.delay,
+                "discarded": run.discarded,
+                "run_reward_sum": float(reward),
+            }
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="train")

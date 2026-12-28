@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Synchronous categorical TD3 on CPU."""
+"""Synchronous categorical TD3 on CPU or CUDA."""
 
 import math
 from copy import deepcopy
@@ -49,30 +49,56 @@ class Settings:
 
     def __post_init__(self):
         if self.task not in ("hopper", "humanoid"):
-            raise ValueError(f"Unsupported task {self.task}")
+            raise ValueError(
+                f"Expected task to be 'hopper' or 'humanoid', got {self.task!r}"
+            )
         for field in fields(self):
             key, kind = field.name, field.type
             if key == "task":
                 continue
             x = getattr(self, key)
-            if type(x) is not kind or not math.isfinite(x):
-                raise ValueError(f"Expected finite {kind} for {key}, got {x}")
-            if kind is int and x < (0 if key == "seed" else 1):
-                raise ValueError(f"Invalid {key}={x}")
-        if (
-            max(self.warmup, self.batch) > self.worlds * self.capacity
-            or self.n > self.capacity
-        ):
-            raise ValueError("Replay capacity cannot support batch, warmup or n")
-        if (
-            self.atoms < 2
-            or self.lower >= self.upper
-            or not 0 < self.gamma <= 1
-            or not 0 < self.tau <= 1
-            or self.lr <= 0
-            or min(self.exploration, self.smoothing, self.clip) < 0
-        ):
-            raise ValueError("Invalid support, discount, learning rate or noise")
+            if kind is int:
+                if type(x) is not int:
+                    raise ValueError(
+                        f"Expected int for {key}, got {type(x).__name__} ({x!r})"
+                    )
+                minimum = 0 if key == "seed" else 1
+                if x < minimum:
+                    raise ValueError(f"Expected {key} >= {minimum}, got {x!r}")
+            elif kind is float:
+                if type(x) not in (int, float) or not math.isfinite(x):
+                    raise ValueError(f"Expected finite float for {key}, got {x!r}")
+                if type(x) is int:
+                    object.__setattr__(self, key, float(x))
+        max_rows = self.worlds * self.capacity
+        if self.batch > max_rows:
+            raise ValueError(
+                f"Expected batch <= worlds * capacity ({max_rows}), got batch={self.batch!r}"
+            )
+        if self.warmup > max_rows:
+            raise ValueError(
+                f"Expected warmup <= worlds * capacity ({max_rows}), got warmup={self.warmup!r}"
+            )
+        if self.n > self.capacity:
+            raise ValueError(
+                f"Expected n <= capacity ({self.capacity}), got n={self.n!r}"
+            )
+        if self.atoms < 2:
+            raise ValueError(f"Expected atoms >= 2, got atoms={self.atoms!r}")
+        if self.lower >= self.upper:
+            raise ValueError(
+                f"Expected lower < upper, got lower={self.lower!r}, upper={self.upper!r}"
+            )
+        if not 0 < self.gamma <= 1:
+            raise ValueError(f"Expected 0 < gamma <= 1, got gamma={self.gamma!r}")
+        if not 0 < self.tau <= 1:
+            raise ValueError(f"Expected 0 < tau <= 1, got tau={self.tau!r}")
+        if self.lr <= 0:
+            raise ValueError(f"Expected lr > 0, got lr={self.lr!r}")
+        for name in ("exploration", "smoothing", "clip"):
+            value = getattr(self, name)
+            if value < 0:
+                raise ValueError(f"Expected {name} >= 0, got {name}={value!r}")
 
 
 def project(prob: Tensor, support: Tensor, reward: Tensor, discount: Tensor) -> Tensor:

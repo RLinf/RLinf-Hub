@@ -11,17 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import rlinf_fasttd3
+import rlinf_fasttd3.session as session_mod
 import torch
 from hydra import compose, initialize_config_dir
 from rlinf.utils.ext_module import load_user_extension_module
 from rlinf_fasttd3.learning import Replay, Settings, project
-from rlinf_fasttd3.session import Session, start
+from rlinf_fasttd3.session import Session, _rlinf_revision, start
 
 
 @pytest.fixture
@@ -44,8 +45,67 @@ def test_registration(recipe):
     with pytest.raises(NotImplementedError):
         loss(logprobs=torch.zeros(1))
     assert loss(twin_q_values=torch.tensor([[1.0, 4.0], [3.0, 2.0]]))[0] == -1.5
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="warmup"):
         replace(recipe, warmup=recipe.capacity * recipe.worlds + 1)
+
+
+def test_int_overrides_for_float_fields(recipe):
+    with initialize_config_dir(
+        version_base=None,
+        config_dir=str(Path(__file__).resolve().parents[1] / "configs"),
+    ):
+        cfg = compose(
+            config_name="train",
+            overrides=[
+                "training.exploration=0",
+                "training.lower=-16",
+                "training.upper=48",
+                "training.gamma=1",
+            ],
+        )
+    settings = Settings(**cfg.training)
+    for field_name, expected in (
+        ("exploration", 0.0),
+        ("lower", -16.0),
+        ("upper", 48.0),
+        ("gamma", 1.0),
+    ):
+        val = getattr(settings, field_name)
+        assert type(val) is float and val == expected
+    assert asdict(settings)["lower"] == asdict(recipe)["lower"]
+    assert asdict(settings)["upper"] == asdict(recipe)["upper"]
+
+    for bad_field, bad_val in (
+        ("gamma", True),
+        ("exploration", False),
+        ("gamma", float("nan")),
+        ("upper", float("inf")),
+        ("lower", float("-inf")),
+        ("worlds", True),
+        ("worlds", 4.0),
+    ):
+        with pytest.raises(ValueError, match=bad_field):
+            replace(recipe, **{bad_field: bad_val})
+
+
+def test_validation_error_messages(recipe):
+    cases = [
+        ({"task": "cheetah"}, r"task.*'cheetah'"),
+        ({"batch": recipe.worlds * recipe.capacity + 1}, r"batch"),
+        ({"warmup": recipe.worlds * recipe.capacity + 1}, r"warmup"),
+        ({"n": recipe.capacity + 1}, r"\bn\b"),
+        ({"atoms": 1}, r"atoms.*1"),
+        ({"lower": 10.0, "upper": 10.0}, r"lower.*upper"),
+        ({"gamma": 0.0}, r"gamma.*0\.0"),
+        ({"tau": 1.5}, r"tau.*1\.5"),
+        ({"lr": 0.0}, r"lr.*0\.0"),
+        ({"exploration": -0.1}, r"exploration.*-0\.1"),
+        ({"smoothing": -0.2}, r"smoothing.*-0\.2"),
+        ({"clip": -0.5}, r"clip.*-0\.5"),
+    ]
+    for kwargs, pattern in cases:
+        with pytest.raises(ValueError, match=pattern):
+            replace(recipe, **kwargs)
 
 
 def test_projection():
@@ -176,7 +236,7 @@ def test_delayed_update(recipe):
     a.step()
     assert any(not torch.equal(p, q) for p, q in zip(before, agent.actor.parameters()))
     agent.critic.param_groups[0]["lr"] *= 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="optimizer settings"):
         a.step()
     assert a.env.clock == 3
 
@@ -191,11 +251,11 @@ def test_restart(recipe, tmp_path):
         a.save(path)
         saved = path.read_bytes()
         rng = torch.get_rng_state()
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="gamma"):
             start(replace(c, gamma=0.5), path)
         assert torch.equal(rng, torch.get_rng_state()) and path.read_bytes() == saved
         a.env.reward_scale = 2
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="reward_scale"):
             a.save(path)
         assert path.read_bytes() == saved
         a.env.reward_scale = 1
@@ -211,6 +271,38 @@ def test_restart(recipe, tmp_path):
         assert torch.equal(b.replay.data[0][1], expected)
     finally:
         b.env.close()
+
+
+def test_rlinf_revision_and_commit_drift(recipe, tmp_path, monkeypatch):
+    import rlinf
+
+    # Editable checkout resolves a 40-char git HEAD; non-git install falls back to None.
+    repo_root = Path(rlinf.__file__).resolve().parents[1]
+    rev = _rlinf_revision()
+    if (repo_root / ".git").exists():
+        assert isinstance(rev, str) and len(rev) == 40
+    else:
+        assert rev is None
+
+    fake_pkg = tmp_path / "site-packages" / "rlinf" / "__init__.py"
+    fake_pkg.parent.mkdir(parents=True)
+    fake_pkg.write_text("")
+    with monkeypatch.context() as m:
+        m.setattr(rlinf, "__file__", str(fake_pkg))
+        assert _rlinf_revision() is None
+
+    # Save under commit A, then fail resume when commit drifts to B.
+    path = tmp_path / "drift.pt"
+    monkeypatch.setattr(session_mod, "_rlinf_revision", lambda: "a" * 40)
+    run = start(recipe)
+    try:
+        run.step()
+        run.save(path)
+    finally:
+        run.env.close()
+    monkeypatch.setattr(session_mod, "_rlinf_revision", lambda: "b" * 40)
+    with pytest.raises(ValueError, match=r"runtime mismatch.*\['core'\]"):
+        start(recipe, path)
 
 
 def test_target_noise(recipe):
@@ -371,39 +463,34 @@ def test_flat_replay(recipe):
         assert torch.equal(discount, (world % 2) * c.gamma)
 
 
-def test_device_contract(recipe, monkeypatch):
-    from uuid import UUID
-
+def test_device_contract(recipe):
     from omegaconf import OmegaConf
-    from rlinf_fasttd3.device import check_identity, execution
+    from rlinf_fasttd3.device import require_device
     from rlinf_fasttd3.train import validate
+    from rlinf_fasttd3.worker import FastTD3Worker
 
     cfg = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/train.yaml")
     del cfg.hydra
     cfg.backend = "cuda"
-    with pytest.raises(ValueError, match="worker=false"):
+    with pytest.raises(ValueError, match="worker=false.*True"):
         validate(cfg)
     cfg.worker = False
     cfg.training.n = 3
-    with pytest.raises(ValueError, match="training.n"):
+    with pytest.raises(ValueError, match="training.n=1.*3"):
         validate(cfg)
-    monkeypatch.delenv("FASTTD3_EXCLUSIVE", raising=False)
-    with pytest.raises(RuntimeError, match="exclusive"), execution("cuda"):
-        pytest.fail("No allocation")
+    with pytest.raises(ValueError, match="training.n == 1.*3"):
+        require_device(torch.device("cuda"), 3)
     with pytest.raises(RuntimeError, match="execution device"):
         start(recipe, device=torch.device("cuda"))
-    a = str(UUID(int=1))
-    b = str(UUID(int=2))
-    check_identity("GPU-" + a, "bus", a, "GPU-" + a, "bus")
-    for t, w, pci in [(b, a, "bus"), (a, b, "bus"), (a, a, "other")]:
-        with pytest.raises(RuntimeError, match="mismatch"):
-            check_identity("GPU-" + a, "bus", t, "GPU-" + w, pci)
+    worker = FastTD3Worker.__new__(FastTD3Worker)
+    with pytest.raises(ValueError, match="backend='cpu' only.*'cuda'"):
+        worker.fit(cfg)
 
 
 def test_backend_checkpoint(recipe, tmp_path):
     path = tmp_path / "wrong.pt"
     torch.save({"version": 2, "backend": "cuda"}, path)
     original = path.read_bytes()
-    with pytest.raises(ValueError, match="Incompatible checkpoint"):
+    with pytest.raises(ValueError, match="Incompatible checkpoint.*backend"):
         start(recipe, path)
     assert path.read_bytes() == original

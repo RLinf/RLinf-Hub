@@ -26,11 +26,16 @@ def actor_loss(*, twin_q_values: Tensor | None = None, **kwargs) -> tuple[Tensor
     """Maximize the smaller expected return of two action-conditioned critics."""
     if twin_q_values is None or kwargs:
         raise NotImplementedError(
-            "FastTD3 accepts only twin_q_values without masks or policy inputs"
+            "FastTD3 actor_loss requires only twin_q_values without masks or extra inputs; "
+            f"got twin_q_values={'None' if twin_q_values is None else 'Tensor'}, "
+            f"extra kwargs={sorted(kwargs)}"
         )
     values = twin_q_values
     if values.ndim != 2 or values.shape[0] != 2 or values.shape[1] == 0:
-        raise ValueError(f"Expected [2, batch] values, got {values.shape}")
+        raise ValueError(
+            f"Expected twin_q_values with shape [2, batch] (batch >= 1), "
+            f"got {tuple(values.shape)}"
+        )
     loss = -values.amin(0).mean()
     return loss, {"actor_loss": loss.detach() if loss.is_cuda else loss.detach().item()}
 
@@ -44,7 +49,8 @@ def checked_loss() -> Callable:
 
     if _registered is None or get_policy_loss("fasttd3") is not _registered:
         raise RuntimeError(
-            "Missing or conflicting fasttd3 registration. Check RLINF_EXT_MODULE."
+            "Missing or conflicting 'fasttd3' policy loss registration; "
+            "expected rlinf_fasttd3.register() via RLINF_EXT_MODULE"
         )
     return _registered
 
