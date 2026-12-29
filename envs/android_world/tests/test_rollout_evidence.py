@@ -355,6 +355,12 @@ def test_callback_tracks_up_id_and_receiver():
     }
     msg = {"package": "p", "pid": 42, "record": event}
     assert callback_id(*args, [msg]) == "0x2"
+    owner["bounds"] = tuple(owner["bounds"])
+    assert callback_id(*args, [msg]) == "0x2"
+    assert (
+        callback_id(args[0], args[1], dict(owner, bounds=(1, 1, 9, 10)), call, [msg])
+        is None
+    )
     assert callback_id(*args, [msg, msg]) is None
     assert callback_id(*args, [dict(msg, pid=43)]) is None
     assert callback_id(*args, [dict(msg, record=dict(event, sameView=False))]) is None
@@ -362,3 +368,107 @@ def test_callback_tracks_up_id_and_receiver():
         callback_id(*args, [dict(msg, record=dict(event, ctx=dict(ctx, id="0x1")))])
         is None
     )
+
+
+def test_callback_replay_needs_two_fresh_matching_reads_and_stays_excluded():
+    from types import SimpleNamespace as NS
+
+    prior = {"activity": "p/A", "facts": {"value": 1}}
+    action = NS(type="click")
+
+    def read(values, witness):
+        session = NS(
+            records=[{"owner": {"package": "p"}}],
+            _prior=prior,
+            _post_reads=0,
+            last_tree="a",
+            exclusions=set(),
+            _business_read=lambda *a, **kw: next(values),
+        )
+        probe = windowed_effect(lambda *_: None, replay_click=witness)
+        first = probe(session, action, None, None)
+        session.last_tree = "b"
+        second = probe(session, action, None, None)
+        return first, second, session.exclusions
+
+    def callback(session):
+        assert "callback_replay" in session.exclusions
+        return "unique"
+
+    first, second, reasons = read(iter([prior, prior]), callback)
+    assert first == second and first.verdict == "no_effect" and reasons
+    changed = dict(prior, facts={"value": 2})
+    a, b, excluded = read(iter([changed, changed]), callback)
+    assert a == b and a.verdict == "changed" and "callback_replay" in excluded
+    assert read(iter([changed, changed]), lambda _: None)[:2] == (None, None)
+    assert read(iter([changed, prior]), callback)[:2] == (a, None)
+    assert read(iter([prior, prior]), None) == (None, None, set())
+    for changed in (None, dict(prior, activity="p/B"), dict(prior, facts={"value": 2})):
+        assert read(iter([prior, changed]), callback)[:2] == (first, None)
+    assert read(iter([prior, prior]), lambda _: None)[:2] == (None, None)
+
+
+def test_witness_is_bound_to_one_dispatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from android_world_adapter.admission import file_digest
+
+    from tests import callback_evidence as cb
+
+    calls = []
+    journal = []
+
+    def capture(call, since):
+        calls.append(since)
+        return "queue", "trace", []
+
+    monkeypatch.setattr(cb, "callback_id", lambda *_: "event-id")
+    witness = cb.replay_witness(capture)
+    record = {"action_id": "a", "calls": [{"actuation": True, "sent": 1}], "owner": {}}
+    session = NS(
+        records=[record],
+        video=NS(origin=2, directory=tmp_path),
+        log=lambda kind, **msg: journal.append(msg),
+    )
+    assert witness(session) is None
+    assert not calls
+    record.update(action_id="b", receipt=2)
+    assert witness(session) == witness(session) == file_digest(tmp_path / "b.proof")
+    assert calls == [3] and len(journal) == 1
+    assert "action_id" not in journal[0] and journal[0]["observation_id"] == "b"
+    record.update(action_id="c")
+    assert witness(session) is None
+    assert not (tmp_path / "c.proof").exists()
+
+
+def test_shadow_read_cannot_replace_or_invalidate_primary_reads():
+    events = journal()
+    extra = {"event": "business_read", "observation_id": "a", "phase": "shadow"}
+    assert business_delta([*events, extra], "a") == business_delta(events, "a")
+    assert business_delta([*events[:-1], extra], "a") is None
+
+
+def test_navigation_queue_link_is_scoped_to_one_input_and_message():
+    from tests.callback_evidence import navigation_message
+
+    tag = {"id": "up", "tid": 3, "msg": 7}
+    ctx = {"id": "up", "bounds": [0, 0, 10, 10]}
+    events = [
+        {"phase": "input", "action": 1, "id": "up"},
+        dict(phase="enqueue", ok=True, **tag),
+        {"phase": "post", "ctx": ctx},
+        dict(phase="begin", **tag),
+        {"phase": "remove", "ctx": ctx, "origin": tag, "result": True},
+        dict(phase="end", **tag),
+    ]
+    assert navigation_message(events, "up") == events[1]
+    assert navigation_message(events, "other") is None
+    assert navigation_message(events * 2, "up") is None
+    for i in range(len(events)):
+        assert navigation_message(events[:i] + events[i + 1 :], "up") is None
+    for change in ({"tid": 4}, {"msg": 8}, {"id": "down"}):
+        assert (
+            navigation_message([*events[:-1], dict(events[-1], **change)], "up") is None
+        )
+    events[3], events[4] = events[4], events[3]
+    assert navigation_message(events, "up") is None

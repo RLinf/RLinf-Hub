@@ -18,7 +18,7 @@ import itertools
 import time
 from contextlib import contextmanager
 
-from android_world_adapter.admission import digest, encode
+from android_world_adapter.admission import Effect, digest, encode
 from android_world_adapter.click_target import resolve_click
 from android_world_adapter.device_evidence import launch_activity, visible_effect
 from android_world_adapter.observations import Evidence
@@ -215,10 +215,11 @@ class StateReads:
         first = self._business_read("before")
         self._prior = first if first == self._business_read("before") else None
         self._post_reads = 0
+        self._callback_read = None
 
 
-def windowed_effect(probe, *, bind_choice=None):
-    """Attach device reads to existing probes, without new retries or verdicts."""
+def windowed_effect(probe, *, bind_choice=None, replay_click=None):
+    """Collect device reads. Only an excluded replay may use a callback witness."""
     from android_world_adapter.collect import _probe
 
     if bind_choice is not None and probe is not _probe:
@@ -247,10 +248,35 @@ def windowed_effect(probe, *, bind_choice=None):
             session._post_reads += 1
         if binding:
             checked = checked_choice(previous, current, owner, binding)
-            return visible_effect(
+            effect = visible_effect(
                 session, action, before, state, read_checked=lambda _: checked
             )
-        return probe(session, action, before, state)
+        else:
+            effect = probe(session, action, before, state)
+        if (
+            effect is None
+            and replay_click is not None
+            and action.type == "click"
+            and owner
+            and current
+            and previous
+            and current.get("facts")
+            and current["activity"] == previous["activity"]
+            and current["activity"].split("/")[0] == owner["package"]
+        ):
+            # Pair the same post-state twice. A delta does not prove who caused it.
+            if session._post_reads == 1:
+                session._callback_read = encode(current)
+            elif getattr(session, "_callback_read", None) != encode(current):
+                return None
+            session.exclusions.add("callback_replay")
+            evidence = replay_click(session)
+            if evidence:
+                verdict = (
+                    "changed" if encode(previous) != encode(current) else "no_effect"
+                )
+                return Effect(verdict, evidence)
+        return effect
 
     return observe
 
@@ -261,7 +287,9 @@ def business_delta(events, action_id):
     reads = [
         e
         for e in events
-        if e["event"] == "business_read" and e["observation_id"] == action_id
+        if e["event"] == "business_read"
+        and e.get("phase") != "shadow"
+        and e["observation_id"] == action_id
     ]
     if [e["phase"] for e in reads] != ["before", "before", "after", "after"]:
         return None

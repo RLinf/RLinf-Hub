@@ -81,10 +81,92 @@ def callback_id(index, history, owner, a, records):
             and msg["package"] == owner["package"]
             and event["sameView"]
             and event["listenerReturned"]
-            and ctx["bounds"] == owner["bounds"]
+            and tuple(ctx["bounds"]) == tuple(owner["bounds"])
             and ctx["role"] == owner["role"]
             and (ctx["x"], ctx["y"]) == (a["x"], a["y"])
             and ctx["ms"] * 1000000 == int(ns)
         ):
             matches.append(ctx["id"])
     return matches[0] if len(matches) == 1 else None
+
+
+def replay_witness(capture):
+    """Bind a per-episode input trace to a scripted tap, once across both reads.
+
+    capture(call, since) returns the recent input queue, atrace text and callbacks
+    collected since the monotonic dispatch time, all from the same device.
+    """
+    from android_world_adapter.admission import digest, encode
+
+    witnesses = {}
+    used = set()
+
+    def witness(session):
+        record = session.records[-1]
+        key = record["action_id"]
+        if key in witnesses:
+            return witnesses[key]
+        witnesses[key] = None
+        calls = [c for c in record["calls"] if c["actuation"]]
+        if not record.get("receipt") or len(calls) != 1:
+            return None
+        call = calls[0]
+        history, trace, callbacks = capture(call, session.video.origin + call["sent"])
+        ident = callback_id(
+            trace_index(trace), history, record["owner"], call, callbacks
+        )
+        if not ident or ident in used:
+            return None
+        used.add(ident)
+        data = encode([key, ident, history, trace, callbacks])
+        with (session.video.directory / f"{key}.proof").open("xb") as stream:
+            stream.write(data)
+        witnesses[key] = digest(data)
+        # Only dispatch, adb and receipt events participate in the action journal.
+        session.log(
+            "callback_witness", observation_id=key, input_id=ident, proof=witnesses[key]
+        )
+        return witnesses[key]
+
+    return witness
+
+
+def navigation_message(events: list[dict], up_id: str) -> dict | None:
+    """Locate a queued message that cancelled a pending click in one tap trace.
+
+    The caller checks input delivery separately. A queue tag cannot identify
+    writers of shared state, so this diagnostic never issues a replay witness.
+    """
+
+    def one(phase, matches):
+        (item,) = (
+            (i, event)
+            for i, event in enumerate(events)
+            if event.get("phase") == phase and matches(event)
+        )
+        return item
+
+    try:
+        up, _ = one("input", lambda e: e["action"] == 1 and e["id"] == up_id)
+        post, task = one("post", lambda e: e["ctx"]["id"] == up_id)
+        remove, event = one(
+            "remove",
+            lambda e: e.get("origin") and e["ctx"] == task["ctx"] and e["result"],
+        )
+        tag = event["origin"]
+
+        def same_message(e):
+            return (
+                e["id"] == tag["id"] == up_id
+                and e["tid"] == tag["tid"]
+                and e["msg"] == tag["msg"]
+            )
+
+        queued, message = one("enqueue", same_message)
+        begin, _ = one("begin", same_message)
+        end, _ = one("end", same_message)
+        if up < queued < post < begin < remove < end and message["ok"]:
+            return message
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
