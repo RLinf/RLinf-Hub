@@ -1,0 +1,10 @@
+# Standalone AndroidWorld replay. RLinf runtime untested.
+android_world @ git+https://github.com/google-research/android_world.git@55ddaf5edc6f6c25673aed343907d5b9dca66f84
+PyYAML
+pytest
+numpy
+
+# Emulator video and offline MP4 replay
+av==16.1.0
+opencv-python>=4.8,<4.12
+psutil>=5.9; sys_platform == "win32"
