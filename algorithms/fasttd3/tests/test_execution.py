@@ -15,7 +15,6 @@
 
 import sys
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from types import SimpleNamespace as NS
 
 import pytest
@@ -99,16 +98,9 @@ def test_driver_boundaries(simulated, monkeypatch, tmp_path, fault):
 
     def save(dest: Path):
         sim.events.append("save")
-        with NamedTemporaryFile(dir=dest.parent, delete=False) as f:
-            tmp = Path(f.name)
-            try:
-                f.write(b"new")
-                if fault == "save":
-                    fail("save")
-                f.close()
-                tmp.replace(dest)
-            finally:
-                tmp.unlink(missing_ok=True)
+        if fault == "save":
+            fail("save")
+        dest.write_bytes(b"new")
 
     def start(*args, **kwargs):
         env = NS(close=close)

@@ -273,6 +273,41 @@ def test_restart(recipe, tmp_path):
         b.env.close()
 
 
+@pytest.mark.parametrize("preexisting", [True, False])
+def test_save_midwrite_failure(recipe, tmp_path, monkeypatch, preexisting):
+    path = tmp_path / "checkpoint.pt"
+    run = start(recipe)
+    try:
+        run.step()
+        if preexisting:
+            run.save(path)
+            original = path.read_bytes()
+            assert len(original) > 0
+            run.step()
+        before_files = set(tmp_path.iterdir())
+        real_save = torch.save
+
+        def failing_save(obj, f, *args, **kwargs):
+            f.write(b"partial-checkpoint")
+            f.flush()
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(torch, "save", failing_save)
+        with pytest.raises(OSError, match="simulated disk full"):
+            run.save(path)
+
+        monkeypatch.setattr(torch, "save", real_save)
+        assert set(tmp_path.iterdir()) == before_files
+        if preexisting:
+            assert path.read_bytes() == original
+            loaded = torch.load(path, map_location="cpu", weights_only=True)
+            assert loaded["steps"] == 1
+        else:
+            assert not path.exists()
+    finally:
+        run.env.close()
+
+
 def test_rlinf_revision_and_commit_drift(recipe, tmp_path, monkeypatch):
     import rlinf
 

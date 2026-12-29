@@ -89,7 +89,7 @@ source .venv/bin/activate
 PYTHONPATH="$PWD/algorithms/fasttd3" RLINF_EXT_MODULE=rlinf_fasttd3 python -m pytest -q algorithms/fasttd3/tests
 ```
 
-预期 25 项测试全部通过，覆盖策略损失注册、分布投影、多步回放、部分环境重置、Hydra 整数覆盖归一化、RLinf commit 变更检测、CUDA 设备校验和 checkpoint 续训。
+预期 27 项测试全部通过，覆盖策略损失注册、分布投影、多步回放、部分环境重置、Hydra 整数覆盖归一化、RLinf commit 变更检测、CUDA 设备校验、checkpoint 原子保存和续训。
 
 ### CPU 短测结果
 

@@ -89,7 +89,7 @@ source .venv/bin/activate
 PYTHONPATH="$PWD/algorithms/fasttd3" RLINF_EXT_MODULE=rlinf_fasttd3 python -m pytest -q algorithms/fasttd3/tests
 ```
 
-Expect 25 passing tests covering policy-loss registration, distributional projection, multi-step replay, partial resets, Hydra integer override normalization, RLinf commit-drift detection, CUDA device validation, and checkpoint resume.
+Expect 27 passing tests covering policy-loss registration, distributional projection, multi-step replay, partial resets, Hydra integer override normalization, RLinf commit-drift detection, CUDA device validation, atomic checkpoint saves, and checkpoint resume.
 
 ### CPU smoke results
 
