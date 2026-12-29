@@ -1,0 +1,8 @@
+# Same model, task, rollout, optimizer and loss as the GiGPO recipe.
+defaults:
+  - online_alfworld
+  - _self_
+
+algorithm:
+  adv_type: grpo_dynamic
+  advantage_mode: trajectory
