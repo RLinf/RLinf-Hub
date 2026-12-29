@@ -16,13 +16,16 @@
 
 REWARD_NAME = "insync"
 DATASET_NAME = "insync"
+ADVANTAGE_NAME = "insync_turn"
 
 
 def register() -> None:
-    """Register the pool-scored reward and the planner prompt dataset in this process."""
+    """Register the reward, the planner prompt dataset and the turn-level advantage in this process."""
+    from rlinf.algorithms.registry import register_advantage
     from rlinf.algorithms.rewards import register_reward, reward_registry
     from rlinf.data.datasets.vlm.registry import VLMDatasetRegistry
 
+    from .advantage import compute_insync_turn_advantages
     from .dataset import InsyncPlannerDataset
     from .reward import InsyncReward
 
@@ -31,3 +34,6 @@ def register() -> None:
     if reward_registry.get(REWARD_NAME) is not InsyncReward:
         register_reward(REWARD_NAME, InsyncReward)
     VLMDatasetRegistry.register(DATASET_NAME)(InsyncPlannerDataset)
+    register_advantage(ADVANTAGE_NAME, dynamic=True, requires_group_baseline=True)(
+        compute_insync_turn_advantages
+    )
