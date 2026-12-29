@@ -1,0 +1,96 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import socket
+
+from h2r_io import client
+
+FINGER = "left_index_PIP"
+METHOD = "rlinf-cuboid-probe"
+
+
+def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
+    if hello.get("protocol") != client.PROTOCOL or hello.get("task_id") != task_id:
+        raise ValueError("Unexpected evaluation protocol or task ID")
+    names = hello["joint_names"]
+    poses = []
+    targets = {}
+    for name, control, limited, bounds in zip(
+        names,
+        hello["joint_controls"],
+        hello["ctrl_limited"],
+        hello["ctrl_range"],
+        strict=True,
+    ):
+        if control == "pose":
+            poses.append(name)
+        elif control == "position":
+            if name == FINGER and (
+                not limited or not bounds[0] <= 0 <= 0.5 <= bounds[1]
+            ):
+                raise ValueError(f"{FINGER} cannot follow the probe targets")
+            targets[name] = min(max(0.0, bounds[0]), bounds[1]) if limited else 0.0
+        else:
+            raise ValueError(f"Unsupported control mode: {control}")
+    if poses != ["left_wrist_joint", "right_wrist_joint"] or FINGER not in targets:
+        raise ValueError("Expected the floating-wrist Sharpa Wave cuboid task")
+    x, y, z = hello["environment"]["table"]["pos_m"]
+    for name, dy in zip(poses, (-0.15, 0.15), strict=True):
+        targets[name] = [x, y + dy, z + 0.35, 1.0, 0.0, 0.0, 0.0]
+    bodies = list(hello["object"]["parts"].values())
+    finger_column = names.index(FINGER) + 6 * sum(
+        names.index(name) < names.index(FINGER) for name in poses
+    )
+    return targets, bodies, finger_column
+
+
+def run_probe(socket_path: str, task_id: str) -> dict:
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(120)
+        stream.connect(socket_path)
+        hello = client.receive(stream)
+        initial, bodies, finger_column = probe_targets(hello, task_id)
+        [episode] = hello["episodes"]
+        episode_id = episode["episode_id"]
+        client.send(
+            stream,
+            client.start_request(
+                hello,
+                method=METHOD,
+                controller={"name": "fixed-finger-probe"},
+                initial_robot={episode_id: initial},
+                control_dt_s=1 / 30,
+                bodies=bodies,
+            ),
+        )
+        command = {**initial, FINGER: 0.5}
+        trace = []
+        while True:
+            frames = client.receive(stream)
+            if frames.get("type") != "frames":
+                raise ValueError(f"Evaluation server did not return frames: {frames}")
+            [frame] = frames["episodes"]
+            trace.append(frame)
+            if frames["done"]:
+                break
+            client.send(
+                stream,
+                {
+                    "type": "step",
+                    "commands": {
+                        episode_id: {"tick": frame["tick"], "joint_targets": command}
+                    },
+                },
+            )
+    return {"seed": episode["seed"], "finger_column": finger_column, "frames": trace}
