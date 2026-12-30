@@ -1,0 +1,11 @@
+seed: 42
+iterations: 1
+output_dir: outputs/amp-h1
+discriminator_lr: 0.0003
+style_weight: 0.5
+reward_type: amp_h1
+discriminator:
+  model_type: amp_h1
+  precision: fp32
+  is_lora: false
+  load_to_device: false

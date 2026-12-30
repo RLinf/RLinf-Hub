@@ -1,0 +1,14 @@
+# Tested with rlinf==0.3.0
+loco-mujoco==1.2.1
+# Match the Hub H1 runner and its TensorDict observation batches.
+rsl-rl-lib==5.4.2
+tensordict==0.15.6
+mujoco==4.0.1
+# RLinf 0.3.0 still calls torch.jit.script.
+torch==2.15.0
+# RLinf's reward registry imports its math verifier, which requires ANTLR 4.11.
+hydra-core==1.4.0.dev1
+omegaconf==2.4.0.dev4
+rlinf-latex2sympy2==1.9.0
+word2number==1.1
+regex==2026.12.31
