@@ -1,0 +1,24 @@
+backend: cpu
+worker: true
+steps: 6
+resume: null
+checkpoint: null
+training:
+  seed: 917
+  worlds: 4
+  horizon: 4
+  capacity: 256
+  batch: 8
+  warmup: 8
+  gamma: 0.97
+  atoms: 33
+  lower: -16.0
+  upper: 48.0
+  width: 64
+  lr: 0.001
+  tau: 0.005
+  initial_alpha: 0.1
+  entropy_ratio: 1.0
+hydra:
+  job:
+    chdir: false

@@ -84,6 +84,7 @@ RLinf-Hub/
 | [GSPO-token](algorithms/gspo_token/README.zh-CN.md) | [GSPO 第 4.3 节](https://arxiv.org/html/2507.18071v2#S4.SS3) | [@LeongSaifei](https://github.com/LeongSaifei) | `b5527871` | 支持序列级裁剪与逐 token 优势的策略损失，附单轮数学 FSDP 配置 |
 | [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，计算数学推理的 token 级策略梯度 |
 | [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 单轮 GRPO 训练 Qwen3.5-4B EB-ALFRED 规划器，用 `RLINF_EXT_MODULE` 接入 InSync 环境池打分 |
+| [FastSAC](algorithms/fastsac/README.zh-CN.md) | [Holosoma FastSAC](https://github.com/amazon-far/holosoma/tree/2d1b39bf761a8c4e9eac9b0594a34da493c41dfd/src/holosoma/holosoma/agents/fast_sac) | [@Andzy324](https://github.com/Andzy324) | `2e2243d7e` | 在 MuJoCo Warp Hopper 上训练 FastSAC 并从 checkpoint 恢复 |
 | [FastTD3](algorithms/fasttd3/README.zh-CN.md) | [FastTD3](https://arxiv.org/abs/2505.22642) | [@limezc](https://github.com/limezc) | `ce1128578` | 单个 CPU worker 同步训练 MuJoCo Warp Hopper 和 Humanoid |
 
 ### 模型（[`models/`](models/)）

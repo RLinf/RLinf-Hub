@@ -1,0 +1,7 @@
+# Tested with rlinf 2e2243d7edeaab1fd55d559685841f31a991036d (editable checkout)
+gymnasium==1.2.2
+mujoco==3.17.0
+mujoco-warp==3.17.0
+warp-lang==1.16.0
+# RLinf imports regex even when installed outside requirements/install.sh.
+regex==2026.12.25
