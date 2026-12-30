@@ -85,6 +85,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [CISPO](algorithms/cispo/) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | Clipped importance weights for token-level policy gradients in math reasoning |
 | [InSync Planner](algorithms/insync/) | [InSync](https://arxiv.org/abs/2612.04415) ([GitHub](https://github.com/InSync-robotics/InSync)) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Single-turn GRPO for a Qwen3.5-4B EB-ALFRED planner, rewarded by InSync's environment pool via `RLINF_EXT_MODULE` |
 | [FastTD3](algorithms/fasttd3/) | [FastTD3](https://arxiv.org/abs/2505.22642) | [@limezc](https://github.com/limezc) | `ce1128578` | Train on MuJoCo Warp Hopper and Humanoid with one synchronous CPU worker |
+| [Q-Chunking](algorithms/qc/) | [Q-Chunking](https://arxiv.org/abs/2507.07969) ([GitHub](https://github.com/ColinQiyangLi/qc)) | [@lingjun-tian](https://github.com/lingjun-tian) | `2596b45d` | State-based action-chunk critic and flow actor for ManiSkill PickCube |
 
 ### Models ([`models/`](models/))
 

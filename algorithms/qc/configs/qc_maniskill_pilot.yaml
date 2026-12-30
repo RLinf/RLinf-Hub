@@ -1,0 +1,76 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+defaults:
+  - qc_maniskill_base
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  node_groups:
+    - label: qc-cpu
+      node_ranks: "0"
+      ignore_hardware: true
+  component_placement:
+    actor: {node_group: cluster, placement: "0-0"}
+    rollout: {node_group: qc-cpu, placement: "0"}
+    env: {node_group: qc-cpu, placement: "0"}
+
+runner:
+  max_epochs: 30
+  max_steps: 30
+  save_interval: 10
+  val_check_interval: -1
+
+algorithm:
+  demo_buffer:
+    enable_cache: true
+    cache_size: 200
+    sample_window_size: 200
+    min_buffer_size: 1
+    auto_save: false
+    load_path: ${oc.env:QC_DEMO_PATH}
+  replay_buffer:
+    min_buffer_size: 1
+    cache_size: 1000
+    sample_window_size: 256
+
+actor:
+  global_batch_size: 32
+  micro_batch_size: 16
+  flow_init_path: null
+
+rollout:
+  seed: ${actor.seed}
+
+env:
+  train:
+    total_num_envs: 1
+    seed: ${actor.seed}
+    max_episode_steps: 52
+    init_params:
+      sim_backend: cpu
+      render_mode: null
+      render_backend: sapien_cpu
+  eval:
+    total_num_envs: 1
+    seed: ${actor.seed}
+    init_params:
+      sim_backend: cpu
+      render_mode: null
+      render_backend: sapien_cpu

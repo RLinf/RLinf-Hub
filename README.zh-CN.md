@@ -85,6 +85,7 @@ RLinf-Hub/
 | [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，计算数学推理的 token 级策略梯度 |
 | [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 单轮 GRPO 训练 Qwen3.5-4B EB-ALFRED 规划器，用 `RLINF_EXT_MODULE` 接入 InSync 环境池打分 |
 | [FastTD3](algorithms/fasttd3/README.zh-CN.md) | [FastTD3](https://arxiv.org/abs/2505.22642) | [@limezc](https://github.com/limezc) | `ce1128578` | 单个 CPU worker 同步训练 MuJoCo Warp Hopper 和 Humanoid |
+| [Q-Chunking](algorithms/qc/README.zh-CN.md) | [Q-Chunking](https://arxiv.org/abs/2507.07969)（[GitHub](https://github.com/ColinQiyangLi/qc)） | [@lingjun-tian](https://github.com/lingjun-tian) | `2596b45d` | 用于 ManiSkill PickCube 的状态观测 chunk critic 与 flow actor |
 
 ### 模型（[`models/`](models/)）
 
