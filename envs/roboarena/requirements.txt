@@ -1,0 +1,4 @@
+# Tested with RLinf 8b01da94bbc1c8acf59c978791d86716fc2b1f0f.
+# Load RoboArena a07f93db004e2357aee931069a7011d7e52774ed from PYTHONPATH.
+# RLinf provides NumPy and MessagePack.
+websockets==15.0.1
