@@ -1,0 +1,8 @@
+motion: ???
+device: cpu
+gpu_rank: null
+num_envs: 2
+seed: 7
+iterations: 1
+output_dir: outputs/beyondmimic
+resume: null
