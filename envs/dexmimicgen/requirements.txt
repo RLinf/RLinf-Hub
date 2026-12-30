@@ -1,0 +1,13 @@
+# Tested with rlinf==0.3.0 and Python 3.12.
+# The pinned DexMimicGen source checkout supplies its registration and playback helper.
+robosuite==1.5.1
+mujoco==3.2.6
+# Keep the NumPy 1.x numerical stack used for the replay and OpenBLAS comparisons.
+numpy==1.26.4
+h5py==3.14.0
+numba==0.61.2
+scipy==1.15.3
+# The upstream playback helper imports imageio even when rendering is off.
+imageio==2.38.2
+# Ray uses PyArrow for serialization. This release supports NumPy 1.26.
+pyarrow==19.0.1
