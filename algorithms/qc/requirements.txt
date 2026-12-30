@@ -1,0 +1,4 @@
+# Source and CPU contract tests use RLinf commit 2596b45d517a85230add0882ef70e70509d5e0a8.
+# No extra Python packages are required beyond RLinf's embodied ManiSkill environment.
+# Tested WSL2 pilot: Python 3.12.3, PyTorch 2.7.1, Ray 2.47.0, ManiSkill 3.0.0b22,
+# SAPIEN 3.0.3, h5py 3.16.0, Hydra 1.3.2, and OmegaConf 2.3.1.

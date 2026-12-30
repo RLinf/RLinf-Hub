@@ -1,0 +1,158 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+defaults:
+  - env/maniskill_pick_cube@env.train
+  - env/maniskill_pick_cube@env.eval
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/bucket_syncer@weight_syncer
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-0
+    env: 0-0
+    rollout: 0-0
+
+weight_syncer:
+  bucket:
+    # CPU transport keeps rollout exchange separate from the actor's CUDA storage.
+    bucket_device: cpu
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: qc_pick_cube_smoke
+    logger_backends: [tensorboard]
+  max_epochs: 20
+  max_steps: -1
+  only_eval: false
+  val_check_interval: 1
+  save_interval: -1
+  resume_dir: null
+  ckpt_path: null
+  weight_sync_interval: 1
+
+algorithm:
+  adv_type: embodied_sac
+  loss_type: embodied_sac
+  update_epoch: 1
+  gamma: 0.99
+  tau: 0.005
+  target_update_freq: 1
+  critic_actor_ratio: 1
+  num_candidates: 8
+  replay_buffer:
+    enable_cache: true
+    cache_size: 10000
+    sample_window_size: 10000
+    # RLinf counts trajectory shards. The single-worker recipe adds one per step.
+    min_buffer_size: 8
+    auto_save: false
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  micro_batch_size: 64
+  global_batch_size: 256
+  seed: 1234
+  enable_offload: false
+  model:
+    model_type: qc_flow
+    model_path: ""
+    is_lora: false
+    policy_setup: "panda-ee-dpos"
+    precision: "32"
+    obs_dim: 42
+    action_dim: 4
+    num_action_chunks: 4
+    num_flow_steps: 8
+    num_candidates: 8
+    hidden_dim: 256
+  optim:
+    lr: 0.0003
+    lr_scheduler: torch_constant
+    clip_grad: 10.0
+  critic_optim:
+    lr: 0.0003
+    lr_scheduler: torch_constant
+    clip_grad: 10.0
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: no_shard
+    use_orig_params: true
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  collect_transitions: true
+  collect_prev_infos: false
+  model:
+    model_path: ""
+    precision: ${actor.model.precision}
+  enable_torch_compile: false
+  enable_cuda_graph: false
+  sampling_params:
+    do_sample: true
+    temperature_train: 1.0
+    temperature_eval: 1.0
+    top_k: -1
+    top_p: 1.0
+
+env:
+  group_name: EnvGroup
+  train:
+    env_type: qc_maniskill
+    total_num_envs: 8
+    rollout_epoch: 1
+    auto_reset: true
+    ignore_terminations: false
+    max_episode_steps: 50
+    max_steps_per_rollout_epoch: 48
+    init_params:
+      control_mode: "pd_ee_delta_pos"
+      reward_mode: ${oc.env:QC_REWARD_MODE,normalized_dense}
+  eval:
+    env_type: qc_maniskill
+    total_num_envs: 4
+    rollout_epoch: 1
+    auto_reset: true
+    ignore_terminations: false
+    max_episode_steps: 50
+    max_steps_per_rollout_epoch: 52
+    group_size: 1
+    use_fixed_reset_state_ids: true
+    init_params:
+      control_mode: "pd_ee_delta_pos"
+      reward_mode: ${env.train.init_params.reward_mode}
+    video_cfg:
+      save_video: false
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+critic:
+  use_critic_model: false
