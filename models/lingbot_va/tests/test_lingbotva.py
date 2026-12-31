@@ -277,6 +277,18 @@ def test_adapter_limits_chunk_length_when_configured() -> None:
     assert actions.shape == (1, 8, 7)
 
 
+def test_adapter_rejects_mis_shaped_action_chunks() -> None:
+    with pytest.raises(ValueError, match="3 dims"):
+        select_executable_actions(np.zeros((7, 4), dtype=np.float32), first_chunk=True)
+    agent, wrist = _raw_images()
+    model = LingbotVAActionModel(_model_cfg())
+    # A native chunk whose action dimension is six instead of the configured seven.
+    model._backend = FakeBackend([np.zeros((6, 4, 4), dtype=np.float32)])
+    model.reset_episode(0, PROMPT)
+    with pytest.raises(RuntimeError, match=r"expected \(7, 4, 4\)"):
+        model.predict_action_batch(_env_obs(agent, wrist), mode="eval")
+
+
 def test_reset_episode_restarts_the_episode() -> None:
     agent, wrist = _raw_images()
     chunk = np.zeros((7, 4, 4), dtype=np.float32)
@@ -366,6 +378,7 @@ def test_configs_load_without_resolving_environment() -> None:
     assert model_cfg.num_action_chunks is None
     assert model_cfg.lingbotva.config_name == "libero"
     assert model_cfg.lingbotva.device_profile == "ascend"
+    assert model_cfg.action_dim == 7
     eval_cfg = OmegaConf.load(PROJECT_ROOT / "configs" / "libero_10_eval.yaml")
     assert eval_cfg.env.task_suite_name == "libero_10"
     assert eval_cfg.env.num_steps_wait == 5
