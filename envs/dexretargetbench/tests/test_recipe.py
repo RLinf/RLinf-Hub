@@ -15,7 +15,7 @@
 from copy import deepcopy
 
 import pytest
-from dexretargetbench_hub.recipe import compare
+from dexretargetbench_hub.recipe import CUBOID_TASK_ID, compare
 
 
 @pytest.fixture
@@ -45,11 +45,50 @@ def trace() -> dict:
 
 
 def test_compare_valid_trace(trace: dict) -> None:
-    score = {"metrics": {"success": 0}}
+    score = official_score()
     result = compare(trace, deepcopy(trace), score, deepcopy(score))
     assert result["terminal_reason"] == "target_end"
     assert result["state_max_abs"] == 0
     assert result["finger_response_rad"] == pytest.approx(0.5)
+
+
+def official_score() -> dict:
+    return {
+        "task_id": CUBOID_TASK_ID,
+        "seed": 0,
+        "complete_valid_rollout": True,
+        "termination_reason": "target_end",
+        "n_frames": 3,
+        "metrics": {
+            key: {"value": 0.0, "status": "valid", "n_valid": 1}
+            for key in (
+                "object_position_error_cm",
+                "object_orientation_error_deg",
+                "success_rate_pct",
+            )
+        },
+    }
+
+
+@pytest.mark.parametrize(("field", "value"), [("reason", "error"), ("tick", 2.0)])
+def test_compare_rejects_malformed_terminal(trace: dict, field: str, value) -> None:
+    trace["frames"][-1][field] = value
+    with pytest.raises(ValueError, match="target_end|state tick"):
+        compare(trace, deepcopy(trace), official_score(), official_score())
+
+
+@pytest.mark.parametrize("metrics", ["unavailable", {"success": None}])
+def test_compare_rejects_malformed_reports(trace: dict, metrics) -> None:
+    report = {**official_score(), "metrics": metrics}
+    with pytest.raises(ValueError, match="official score"):
+        compare(trace, deepcopy(trace), report, report)
+
+
+def test_compare_rejects_nonfinite_official_metric(trace: dict) -> None:
+    report = official_score()
+    report["metrics"]["success_rate_pct"]["value"] = float("inf")
+    with pytest.raises(ValueError, match="official score"):
+        compare(trace, deepcopy(trace), report, report)
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import math
 import subprocess
 import tempfile
 import time
@@ -26,13 +27,16 @@ import ray
 from omegaconf import DictConfig
 from rlinf.scheduler import Cluster, NodePlacementStrategy, Worker
 
-from .controller import run_probe
+from .controller import run_probe, validate_frame
 
 CUBOID_TASK_ID = "2167df9ed04eba35382594537e42c6611a98fcc7ff404c9451284cfb43b00b33"
 
 
 class CuboidWorker(Worker):
+    """Run the same cuboid probe through RLinf worker placement."""
+
     def evaluate(self, socket_path: str, task_id: str) -> dict:
+        """Return the benchmark protocol trace."""
         return run_probe(socket_path, task_id)
 
 
@@ -43,6 +47,7 @@ def _bench(*args: str) -> None:
 def evaluate(
     task: Path, spec: Path, output: Path, controller: Callable[[str], dict]
 ) -> tuple[dict, dict]:
+    """Run and score one fresh seeded rollout."""
     rollout = output / "rollout"
     with tempfile.TemporaryDirectory(prefix="h2r-") as directory:
         socket_path = Path(directory) / "eval.sock"
@@ -89,9 +94,55 @@ def evaluate(
     return trace, report
 
 
+def _official_metrics(report: dict, frame_count: int) -> dict:
+    metrics = report.get("metrics")
+    required = {
+        "object_position_error_cm",
+        "object_orientation_error_deg",
+        "success_rate_pct",
+    }
+    if (
+        report.get("task_id") != CUBOID_TASK_ID
+        or report.get("seed") != 0
+        or report.get("complete_valid_rollout") is not True
+        or report.get("termination_reason") != "target_end"
+        or report.get("n_frames") != frame_count
+        or not isinstance(metrics, dict)
+        or not required <= metrics.keys()
+    ):
+        raise ValueError("Invalid official score report")
+    for name, metric in metrics.items():
+        if not isinstance(metric, dict) or "value" not in metric:
+            raise ValueError("Invalid official score metric")
+        status, value, count = (
+            metric.get("status"),
+            metric["value"],
+            metric.get("n_valid"),
+        )
+        if (
+            status == "valid"
+            and type(value) in (float, int)
+            and math.isfinite(value)
+            and type(count) is int
+            and count > 0
+        ):
+            continue
+        if (
+            name not in required
+            and status in ("deferred", "not_applicable", "no_contact")
+            and value is None
+            and type(count) is int
+            and count == 0
+        ):
+            continue
+        raise ValueError("Invalid official score metric")
+    return metrics
+
+
 def compare(
     native: dict, worker: dict, native_report: dict, worker_report: dict
 ) -> dict:
+    """Require complete probe traces and matching valid cuboid scores."""
     for key in (
         "seed",
         "finger_column",
@@ -105,7 +156,12 @@ def compare(
     if native["seed"] != 0:
         raise ValueError("Expected evaluation seed 0")
     stride, end_tick = native["tick_stride"], native["end_tick"]
-    if stride < 1 or end_tick < 1:
+    if (
+        type(stride) is not int
+        or type(end_tick) is not int
+        or stride < 1
+        or end_tick < 1
+    ):
         raise ValueError("Invalid benchmark tick limits")
     for trace in (native, worker):
         frames = trace["frames"]
@@ -116,16 +172,8 @@ def compare(
             or any(frame["done"] is not False for frame in frames[:-1])
         ):
             raise ValueError("Expected one terminal frame at the end of each trace")
-        for index, frame in enumerate(frames[:-1]):
-            if frame["tick"] != index * stride:
-                raise ValueError("Missing or repeated state tick")
-        terminal = frames[-1]
-        previous = frames[-2]["tick"]
-        if not (
-            previous < terminal["tick"] <= min(previous + stride, end_tick)
-            and (terminal["reason"] != "target_end" or terminal["tick"] == end_tick)
-        ):
-            raise ValueError("Unexpected terminal tick")
+        for index, frame in enumerate(frames):
+            validate_frame(frame, index, stride, end_tick)
     state_max_abs = 0.0
     expected_bodies = set(native["body_names"])
     if not expected_bodies:
@@ -133,6 +181,8 @@ def compare(
     # Free robot joints have seven positions and six velocities. The rigid
     # cuboid has no articulated coordinates; its body observation has 13 values.
     controls = [mode for _, mode in native["joint_layout"]]
+    if len({name for name, _ in native["joint_layout"]}) != len(controls):
+        raise ValueError("Duplicate joint names in the evaluation layout")
     widths = {
         "robot_q": len(controls) + 6 * controls.count("pose"),
         "robot_dq": len(controls) + 5 * controls.count("pose"),
@@ -180,9 +230,10 @@ def compare(
     )
     if response < 0.01:
         raise ValueError("The live cuboid simulation did not move the commanded finger")
-    metrics = native_report["metrics"]
-    if not metrics or metrics != worker_report["metrics"]:
-        raise ValueError("Official scores differ or are missing")
+    frame_count = end_tick // stride + 1
+    metrics = _official_metrics(native_report, frame_count)
+    if metrics != _official_metrics(worker_report, frame_count):
+        raise ValueError("Official scores differ")
     return {
         "case": "dexterhand_cuboid",
         "seed": native["seed"],

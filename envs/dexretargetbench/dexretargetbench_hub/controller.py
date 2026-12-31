@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import socket
+import time
 
 from h2r_io import client
 
@@ -23,9 +24,12 @@ CONTROL_DT_S = 1 / 30
 
 
 def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
+    """Derive commands and the tracked coordinates from the benchmark layout."""
     if hello.get("protocol") != client.PROTOCOL or hello.get("task_id") != task_id:
         raise ValueError("Unexpected evaluation protocol or task ID")
     names = hello["joint_names"]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate joint names in the evaluation layout")
     poses = []
     targets = {}
     for name, control, limited, bounds in zip(
@@ -57,13 +61,42 @@ def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
     return targets, bodies, finger_column
 
 
+def _connect(stream: socket.socket, path: str) -> None:
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            stream.connect(path)
+            return
+        except (FileNotFoundError, ConnectionRefusedError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def validate_frame(frame: dict, index: int, stride: int, end_tick: int) -> None:
+    """Check that the fixed cuboid probe reaches the planned endpoint."""
+    tick = frame["tick"]
+    expected_tick = min(index * stride, end_tick)
+    if type(tick) is not int or tick != expected_tick:
+        raise ValueError("Missing or repeated state tick")
+    if tick == end_tick:
+        if frame["done"] is not True or frame.get("reason") != "target_end":
+            raise ValueError("Expected target_end at the terminal tick")
+    elif frame["done"] is not False:
+        raise ValueError("Unexpected terminal frame before target_end")
+
+
 def run_probe(socket_path: str, task_id: str) -> dict:
     """Run a single episode using the benchmark's socket protocol."""
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(120)
-        stream.connect(socket_path)
+        _connect(stream, socket_path)
         hello = client.receive(stream)
         initial, bodies, finger_column = probe_targets(hello, task_id)
+        stride = round(CONTROL_DT_S / hello["dt_s"])
+        end_tick = hello["end_tick"]
+        if stride < 1 or type(end_tick) is not int or end_tick < 1:
+            raise ValueError("Invalid benchmark tick limits")
         [episode] = hello["episodes"]
         episode_id = episode["episode_id"]
         client.send(
@@ -84,6 +117,9 @@ def run_probe(socket_path: str, task_id: str) -> dict:
             if frames.get("type") != "frames":
                 raise ValueError(f"Evaluation server did not return frames: {frames}")
             [frame] = frames["episodes"]
+            validate_frame(frame, len(trace), stride, end_tick)
+            if frames["done"] is not frame["done"]:
+                raise ValueError("Inconsistent terminal state")
             trace.append(frame)
             if frames["done"]:
                 break
@@ -100,8 +136,8 @@ def run_probe(socket_path: str, task_id: str) -> dict:
         "seed": episode["seed"],
         "finger_column": finger_column,
         "body_names": bodies,
-        "tick_stride": round(CONTROL_DT_S / hello["dt_s"]),
-        "end_tick": hello["end_tick"],
+        "tick_stride": stride,
+        "end_tick": end_tick,
         "joint_layout": list(
             zip(hello["joint_names"], hello["joint_controls"], strict=True)
         ),

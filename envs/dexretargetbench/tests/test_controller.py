@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock, call
+
 import pytest
+from dexretargetbench_hub import controller
 from dexretargetbench_hub.controller import FINGER, probe_targets
 
 
@@ -48,3 +51,30 @@ def test_out_of_range_finger_target(hello: dict) -> None:
     hello["ctrl_range"][1] = [0, 0.4]
     with pytest.raises(ValueError, match=FINGER):
         probe_targets(hello, "cuboid")
+
+
+def test_duplicate_joint_names_rejected(hello: dict) -> None:
+    hello["joint_names"].append(FINGER)
+    with pytest.raises(ValueError, match="Duplicate joint names"):
+        probe_targets(hello, "cuboid")
+
+
+def test_probe_retries_startup_and_rejects_repeated_ticks(
+    hello: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hello.update(episodes=[{"episode_id": "test", "seed": 0}], dt_s=1 / 30, end_tick=4)
+    state = {"type": "frames", "done": False, "episodes": [{"done": False, "tick": 0}]}
+    stream = Mock()
+    stream.connect.side_effect = [ConnectionRefusedError, None]
+    monkeypatch.setattr(controller.socket, "socket", lambda *_: stream)
+    stream.__enter__ = Mock(return_value=stream)
+    stream.__exit__ = Mock(return_value=False)
+    recv = Mock(side_effect=[hello, state, state])
+    monkeypatch.setattr(controller.client, "receive", recv)
+    monkeypatch.setattr(controller.client, "start_request", Mock())
+    send = Mock()
+    monkeypatch.setattr(controller.client, "send", send)
+    with pytest.raises(ValueError, match="state tick"):
+        controller.run_probe("probe.sock", "cuboid")
+    assert stream.connect.call_args_list == [call("probe.sock"), call("probe.sock")]
+    assert send.call_count == 2
