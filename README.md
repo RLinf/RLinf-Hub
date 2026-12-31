@@ -94,7 +94,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | Inference-only LIBERO evaluation with a single-task parity check |
 | [TOPReward Frozen-VLM Reward](models/topreward/) | [TOPReward (LeRobot port)](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Frozen Qwen3-VL replaces the per-suite ResNet reward in Wan + OpenVLA-OFT GRPO on LIBERO |
 | [VITRA-VLA-3B](models/vitra/) | [Microsoft VITRA](https://github.com/microsoft/VITRA) | [@cook000](https://github.com/cook000) | `0.5.0.dev0 (a293781)` | Inference-only human hand motion prediction on one GPU |
-| [LingBot-VA](models/lingbot_va/) | [Robbyant/LingBot-VA](https://github.com/Robbyant/LingBot-VA) | TBD | `0.5.0.dev0 (3d303b1)` | Inference-only LIBERO evaluation via `RLINF_EXT_MODULE` with native KV-cache chunk replay |
+| [LingBot-VA](models/lingbot_va/) | [Robbyant/LingBot-VA](https://github.com/Robbyant/LingBot-VA) | [@arche570](https://github.com/arche570) | `0.5.0.dev0 (3d303b1)` | Inference-only LIBERO evaluation via `RLINF_EXT_MODULE` with native KV-cache chunk replay |
 
 ### Simulators & Benchmarks ([`envs/`](envs/))
 
