@@ -28,6 +28,7 @@ Only the cuboid task directory is used from LeanRetarget. Keep it intact so `h2r
 Run the offline tests first, then start the live CPU evaluation with a new output directory:
 
 ```bash
+source .venv/bin/activate
 export PYTHONPATH="$PWD/envs/dexretargetbench${PYTHONPATH:+:$PYTHONPATH}"
 export RAY_ADDRESS=local OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=disable
 python -m pytest -q envs/dexretargetbench/tests
@@ -40,4 +41,4 @@ python -m dexretargetbench_hub.recipe \
 
 Use a new output directory for each run. `parity.json` reports the maximum absolute state error (required `≤ 1e-10`), finger movement (required `≥ 0.01 rad`), termination reason and official metrics. Both runs' raw evidence is under `native/` and `worker/`.
 
-With seed 0, the tested Linux CPU run returned 600 state frames, zero state difference, 0.5 rad finger motion and identical official metrics. Both episodes reached `target_end` with 0% object tracking success, as expected for this probe.
+With seed 0, each controller received 599 state messages and one terminal message. The state difference was zero, the finger moved 0.5 rad, and both episodes reached `target_end`. The scorer reported identical official metrics over 600 recorded frames, with 0% object tracking success as expected for this probe.

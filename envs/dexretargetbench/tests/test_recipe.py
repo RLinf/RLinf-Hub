@@ -23,6 +23,7 @@ def trace() -> dict:
     return {
         "seed": 0,
         "finger_column": 0,
+        "body_names": ["cube"],
         "joint_layout": [("left_index_PIP", "position")],
         "frames": [
             {
@@ -92,3 +93,18 @@ def test_compare_rejects_broadcastable_shapes(trace: dict) -> None:
     score = {"metrics": {"success": 0}}
     with pytest.raises(ValueError, match="shape"):
         compare(trace, worker, score, score)
+
+
+@pytest.mark.parametrize("field", ["object_q", "object_dq", "robot_dq", "bodies"])
+def test_compare_rejects_state_missing_in_both_traces(trace: dict, field: str) -> None:
+    trace["frames"][1][field] = {} if field == "bodies" else []
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="body|shape"):
+        compare(trace, deepcopy(trace), score, score)
+
+
+def test_compare_accepts_rigid_object_without_joint_state(trace: dict) -> None:
+    for frame in trace["frames"][:-1]:
+        frame["object_q"] = frame["object_dq"] = []
+    score = {"metrics": {"success": 0}}
+    assert compare(trace, deepcopy(trace), score, score)["state_max_abs"] == 0

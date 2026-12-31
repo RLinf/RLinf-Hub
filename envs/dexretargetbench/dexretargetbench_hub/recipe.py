@@ -92,7 +92,7 @@ def evaluate(
 def compare(
     native: dict, worker: dict, native_report: dict, worker_report: dict
 ) -> dict:
-    for key in ("seed", "finger_column", "joint_layout"):
+    for key in ("seed", "finger_column", "joint_layout", "body_names"):
         if native[key] != worker[key]:
             raise ValueError(f"Different evaluation {key}")
     if native["seed"] != 0:
@@ -107,6 +107,10 @@ def compare(
         ):
             raise ValueError("Expected one terminal frame at the end of each trace")
     state_max_abs = 0.0
+    expected_bodies = set(native["body_names"])
+    if not expected_bodies:
+        raise ValueError("Expected at least one tracked body")
+    state_shapes = {}
     native_finger = []
     worker_finger = []
     for left, right in zip(native["frames"], worker["frames"], strict=True):
@@ -117,21 +121,24 @@ def compare(
             raise ValueError("Frame seed does not match the episode")
         if left["done"]:
             continue
-        if left["bodies"].keys() != right["bodies"].keys():
+        if any(frame["bodies"].keys() != expected_bodies for frame in (left, right)):
             raise ValueError("Different tracked body sets")
-        for a, b in [
-            (left["robot_q"], right["robot_q"]),
-            (left["robot_dq"], right["robot_dq"]),
-            (left["object_q"], right["object_q"]),
-            (left["object_dq"], right["object_dq"]),
+        for key, a, b in [
             *(
-                (values, right["bodies"][name])
+                (key, left[key], right[key])
+                for key in ("robot_q", "robot_dq", "object_q", "object_dq")
+            ),
+            *(
+                (("body", name), values, right["bodies"][name])
                 for name, values in left["bodies"].items()
             ),
         ]:
             a, b = np.asarray(a), np.asarray(b)
-            if a.shape != b.shape:
-                raise ValueError("Different state array shapes")
+            shape = state_shapes.setdefault(key, a.shape)
+            # A rigid object can have no joint coordinates; its pose is in bodies.
+            required = key not in ("object_q", "object_dq")
+            if (required and not a.size) or a.shape != shape or b.shape != shape:
+                raise ValueError(f"Empty or inconsistent state array shape: {key}")
             if not np.isfinite(a).all() or not np.isfinite(b).all():
                 raise ValueError("Expected finite state arrays")
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0, equal_nan=False)
@@ -153,6 +160,7 @@ def compare(
         "case": "dexterhand_cuboid",
         "seed": native["seed"],
         "ticks": len(native["frames"]),
+        "state_frames": len(native_finger),
         "terminal_match": True,
         "terminal_reason": native["frames"][-1]["reason"],
         "state_max_abs": state_max_abs,

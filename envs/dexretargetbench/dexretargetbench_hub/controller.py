@@ -38,7 +38,7 @@ def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
             poses.append(name)
         elif control == "position":
             if name == FINGER and (
-                not limited or bounds[0] > 0 or bounds[1] < FINGER_TARGET
+                not limited or not (bounds[0] <= 0 and FINGER_TARGET <= bounds[1])
             ):
                 raise ValueError(f"{FINGER} cannot follow the probe targets")
             targets[name] = min(max(0.0, bounds[0]), bounds[1]) if limited else 0.0
@@ -98,6 +98,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
     return {
         "seed": episode["seed"],
         "finger_column": finger_column,
+        "body_names": bodies,
         "joint_layout": list(
             zip(hello["joint_names"], hello["joint_controls"], strict=True)
         ),
