@@ -1,0 +1,34 @@
+# Model fragment for LingBot-VA evaluation through RLINF_EXT_MODULE=lingbot_va.
+model_type: lingbotva
+# Local checkpoint directory or Hugging Face repo id passed to the native runtime.
+model_path: ${oc.env:LINGBOT_VA_MODEL_ROOT}
+precision: bf16
+# The native worker owns the model; nothing is moved onto the RLinf process device.
+load_to_device: false
+is_lora: false
+
+# Native LIBERO chunk layout: (action_dim, frame_chunk_size, action_per_frame).
+action_dim: 7
+action_per_frame: 4
+frame_chunk_size: 4
+# null keeps the native loop lengths: 12 controls on the first chunk, 16 later.
+num_action_chunks: null
+
+lingbotva:
+  # Official LingBot-VA checkout that contains the wan_va package.
+  repo_path: ${oc.env:LINGBOT_VA_REPO_PATH}
+  # Interpreter that owns the validated native stack (Transformers 5.x, Diffusers 0.42.x).
+  python_executable: ${oc.env:LINGBOT_VA_PYTHON}
+  model_root: ${oc.env:LINGBOT_VA_MODEL_ROOT}
+  config_name: libero
+  save_root: ./runtime/lingbot_va
+  master_port: 29894
+  # ascend applies the NPU overlays under lingbot_va/ascend; use none elsewhere.
+  device_profile: ascend
+  compat_patches: true
+  # Seed applied on every native reset; null keeps native randomness.
+  reset_seed: null
+  # Extra directories on the worker interpreter sys.path (for example easydict).
+  extra_site_paths: []
+  # Worker stderr log; null writes <save_root>/native_worker.log.
+  worker_log: null

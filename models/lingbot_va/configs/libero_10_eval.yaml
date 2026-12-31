@@ -1,0 +1,55 @@
+# Fixed-sample LIBERO-10 evaluation for the LingBot-VA Hub adapter.
+# Run with RLINF_EXT_MODULE=lingbot_va and LingBot-VA's environment variables set.
+defaults:
+  - lingbot_va@model
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+env:
+  env_type: libero
+  task_suite_name: libero_10
+  total_num_envs: 1
+  # Fixed-sample replay drives the episode loop itself.
+  auto_reset: false
+  ignore_terminations: false
+  max_episode_steps: 260
+  use_rel_reward: false
+  reward_coef: 5.0
+  reset_gripper_open: false
+  is_eval: true
+  seed: 100
+  group_size: 1
+  use_fixed_reset_state_ids: true
+  use_ordered_reset_state_ids: true
+  # The LingBot-VA LIBERO client settles with five zero controls after set_init_state.
+  num_steps_wait: 5
+  # One in-process simulator keeps the sample replay self-contained.
+  use_subproc_vector_env: false
+  libero_variant: standard
+  perturbation_suffix: null
+  # Overwritten by scripts/eval_libero.py from eval.task_id and eval.init_state_index.
+  specific_reset_id: 0
+  task_id_filter: null
+  video_cfg:
+    save_video: false
+    video_base_dir: ./runtime/lingbot_va/video
+  init_params:
+    camera_heights: 128
+    camera_widths: 128
+
+model:
+  lingbotva:
+    # Seed of the recorded LIBERO-10 fixed sample; null keeps native randomness.
+    reset_seed: 100
+
+eval:
+  task_id: 0
+  init_state_index: 0
+  # null runs the episode until success or truncation; 2 replays the fixed two-chunk sample.
+  max_chunks: null
+  output_dir: ./runtime/lingbot_va/eval
+  save_arrays: false

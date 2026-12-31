@@ -94,6 +94,7 @@ RLinf-Hub/
 | [Cosmos Policy Predict2-2B](models/cosmos_policy/README.zh-CN.md) | [NVlabs/cosmos-policy](https://github.com/NVlabs/cosmos-policy) | [@DearFishi](https://github.com/DearFishi), [@Andzy324](https://github.com/Andzy324) | `1ddb94f` | LIBERO 评测仅支持推理，含单任务对照验证 |
 | [TOPReward 免训练 VLM 奖励](models/topreward/README.zh-CN.md) | [TOPReward（LeRobot 实现）](https://github.com/huggingface/lerobot/tree/main/src/lerobot/rewards/topreward) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 在 LIBERO 的 Wan + OpenVLA-OFT GRPO 中用冻结的 Qwen3-VL 取代每个套件单独训练的 ResNet 奖励 |
 | [VITRA-VLA-3B](models/vitra/README.zh-CN.md) | [Microsoft VITRA](https://github.com/microsoft/VITRA) | [@cook000](https://github.com/cook000) | `0.5.0.dev0 (a293781)` | 单卡预测人手动作（仅推理） |
+| [LingBot-VA](models/lingbot_va/README.zh-CN.md) | [Robbyant/LingBot-VA](https://github.com/Robbyant/LingBot-VA) | TBD | `0.5.0.dev0 (3d303b1)` | 基于 `RLINF_EXT_MODULE` 的 LIBERO 推理评测适配器，按原生 KV cache 逐块重放 |
 
 ### 仿真器与基准（[`envs/`](envs/)）
 

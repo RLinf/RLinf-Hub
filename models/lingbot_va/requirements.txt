@@ -1,0 +1,13 @@
+# Tested with RLinf 0.5.0.dev0 (commit 3d303b1838cd96d3f41c66cc2f74711bdee8e5e8).
+#
+# The RLinf interpreter installs no extra packages for this adapter: torch,
+# numpy, hydra/omegaconf and the LIBERO stack (rlinf-libero==0.1.3) come from
+# RLinf and its embodied LIBERO environment.
+#
+# LingBot-VA itself runs in a second interpreter selected by
+# lingbotva.python_executable. That native interpreter owns the upstream
+# LingBot-VA requirements plus the Transformers 5.x / Diffusers 0.42.x stack
+# (on Ascend 950DT: torch 2.13.0, torch_npu 2.13.0.post1+dev20261216,
+# transformers 5.19.0, diffusers 0.42.1, numpy 2.3.5, easydict 1.15).
+# Do not install that stack into the RLinf environment: RLinf embodied pins
+# Transformers 4.x, whose huggingface_hub<1.0 cap conflicts with Diffusers 0.42.
