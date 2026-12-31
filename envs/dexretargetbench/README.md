@@ -31,13 +31,15 @@ Run the offline tests first, then start the live CPU evaluation with a new outpu
 source .venv/bin/activate
 export PYTHONPATH="$PWD/envs/dexretargetbench${PYTHONPATH:+:$PYTHONPATH}"
 export RAY_ADDRESS=local OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=disable
-python -m pytest -q envs/dexretargetbench/tests
-python -m dexretargetbench_hub.recipe \
+python -m pytest -q envs/dexretargetbench/tests &&
+  python -m dexretargetbench_hub.recipe \
   task="$(realpath ../lean-retarget/examples/dexterhand_cuboid)" \
   output="$PWD/outputs/dexretargetbench-cuboid"
 ```
 
 ## Verification
+
+Expect 40 offline tests to pass before the evaluation starts.
 
 Use a new output directory for each run. `parity.json` reports the maximum absolute state error (required `≤ 1e-10`), finger movement (required `≥ 0.01 rad`), termination reason and official metrics. Both runs' raw evidence is under `native/` and `worker/`.
 

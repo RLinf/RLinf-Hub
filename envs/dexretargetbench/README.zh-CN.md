@@ -21,7 +21,7 @@ uv pip install 'rlinf @ git+https://github.com/RLinf/RLinf.git@f75a329e13c585dfe
 uv pip install -e ../h2r-bench/packages/h2r-io -e ../h2r-bench -r envs/dexretargetbench/requirements.txt
 ```
 
-不要修改任务数据，其 ID、文件哈希和[原始许可](https://github.com/lean-retarget/lean-retarget/blob/96126a8/examples/README.md#sources-and-licenses)均保留。
+请保留完整的长方体任务目录，`h2r_io` 会校验任务 ID 和文件哈希。任务数据和机器人资产沿用[上游许可](https://github.com/lean-retarget/lean-retarget/blob/96126a8/examples/README.md#sources-and-licenses)。
 
 ## 运行
 
@@ -31,13 +31,15 @@ uv pip install -e ../h2r-bench/packages/h2r-io -e ../h2r-bench -r envs/dexretarg
 source .venv/bin/activate
 export PYTHONPATH="$PWD/envs/dexretargetbench${PYTHONPATH:+:$PYTHONPATH}"
 export RAY_ADDRESS=local OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MUJOCO_GL=disable
-python -m pytest -q envs/dexretargetbench/tests
-python -m dexretargetbench_hub.recipe \
+python -m pytest -q envs/dexretargetbench/tests &&
+  python -m dexretargetbench_hub.recipe \
   task="$(realpath ../lean-retarget/examples/dexterhand_cuboid)" \
   output="$PWD/outputs/dexretargetbench-cuboid"
 ```
 
 ## 验证
+
+40 项离线测试通过后才会启动仿真。
 
 每次运行使用新的输出目录。`parity.json` 记录最大状态绝对误差（应 ≤ 1e-10）、手指移动（应 ≥ 0.01 rad）、终止原因及官方指标。两次运行的原始证据分别在 `native/` 与 `worker/`。
 

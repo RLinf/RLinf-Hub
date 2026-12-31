@@ -95,7 +95,7 @@ def evaluate(
     return trace, report
 
 
-def _official_metrics(report: dict, frame_count: int) -> dict:
+def _official_metrics(report: dict, frame_count: int, episode_id: str) -> dict:
     metrics = report.get("metrics")
     required = {
         "object_position_error_cm",
@@ -106,6 +106,7 @@ def _official_metrics(report: dict, frame_count: int) -> dict:
         report.get("task_id") != CUBOID_TASK_ID
         or type(report.get("seed")) is not int
         or report["seed"] != 0
+        or report.get("episode_id", episode_id) != episode_id
         or report.get("complete_valid_rollout") is not True
         or report.get("termination_reason") != "target_end"
         or report.get("n_frames") != frame_count
@@ -248,8 +249,8 @@ def compare(
     if response < 0.01:
         raise ValueError("The live cuboid simulation did not move the commanded finger")
     frame_count = end_tick // stride + 1
-    metrics = _official_metrics(native_report, frame_count)
-    if metrics != _official_metrics(worker_report, frame_count):
+    metrics = _official_metrics(native_report, frame_count, native["episode_id"])
+    if metrics != _official_metrics(worker_report, frame_count, worker["episode_id"]):
         raise ValueError("Official scores differ")
     return {
         "case": "dexterhand_cuboid",

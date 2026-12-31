@@ -87,6 +87,14 @@ def test_compare_rejects_malformed_reports(trace: dict, metrics) -> None:
         compare(trace, deepcopy(trace), report, report)
 
 
+@pytest.mark.parametrize("side", [0, 1])
+def test_compare_rejects_conflicting_score_episode(trace: dict, side: int) -> None:
+    reports = [official_score(), official_score()]
+    reports[side]["episode_id"] = "seed-1"
+    with pytest.raises(ValueError, match="official score"):
+        compare(trace, deepcopy(trace), *reports)
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
