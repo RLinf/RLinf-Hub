@@ -19,6 +19,7 @@ from h2r_io import client
 FINGER = "left_index_PIP"
 FINGER_TARGET = 0.5
 METHOD = "rlinf-cuboid-probe"
+CONTROL_DT_S = 1 / 30
 
 
 def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
@@ -72,7 +73,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
                 method=METHOD,
                 controller={"name": "fixed-finger-probe"},
                 initial_robot={episode_id: initial},
-                control_dt_s=1 / 30,
+                control_dt_s=CONTROL_DT_S,
                 bodies=bodies,
             ),
         )
@@ -99,6 +100,8 @@ def run_probe(socket_path: str, task_id: str) -> dict:
         "seed": episode["seed"],
         "finger_column": finger_column,
         "body_names": bodies,
+        "tick_stride": round(CONTROL_DT_S / hello["dt_s"]),
+        "end_tick": hello["end_tick"],
         "joint_layout": list(
             zip(hello["joint_names"], hello["joint_controls"], strict=True)
         ),

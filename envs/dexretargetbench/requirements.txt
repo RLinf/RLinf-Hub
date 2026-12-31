@@ -4,4 +4,4 @@ torch==2.9.0
 mujoco==4.0.1
 mujoco-warp==4.0.1
 unisim-core[mujoco,mjwarp] @ git+https://github.com/unilabsim/unisim.git@4473cb37ae87a24193840f7a5c6cda2c8b400daa
-pytest
+pytest==9.2.0

@@ -92,11 +92,21 @@ def evaluate(
 def compare(
     native: dict, worker: dict, native_report: dict, worker_report: dict
 ) -> dict:
-    for key in ("seed", "finger_column", "joint_layout", "body_names"):
+    for key in (
+        "seed",
+        "finger_column",
+        "joint_layout",
+        "body_names",
+        "tick_stride",
+        "end_tick",
+    ):
         if native[key] != worker[key]:
             raise ValueError(f"Different evaluation {key}")
     if native["seed"] != 0:
         raise ValueError("Expected evaluation seed 0")
+    stride, end_tick = native["tick_stride"], native["end_tick"]
+    if stride < 1 or end_tick < 1:
+        raise ValueError("Invalid benchmark tick limits")
     for trace in (native, worker):
         frames = trace["frames"]
         if (
@@ -106,11 +116,30 @@ def compare(
             or any(frame["done"] is not False for frame in frames[:-1])
         ):
             raise ValueError("Expected one terminal frame at the end of each trace")
+        for index, frame in enumerate(frames[:-1]):
+            if frame["tick"] != index * stride:
+                raise ValueError("Missing or repeated state tick")
+        terminal = frames[-1]
+        previous = frames[-2]["tick"]
+        if not (
+            previous < terminal["tick"] <= min(previous + stride, end_tick)
+            and (terminal["reason"] != "target_end" or terminal["tick"] == end_tick)
+        ):
+            raise ValueError("Unexpected terminal tick")
     state_max_abs = 0.0
     expected_bodies = set(native["body_names"])
     if not expected_bodies:
         raise ValueError("Expected at least one tracked body")
-    state_shapes = {}
+    # Free robot joints have seven positions and six velocities. The rigid
+    # cuboid has no articulated coordinates; its body observation has 13 values.
+    controls = [mode for _, mode in native["joint_layout"]]
+    widths = {
+        "robot_q": len(controls) + 6 * controls.count("pose"),
+        "robot_dq": len(controls) + 5 * controls.count("pose"),
+        "object_q": 0,
+        "object_dq": 0,
+        **{("body", name): 13 for name in expected_bodies},
+    }
     native_finger = []
     worker_finger = []
     for left, right in zip(native["frames"], worker["frames"], strict=True):
@@ -134,11 +163,9 @@ def compare(
             ),
         ]:
             a, b = np.asarray(a), np.asarray(b)
-            shape = state_shapes.setdefault(key, a.shape)
-            # A rigid object can have no joint coordinates; its pose is in bodies.
-            required = key not in ("object_q", "object_dq")
-            if (required and not a.size) or a.shape != shape or b.shape != shape:
-                raise ValueError(f"Empty or inconsistent state array shape: {key}")
+            shape = (widths[key],)
+            if a.shape != shape or b.shape != shape:
+                raise ValueError(f"Unexpected state array shape: {key}")
             if not np.isfinite(a).all() or not np.isfinite(b).all():
                 raise ValueError("Expected finite state arrays")
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0, equal_nan=False)

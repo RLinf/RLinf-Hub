@@ -24,6 +24,8 @@ def trace() -> dict:
         "seed": 0,
         "finger_column": 0,
         "body_names": ["cube"],
+        "tick_stride": 1,
+        "end_tick": 2,
         "joint_layout": [("left_index_PIP", "position")],
         "frames": [
             {
@@ -32,9 +34,9 @@ def trace() -> dict:
                 "done": False,
                 "robot_q": [finger],
                 "robot_dq": [0.0],
-                "object_q": [1.0, 0.0],
-                "object_dq": [0.0],
-                "bodies": {"cube": [0.0, 0.0, 1.0]},
+                "object_q": [],
+                "object_dq": [],
+                "bodies": {"cube": [0.0] * 13},
             }
             for tick, finger in enumerate((0.0, 0.5))
         ]
@@ -73,7 +75,7 @@ def test_compare_requires_terminal_frame(trace: dict) -> None:
 
 
 def test_compare_rejects_matching_infinities(trace: dict) -> None:
-    trace["frames"][0]["object_q"][0] = float("inf")
+    trace["frames"][0]["robot_dq"][0] = float("inf")
     score = {"metrics": {"success": 0}}
     with pytest.raises(ValueError, match="finite"):
         compare(trace, deepcopy(trace), score, score)
@@ -95,7 +97,7 @@ def test_compare_rejects_broadcastable_shapes(trace: dict) -> None:
         compare(trace, worker, score, score)
 
 
-@pytest.mark.parametrize("field", ["object_q", "object_dq", "robot_dq", "bodies"])
+@pytest.mark.parametrize("field", ["robot_q", "robot_dq", "bodies"])
 def test_compare_rejects_state_missing_in_both_traces(trace: dict, field: str) -> None:
     trace["frames"][1][field] = {} if field == "bodies" else []
     score = {"metrics": {"success": 0}}
@@ -103,8 +105,17 @@ def test_compare_rejects_state_missing_in_both_traces(trace: dict, field: str) -
         compare(trace, deepcopy(trace), score, score)
 
 
-def test_compare_accepts_rigid_object_without_joint_state(trace: dict) -> None:
+def test_compare_rejects_consistent_body_truncation(trace: dict) -> None:
     for frame in trace["frames"][:-1]:
-        frame["object_q"] = frame["object_dq"] = []
+        frame["bodies"]["cube"] = [0.0]
     score = {"metrics": {"success": 0}}
-    assert compare(trace, deepcopy(trace), score, score)["state_max_abs"] == 0
+    with pytest.raises(ValueError, match="shape"):
+        compare(trace, deepcopy(trace), score, score)
+
+
+@pytest.mark.parametrize("tick", [0, 2])
+def test_compare_rejects_duplicate_or_skipped_tick(trace: dict, tick: int) -> None:
+    trace["frames"][1]["tick"] = tick
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="state tick"):
+        compare(trace, deepcopy(trace), score, score)
