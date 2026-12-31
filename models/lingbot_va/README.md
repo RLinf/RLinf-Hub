@@ -109,7 +109,7 @@ python scripts/eval_libero.py   eval.task_id=0 eval.init_state_index=0 eval.max_
 
 Environment: Ascend 950DT, CANN 9.3, NPU 1 via `ASCEND_RT_VISIBLE_DEVICES=1`.
 
-- Offline contract tests (`pytest -q models/lingbot_va/tests`): 14 passed. They cover registration, observation orientation, action selection order, chunk state transitions, rejection paths and worker framing without loading weights.
+- Offline contract tests (`pytest -q models/lingbot_va/tests`): 15 passed. They cover registration, observation orientation, action selection order, chunk state transitions, rejection paths (including mis-shaped action chunks) and worker framing without loading weights.
 - Fixed-sample evaluation through `scripts/eval_libero.py` on RLinf `LiberoEnv`, two chunks per initial state. The references are unmodified upstream `VA_Server.infer` calls with the same reset seed and the same per-step observations, recorded on the same host renderer:
 
 | Case (LIBERO-10 task 0, seed 100) | Native chunk 0, (7,4,4) | Native chunk 1, (7,4,4) | Executed controls, (28,7) |

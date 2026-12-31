@@ -109,7 +109,7 @@ python scripts/eval_libero.py   eval.task_id=0 eval.init_state_index=0 eval.max_
 
 环境：昇腾 950DT、CANN 9.3、`ASCEND_RT_VISIBLE_DEVICES=1`（NPU 1）。
 
-- 离线契约测试 `pytest -q models/lingbot_va/tests`：14 passed，覆盖注册、观测方向、动作选择顺序、分块状态流转、拒绝路径与 worker 帧协议，不加载权重。
+- 离线契约测试 `pytest -q models/lingbot_va/tests`：15 passed，覆盖注册、观测方向、动作选择顺序、分块状态流转、拒绝路径（含错误动作维度）与 worker 帧协议，不加载权重。
 - 固定样例：经 `scripts/eval_libero.py` 与 RLinf `LiberoEnv`，每个初态执行两块。参考为同宿主渲染器下用相同 reset seed 与逐帧观测调用未修改的上游 `VA_Server.infer`：
 
 | 样例（LIBERO-10 task 0，seed 100） | 原生动作块 0，(7,4,4) | 原生动作块 1，(7,4,4) | 执行控制量，(28,7) |
