@@ -134,6 +134,8 @@ def run_probe(socket_path: str, task_id: str) -> dict:
             )
     return {
         "seed": episode["seed"],
+        "initial_targets": initial,
+        "step_targets": command,
         "finger_column": finger_column,
         "body_names": bodies,
         "tick_stride": stride,

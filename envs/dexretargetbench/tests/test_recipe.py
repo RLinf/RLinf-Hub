@@ -22,6 +22,8 @@ from dexretargetbench_hub.recipe import CUBOID_TASK_ID, compare
 def trace() -> dict:
     return {
         "seed": 0,
+        "initial_targets": {"left_index_PIP": 0.0},
+        "step_targets": {"left_index_PIP": 0.5},
         "finger_column": 0,
         "body_names": ["cube"],
         "tick_stride": 1,
@@ -84,9 +86,21 @@ def test_compare_rejects_malformed_reports(trace: dict, metrics) -> None:
         compare(trace, deepcopy(trace), report, report)
 
 
-def test_compare_rejects_nonfinite_official_metric(trace: dict) -> None:
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("success_rate_pct", float("inf")),
+        ("success_rate_pct", 101),
+        ("success_rate_pct", -1),
+        ("object_position_error_cm", -1),
+        ("object_orientation_error_deg", -1),
+    ],
+)
+def test_compare_rejects_invalid_official_metric(
+    trace: dict, name: str, value: float
+) -> None:
     report = official_score()
-    report["metrics"]["success_rate_pct"]["value"] = float("inf")
+    report["metrics"][name]["value"] = value
     with pytest.raises(ValueError, match="official score"):
         compare(trace, deepcopy(trace), report, report)
 
@@ -97,6 +111,8 @@ def test_compare_rejects_nonfinite_official_metric(trace: dict) -> None:
         ("seed", 1),
         ("finger_column", 1),
         ("joint_layout", [("other_joint", "position")]),
+        ("initial_targets", {"left_index_PIP": 0.123}),
+        ("step_targets", {"left_index_PIP": 0.123}),
     ],
 )
 def test_compare_rejects_mismatched_metadata(trace: dict, field: str, value) -> None:
@@ -118,6 +134,13 @@ def test_compare_rejects_matching_infinities(trace: dict) -> None:
     score = {"metrics": {"success": 0}}
     with pytest.raises(ValueError, match="finite"):
         compare(trace, deepcopy(trace), score, score)
+
+
+def test_compare_rejects_boolean_finger_states(trace: dict) -> None:
+    trace["frames"][0]["robot_q"][0] = False
+    trace["frames"][1]["robot_q"][0] = True
+    with pytest.raises(ValueError, match="numeric state"):
+        compare(trace, deepcopy(trace), official_score(), official_score())
 
 
 def test_compare_rejects_extra_worker_body(trace: dict) -> None:

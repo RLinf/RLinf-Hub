@@ -123,6 +123,8 @@ def _official_metrics(report: dict, frame_count: int) -> dict:
             status == "valid"
             and type(value) in (float, int)
             and math.isfinite(value)
+            and value >= 0
+            and (not name.endswith("_pct") or value <= 100)
             and type(count) is int
             and count > 0
         ):
@@ -145,6 +147,8 @@ def compare(
     """Require complete probe traces and matching valid cuboid scores."""
     for key in (
         "seed",
+        "initial_targets",
+        "step_targets",
         "finger_column",
         "joint_layout",
         "body_names",
@@ -212,10 +216,16 @@ def compare(
                 for name, values in left["bodies"].items()
             ),
         ]:
-            a, b = np.asarray(a), np.asarray(b)
-            shape = (widths[key],)
-            if a.shape != shape or b.shape != shape:
+            if any(
+                not isinstance(values, list) or len(values) != widths[key]
+                for values in (a, b)
+            ):
                 raise ValueError(f"Unexpected state array shape: {key}")
+            if any(
+                type(value) not in (int, float) for values in (a, b) for value in values
+            ):
+                raise ValueError(f"Expected numeric state coordinates: {key}")
+            a, b = np.asarray(a), np.asarray(b)
             if not np.isfinite(a).all() or not np.isfinite(b).all():
                 raise ValueError("Expected finite state arrays")
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0, equal_nan=False)
