@@ -96,9 +96,10 @@ python scripts/eval_libero.py   eval.task_id=0 eval.init_state_index=0 eval.max_
 ```
 
 - `eval.max_chunks=null`（默认）跑到成功或 `max_episode_steps`；`eval.max_chunks=2` 复放已记录的两块固定样例。
+- `eval.episodes`（默认 1）在一个进程里连续跑多个回合，回合之间同时重置环境与原生服务器；`eval.episodes=2` 可核对重置后首块是否与首回合 chunk 0 一致。
 - `eval.init_state_index` 选择该任务第几个 LIBERO 初态，入口会换算成 LIBERO 全局 reset state id。
-- `configs/libero_10_eval.yaml` 固定样例协议：LIBERO-10 task 0、seed 100、`reset_seed: 100`、`num_steps_wait: 5`、`reset_gripper_open: false`、128 x 128 相机、进程内单模拟器。
-- 运行把 `report.json` 写入 `eval.output_dir`，含初态观测摘要、原生动作块摘要、可执行控制量摘要、首关键帧摘要、KV 更新帧数、回合状态与 worker 版本。
+- `configs/libero_10_eval.yaml` 固定样例协议：LIBERO-10 task 0、seed 100、`reset_seed: 100`、`num_steps_wait: 5`、`reset_gripper_open: false`、128 x 128 相机、进程内单模拟器与 520 步视界（RLinf 的 LIBERO-10 评测视界）。
+- 运行把 `report.json` 写入 `eval.output_dir`，逐回合记录初态观测摘要、原生动作块摘要、可执行控制量摘要、首关键帧摘要、KV 更新帧数、终止原因与耗时，并给出 `summary`、worker 版本与 `worker_memory`（torch_npu 分配/预留峰值及 worker 的 VmHWM/VmRSS）。
 
 ### 昇腾设备路径
 
@@ -117,6 +118,8 @@ python scripts/eval_libero.py   eval.task_id=0 eval.init_state_index=0 eval.max_
 | `init_state_index=1` | `fde4594190e27505825d509a76096f047c52acbe0a3806998659dff33577b914` | `dfce1e7bc5c9397619a773eb24ae3939b462d9cd83c4a35bdb6fd2d1a40a5be2` | `d072db258ab384229d57725d3514845c8a245d0028be356ac014f4bfe5b3d8f9` |
 
 每个初态的两块原生动作、两段控制量切片与合并的 28 步控制序列都与参考逐位一致。首次运行计时：首个 `predict_action_batch` 调用 37.6 s（worker 启动含 20.6 s 模型加载，随后 prompt 编码与 chunk 0），之后每块 5.5-5.6 s。
+
+同一固定初态的整回合闭环（`eval.max_chunks=null`）：标准 520 步视界下 `init_state_index=0` 在 278 步（18 块）成功，`init_state_index=1` 在 247 步（16 块）成功。260 步先导跑中每个初态用 `eval.episodes=2`，同一进程内重复同一初态时全部摘要逐字节相同：`init_state_index=0` 两次各 17/17 块一致（260 步视界下未成功），`init_state_index=1` 两次成功回合各 16/16 块一致，初态观测也相同。`worker_memory` 峰值：NPU `max_memory_allocated` 35,178,131,968 B（32.76 GiB）、`max_memory_reserved` 35,758,538,752 B（33.30 GiB），主机 `VmHWM` 11.85 GB；稳态 16 步控制块推理 5.2-5.8 s。
 
 腕部相机观测来自宿主的软件 OpenGL 渲染器。换宿主时，经过第一个控制步之后的关键帧可能与异地录制的参考在少量像素上相差不超过 2/255，足以改变下一块。固定样例摘要应与同宿主渲染器录制的参考比对，或用同一批观测帧的原生运行对照。
 

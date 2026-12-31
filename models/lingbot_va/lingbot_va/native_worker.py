@@ -226,6 +226,31 @@ def _load_runtime(args):
     return server, model, info
 
 
+def _memory_stats(torch):
+    """Return worker device and host memory statistics in bytes."""
+    stats = {"pid": os.getpid()}
+    try:
+        for name in (
+            "memory_allocated",
+            "max_memory_allocated",
+            "memory_reserved",
+            "max_memory_reserved",
+        ):
+            reader = getattr(torch.npu, name, None)
+            if callable(reader):
+                stats[name] = int(reader())
+    except Exception:  # noqa: BLE001
+        stats["npu_stats_error"] = traceback.format_exc()
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition(":")
+            if key in ("VmRSS", "VmHWM"):
+                stats[key] = int(value.strip().split()[0]) * 1024
+    except (OSError, ValueError):
+        pass
+    return stats
+
+
 def _serve(model, input_stream, output_stream):
     import numpy as np
     import torch
@@ -268,6 +293,8 @@ def _serve(model, input_stream, output_stream):
                     }
                 )
                 reply = {"ok": True}
+            elif op == "stats":
+                reply = {"ok": True, "stats": _memory_stats(torch)}
             else:
                 raise ValueError(f"Unknown LingBot-VA worker op {op!r}.")
         except Exception:  # noqa: BLE001

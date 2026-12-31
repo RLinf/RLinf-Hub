@@ -16,7 +16,8 @@ env:
   # Fixed-sample replay drives the episode loop itself.
   auto_reset: false
   ignore_terminations: false
-  max_episode_steps: 260
+  # RLinf evaluates LIBERO-10 with a 520-step horizon.
+  max_episode_steps: 520
   use_rel_reward: false
   reward_coef: 5.0
   reset_gripper_open: false
@@ -48,6 +49,8 @@ model:
 
 eval:
   task_id: 0
+  # Episodes run back to back in one process (environment and native state are reset between them).
+  episodes: 1
   init_state_index: 0
   # null runs the episode until success or truncation; 2 replays the fixed two-chunk sample.
   max_chunks: null

@@ -83,15 +83,16 @@ def _run_episode(
     model: Any,
     env: LiberoEnv,
     cfg: DictConfig,
-    report: dict[str, Any],
     output_dir: Path,
-) -> None:
+    episode_index: int,
+) -> dict[str, Any]:
+    """Run one episode, capped by max_chunks when it is set."""
     obs, _ = env.reset()
     prompt = str(obs["task_descriptions"][0])
-    report["prompt"] = prompt
+    episode: dict[str, Any] = {"index": episode_index, "prompt": prompt}
     initial = format_env_observation(obs, 0, prompt)
     raw_initial = format_raw_step_observation(env.current_raw_obs[0])
-    report["initial_observation"] = {
+    episode["initial_observation"] = {
         "matches_raw_observation": all(
             np.array_equal(initial[key], raw_initial[key]) for key in initial
         ),
@@ -105,10 +106,11 @@ def _run_episode(
         },
     }
     logger.info(
-        "reset env: prompt=%r elapsed=%s initial_match=%s",
+        "episode %d reset: prompt=%r elapsed=%s initial_match=%s",
+        episode_index,
         prompt,
         int(env.elapsed_steps[0]),
-        report["initial_observation"]["matches_raw_observation"],
+        episode["initial_observation"]["matches_raw_observation"],
     )
 
     max_chunks = cfg.eval.max_chunks
@@ -119,10 +121,12 @@ def _run_episode(
     executed: list[np.ndarray] = []
     done = False
     success: bool | None = None
+    termination_reason: str | None = None
     episode_steps = 0
     chunk_index = 0
     while not done and episode_steps < max_steps:
         if max_chunks is not None and chunk_index >= max_chunks:
+            termination_reason = "max_chunks"
             break
         started = time.perf_counter()
         actions, _ = model.predict_action_batch(obs, mode="eval")
@@ -140,10 +144,12 @@ def _run_episode(
             if bool(terminations[0]) or episode_steps >= max_steps:
                 done = True
                 success = bool(terminations[0])
+                termination_reason = "success" if success else "max_steps"
                 break
             if bool(truncations[0]):
                 done = True
                 success = False
+                termination_reason = "truncation"
                 break
         executed.append(controls[: len(raw_obs_list)])
         chunk_report: dict[str, Any] = {
@@ -166,7 +172,9 @@ def _run_episode(
             }
         chunks.append(chunk_report)
         logger.info(
-            "chunk %d: controls=%s infer=%.2fs executed=%d elapsed=%d done=%s",
+            "episode %d chunk %d: controls=%s infer=%.2fs executed=%d "
+            "elapsed=%d done=%s",
+            episode_index,
             chunk_index,
             tuple(controls.shape),
             infer_seconds,
@@ -185,22 +193,40 @@ def _run_episode(
         }
         chunk_index += 1
 
-    report["chunks"] = chunks
+    episode["chunks"] = chunks
     if executed:
         joined = np.concatenate(executed, axis=0)
-        report["executed_controls"] = {
+        episode["executed_controls"] = {
             "shape": list(joined.shape),
             "dtype": str(joined.dtype),
             "sha256": _sha256(joined),
         }
         if bool(cfg.eval.save_arrays):
-            np.save(output_dir / "executed_controls.npy", joined)
-    report["episode"] = {
+            np.save(output_dir / f"executed_controls_ep{episode_index}.npy", joined)
+    episode["episode"] = {
         "done": done,
         "success": success,
+        "termination_reason": termination_reason,
         "steps": episode_steps,
         "chunks_executed": len(chunks),
     }
+    if chunks:
+        infer_times = [float(chunk["infer_seconds"]) for chunk in chunks]
+        episode["timing"] = {
+            "first_chunk_infer_seconds": infer_times[0],
+            "mean_chunk_infer_seconds": float(np.mean(infer_times)),
+            "total_infer_seconds": float(np.sum(infer_times)),
+        }
+    logger.info(
+        "episode %d finished: done=%s success=%s reason=%s steps=%d chunks=%d",
+        episode_index,
+        done,
+        success,
+        termination_reason,
+        episode_steps,
+        len(chunks),
+    )
+    return episode
 
 
 @hydra.main(
@@ -226,8 +252,11 @@ def main(cfg: DictConfig) -> None:
     )
     output_dir = Path(cfg.eval.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
+    episodes = int(cfg.eval.episodes)
+    if episodes < 1:
+        raise ValueError(f"eval.episodes must be >= 1, got {episodes}.")
     report: dict[str, Any] = {
-        "format_version": 1,
+        "format_version": 2,
         "kind": "rlinf_lingbot_va_libero_eval",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "identifiers": {
@@ -245,6 +274,7 @@ def main(cfg: DictConfig) -> None:
             "camera_widths": int(cfg.env.init_params.camera_widths),
             "max_episode_steps": int(cfg.env.max_episode_steps),
             "max_chunks": cfg.eval.max_chunks,
+            "episodes": episodes,
         },
         "model": {"model_type": str(cfg.model.model_type)},
     }
@@ -256,17 +286,33 @@ def main(cfg: DictConfig) -> None:
             "RLINF_EXT_MODULE=lingbot_va and put models/lingbot_va on PYTHONPATH."
         )
     started = time.perf_counter()
+    episode_reports: list[dict[str, Any]] = []
     try:
-        _run_episode(model, env, cfg, report, output_dir)
+        for episode_index in range(episodes):
+            episode_reports.append(
+                _run_episode(model, env, cfg, output_dir, episode_index)
+            )
         backend = getattr(model, "_backend", None)
         if backend is not None:
             report["worker"] = dict(backend.info)
+            report["worker_memory"] = backend.stats()
     finally:
         close = getattr(model, "close", None)
         if callable(close):
             close()
         env.close()
     report["elapsed_seconds"] = time.perf_counter() - started
+    report["episodes"] = episode_reports
+    completed = [ep for ep in episode_reports if ep["episode"]["done"]]
+    successes = [ep for ep in completed if ep["episode"]["success"]]
+    report["summary"] = {
+        "episodes": len(episode_reports),
+        "completed": len(completed),
+        "successes": len(successes),
+        "success_rate": (len(successes) / len(completed)) if completed else None,
+        "total_steps": sum(ep["episode"]["steps"] for ep in episode_reports),
+        "total_chunks": sum(ep["episode"]["chunks_executed"] for ep in episode_reports),
+    }
     report_path = output_dir / "report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     logger.info("wrote %s", report_path)

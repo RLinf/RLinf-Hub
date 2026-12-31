@@ -292,6 +292,16 @@ class NativeLingbotVABackend:
             {"op": "kv_update", "frames": list(frames), "state": payload_state}
         )
 
+    def stats(self) -> dict[str, int]:
+        """Return worker device and host memory statistics in bytes."""
+        reply = self._request({"op": "stats"})
+        stats = reply.get("stats")
+        if not isinstance(stats, dict):
+            raise NativeRuntimeError(
+                f"Native stats returned {type(stats).__name__} instead of a dict."
+            )
+        return stats
+
     def close(self) -> None:
         """Stop the worker process and release its log handle."""
         process = self._process

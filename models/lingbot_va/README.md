@@ -96,9 +96,10 @@ python scripts/eval_libero.py   eval.task_id=0 eval.init_state_index=0 eval.max_
 ```
 
 - `eval.max_chunks=null` (the default) runs the episode until success or `max_episode_steps`; `eval.max_chunks=2` replays the recorded two-chunk sample.
+- `eval.episodes` (default 1) runs that many episodes back to back in one process, resetting the environment and the native server between them. Use `eval.episodes=2` to check the chunk-0 reset parity.
 - `eval.init_state_index` selects the LIBERO initial state of the task. The entry converts it to LIBERO's global reset-state id.
-- `configs/libero_10_eval.yaml` pins the fixed-sample protocol: LIBERO-10 task 0, seed 100, `reset_seed: 100`, `num_steps_wait: 5`, `reset_gripper_open: false`, 128 x 128 cameras and one in-process simulator.
-- The run writes `report.json` into `eval.output_dir` with initial observation digests, native action chunk digests, executable control digests, first key-frame digests, KV update sizes, episode status and worker versions.
+- `configs/libero_10_eval.yaml` pins the fixed-sample protocol: LIBERO-10 task 0, seed 100, `reset_seed: 100`, `num_steps_wait: 5`, `reset_gripper_open: false`, 128 x 128 cameras, one in-process simulator and a 520-step horizon (RLinf's LIBERO-10 evaluation horizon).
+- The run writes `report.json` into `eval.output_dir` with one block per episode (initial observation digests, native action chunk digests, executable control digests, first key-frame digests, KV update sizes, termination reason and timing), a `summary` block, worker versions and `worker_memory` (device allocated/reserved peaks from torch_npu plus worker VmHWM/VmRSS).
 
 ### Ascend device profile
 
@@ -117,6 +118,8 @@ Environment: Ascend 950DT, CANN 9.3, NPU 1 via `ASCEND_RT_VISIBLE_DEVICES=1`.
 | `init_state_index=1` | `fde4594190e27505825d509a76096f047c52acbe0a3806998659dff33577b914` | `dfce1e7bc5c9397619a773eb24ae3939b462d9cd83c4a35bdb6fd2d1a40a5be2` | `d072db258ab384229d57725d3514845c8a245d0028be356ac014f4bfe5b3d8f9` |
 
 Both native chunks, both control slices and the combined 28-step control sequence matched the reference bit for bit for each initial state. Timing of the first run: the first `predict_action_batch` call took 37.6 s (worker startup included a 20.6 s model load, then prompt encoding and chunk 0); later chunks took 5.5-5.6 s each.
+
+Full-episode closed loop on the same fixed initial states (`eval.max_chunks=null`): with the standard 520-step horizon `init_state_index=0` reached `success` in 278 steps (18 chunks) and `init_state_index=1` reached `success` in 247 steps (16 chunks). In a 260-step pilot with `eval.episodes=2` per initial state, repeating the same state in one process reproduced every digest: 17/17 chunks identical for `init_state_index=0` (still truncated at 260 steps) and 16/16 identical for `init_state_index=1` (success at 247 steps), including the initial observations. `worker_memory` peaks: `max_memory_allocated` 35,178,131,968 B (32.76 GiB) and `max_memory_reserved` 35,758,538,752 B (33.30 GiB) on the NPU, host `VmHWM` 11.85 GB. Steady-state chunk inference is 5.2-5.8 s for 16-control chunks.
 
 Wrist-camera observations come from the host's software OpenGL renderer. Across hosts, wrist frames after the first executed control can differ from a reference recorded elsewhere by up to 2/255 on a handful of pixels, and that is enough to change the next chunk. Compare fixed-sample digests against a reference recorded on the same host, or compare the adapter against a native run executed with the same observation frames.
 
