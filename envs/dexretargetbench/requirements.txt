@@ -1,0 +1,7 @@
+# Tested with RLinf f75a329e13c585dfe6669ee4bd4fef38480cf0df; install RLinf first.
+pyarrow>=15,<26
+torch==2.9.0
+mujoco==4.0.1
+mujoco-warp==4.0.1
+unisim-core[mujoco,mjwarp] @ git+https://github.com/unilabsim/unisim.git@4473cb37ae87a24193840f7a5c6cda2c8b400daa
+pytest==9.2.0
