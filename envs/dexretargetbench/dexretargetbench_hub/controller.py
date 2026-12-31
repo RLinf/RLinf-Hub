@@ -86,6 +86,14 @@ def validate_frame(frame: dict, index: int, stride: int, end_tick: int) -> None:
         raise ValueError("Unexpected terminal frame before target_end")
 
 
+def validate_identity(message: dict, episode_id: str) -> None:
+    """Reject frames or handshakes for a different seed or episode."""
+    if type(message.get("seed")) is not int or message["seed"] != 0:
+        raise ValueError("Expected integer seed 0")
+    if message.get("episode_id", episode_id) != episode_id:
+        raise ValueError("Unexpected episode ID")
+
+
 def run_probe(socket_path: str, task_id: str) -> dict:
     """Run a single episode using the benchmark's socket protocol."""
     with socket.socket(socket.AF_UNIX) as stream:
@@ -99,6 +107,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
             raise ValueError("Invalid benchmark tick limits")
         [episode] = hello["episodes"]
         episode_id = episode["episode_id"]
+        validate_identity(episode, episode_id)
         client.send(
             stream,
             client.start_request(
@@ -118,6 +127,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
                 raise ValueError(f"Evaluation server did not return frames: {frames}")
             [frame] = frames["episodes"]
             validate_frame(frame, len(trace), stride, end_tick)
+            validate_identity(frame, episode_id)
             if frames["done"] is not frame["done"]:
                 raise ValueError("Inconsistent terminal state")
             trace.append(frame)
@@ -134,6 +144,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
             )
     return {
         "seed": episode["seed"],
+        "episode_id": episode_id,
         "initial_targets": initial,
         "step_targets": command,
         "finger_column": finger_column,

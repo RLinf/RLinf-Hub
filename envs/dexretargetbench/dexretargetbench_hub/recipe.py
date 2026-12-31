@@ -27,9 +27,10 @@ import ray
 from omegaconf import DictConfig
 from rlinf.scheduler import Cluster, NodePlacementStrategy, Worker
 
-from .controller import run_probe, validate_frame
+from .controller import run_probe, validate_frame, validate_identity
 
 CUBOID_TASK_ID = "2167df9ed04eba35382594537e42c6611a98fcc7ff404c9451284cfb43b00b33"
+STATE_ATOL = 1e-10
 
 
 class CuboidWorker(Worker):
@@ -103,7 +104,8 @@ def _official_metrics(report: dict, frame_count: int) -> dict:
     }
     if (
         report.get("task_id") != CUBOID_TASK_ID
-        or report.get("seed") != 0
+        or type(report.get("seed")) is not int
+        or report["seed"] != 0
         or report.get("complete_valid_rollout") is not True
         or report.get("termination_reason") != "target_end"
         or report.get("n_frames") != frame_count
@@ -147,6 +149,7 @@ def compare(
     """Require complete probe traces and matching valid cuboid scores."""
     for key in (
         "seed",
+        "episode_id",
         "initial_targets",
         "step_targets",
         "finger_column",
@@ -157,8 +160,6 @@ def compare(
     ):
         if native[key] != worker[key]:
             raise ValueError(f"Different evaluation {key}")
-    if native["seed"] != 0:
-        raise ValueError("Expected evaluation seed 0")
     stride, end_tick = native["tick_stride"], native["end_tick"]
     if (
         type(stride) is not int
@@ -168,6 +169,7 @@ def compare(
     ):
         raise ValueError("Invalid benchmark tick limits")
     for trace in (native, worker):
+        validate_identity(trace, trace["episode_id"])
         frames = trace["frames"]
         if (
             len(frames) < 3
@@ -178,6 +180,7 @@ def compare(
             raise ValueError("Expected one terminal frame at the end of each trace")
         for index, frame in enumerate(frames):
             validate_frame(frame, index, stride, end_tick)
+            validate_identity(frame, trace["episode_id"])
     state_max_abs = 0.0
     expected_bodies = set(native["body_names"])
     if not expected_bodies:
@@ -200,8 +203,6 @@ def compare(
         for key in ("seed", "done", "tick", "reason"):
             if left.get(key) != right.get(key):
                 raise ValueError(f"Different evaluation {key}: {left} vs {right}")
-        if left["seed"] != native["seed"]:
-            raise ValueError("Frame seed does not match the episode")
         if left["done"]:
             continue
         if any(frame["bodies"].keys() != expected_bodies for frame in (left, right)):
@@ -222,16 +223,22 @@ def compare(
             ):
                 raise ValueError(f"Unexpected state array shape: {key}")
             if any(
-                type(value) not in (int, float) for values in (a, b) for value in values
+                type(value) not in (int, float)
+                or (type(value) is int and abs(value) > 2**53)
+                for values in (a, b)
+                for value in values
             ):
-                raise ValueError(f"Expected numeric state coordinates: {key}")
-            a, b = np.asarray(a), np.asarray(b)
+                raise ValueError(
+                    f"Expected numeric state coordinates safe in float64: {key}"
+                )
+            a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
             if not np.isfinite(a).all() or not np.isfinite(b).all():
                 raise ValueError("Expected finite state arrays")
-            np.testing.assert_allclose(a, b, atol=1e-10, rtol=0, equal_nan=False)
             state_max_abs = max(
                 state_max_abs, float(np.max(np.abs(np.subtract(a, b)), initial=0))
             )
+            if state_max_abs > STATE_ATOL:
+                raise ValueError(f"State parity exceeded tolerance: {key}")
         native_finger.append(left["robot_q"][native["finger_column"]])
         worker_finger.append(right["robot_q"][worker["finger_column"]])
     response = min(

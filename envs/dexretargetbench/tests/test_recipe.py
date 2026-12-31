@@ -22,6 +22,7 @@ from dexretargetbench_hub.recipe import CUBOID_TASK_ID, compare
 def trace() -> dict:
     return {
         "seed": 0,
+        "episode_id": "seed-0",
         "initial_targets": {"left_index_PIP": 0.0},
         "step_targets": {"left_index_PIP": 0.5},
         "finger_column": 0,
@@ -141,6 +142,37 @@ def test_compare_rejects_boolean_finger_states(trace: dict) -> None:
     trace["frames"][1]["robot_q"][0] = True
     with pytest.raises(ValueError, match="numeric state"):
         compare(trace, deepcopy(trace), official_score(), official_score())
+
+
+@pytest.mark.parametrize("location", ["trace", "frame", "terminal", "score"])
+def test_compare_rejects_boolean_seeds(trace: dict, location: str) -> None:
+    report = official_score()
+    target = {
+        "trace": trace,
+        "frame": trace["frames"][0],
+        "terminal": trace["frames"][-1],
+        "score": report,
+    }[location]
+    target["seed"] = False
+    with pytest.raises(ValueError, match="seed|official score"):
+        compare(trace, deepcopy(trace), report, report)
+
+
+@pytest.mark.parametrize(
+    ("coordinate", "error"),
+    [
+        (2**53 + 1, "float64"),
+        (2**53 - 1, "tolerance"),
+    ],
+)
+def test_compare_preserves_numeric_tolerance(
+    trace: dict, coordinate: int, error: str
+) -> None:
+    trace["frames"][0]["robot_dq"][0] = 2**53
+    worker = deepcopy(trace)
+    worker["frames"][0]["robot_dq"][0] = coordinate
+    with pytest.raises(ValueError, match=error):
+        compare(trace, worker, official_score(), official_score())
 
 
 def test_compare_rejects_extra_worker_body(trace: dict) -> None:

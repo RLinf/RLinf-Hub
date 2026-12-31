@@ -59,22 +59,35 @@ def test_duplicate_joint_names_rejected(hello: dict) -> None:
         probe_targets(hello, "cuboid")
 
 
-def test_probe_retries_startup_and_rejects_repeated_ticks(
-    hello: dict, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("frame", "error"),
+    [
+        ({"tick": 0, "seed": 0}, "state tick"),
+        ({"tick": 1, "seed": 0, "episode_id": "other"}, "episode ID"),
+    ],
+)
+def test_probe_retries_startup_and_rejects_bad_frames(
+    hello: dict, monkeypatch: pytest.MonkeyPatch, frame: dict, error: str
 ) -> None:
     hello.update(episodes=[{"episode_id": "test", "seed": 0}], dt_s=1 / 30, end_tick=4)
-    state = {"type": "frames", "done": False, "episodes": [{"done": False, "tick": 0}]}
+    state = {
+        "type": "frames",
+        "done": False,
+        "episodes": [{"done": False, "tick": 0, "seed": 0}],
+    }
     stream = Mock()
     stream.connect.side_effect = [ConnectionRefusedError, None]
     monkeypatch.setattr(controller.socket, "socket", lambda *_: stream)
     stream.__enter__ = Mock(return_value=stream)
     stream.__exit__ = Mock(return_value=False)
-    recv = Mock(side_effect=[hello, state, state])
+    recv = Mock(
+        side_effect=[hello, state, {**state, "episodes": [{"done": False, **frame}]}]
+    )
     monkeypatch.setattr(controller.client, "receive", recv)
     monkeypatch.setattr(controller.client, "start_request", Mock())
     send = Mock()
     monkeypatch.setattr(controller.client, "send", send)
-    with pytest.raises(ValueError, match="state tick"):
+    with pytest.raises(ValueError, match=error):
         controller.run_probe("probe.sock", "cuboid")
     assert stream.connect.call_args_list == [call("probe.sock"), call("probe.sock")]
     assert send.call_count == 2
