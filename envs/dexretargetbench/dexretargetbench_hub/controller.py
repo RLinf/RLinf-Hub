@@ -17,6 +17,7 @@ import socket
 from h2r_io import client
 
 FINGER = "left_index_PIP"
+FINGER_TARGET = 0.5
 METHOD = "rlinf-cuboid-probe"
 
 
@@ -37,7 +38,7 @@ def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
             poses.append(name)
         elif control == "position":
             if name == FINGER and (
-                not limited or not bounds[0] <= 0 <= 0.5 <= bounds[1]
+                not limited or bounds[0] > 0 or bounds[1] < FINGER_TARGET
             ):
                 raise ValueError(f"{FINGER} cannot follow the probe targets")
             targets[name] = min(max(0.0, bounds[0]), bounds[1]) if limited else 0.0
@@ -56,6 +57,7 @@ def probe_targets(hello: dict, task_id: str) -> tuple[dict, list[str], int]:
 
 
 def run_probe(socket_path: str, task_id: str) -> dict:
+    """Run a single episode using the benchmark's socket protocol."""
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(120)
         stream.connect(socket_path)
@@ -74,7 +76,7 @@ def run_probe(socket_path: str, task_id: str) -> dict:
                 bodies=bodies,
             ),
         )
-        command = {**initial, FINGER: 0.5}
+        command = {**initial, FINGER: FINGER_TARGET}
         trace = []
         while True:
             frames = client.receive(stream)
@@ -93,4 +95,11 @@ def run_probe(socket_path: str, task_id: str) -> dict:
                     },
                 },
             )
-    return {"seed": episode["seed"], "finger_column": finger_column, "frames": trace}
+    return {
+        "seed": episode["seed"],
+        "finger_column": finger_column,
+        "joint_layout": list(
+            zip(hello["joint_names"], hello["joint_controls"], strict=True)
+        ),
+        "frames": trace,
+    }

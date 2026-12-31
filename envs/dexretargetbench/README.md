@@ -8,7 +8,7 @@ The recipe compares a fixed 30 Hz finger-motion probe in-process and in one loca
 
 ## Setup
 
-Use Linux, Python 3.11 and `uv`. Run from the RLinf-Hub root:
+Use Linux, Python 3.11 and `uv`. Tested with RLinf `f75a329e` and MuJoCo 4.0.1. Run from the RLinf-Hub root:
 
 ```bash
 git clone https://github.com/DexRetargetBench/h2r-bench.git ../h2r-bench
@@ -17,12 +17,15 @@ git clone --branch v1.1.0 --depth 1 https://github.com/lean-retarget/lean-retarg
 uv venv --python 3.11
 source .venv/bin/activate
 uv pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
+uv pip install 'rlinf @ git+https://github.com/RLinf/RLinf.git@f75a329e13c585dfe6669ee4bd4fef38480cf0df'
 uv pip install -e ../h2r-bench/packages/h2r-io -e ../h2r-bench -r envs/dexretargetbench/requirements.txt
 ```
 
 Only the cuboid task directory is used from LeanRetarget. Keep it intact so `h2r_io` can verify its IDs and file hashes; its data and robot assets retain their [upstream licenses](https://github.com/lean-retarget/lean-retarget/blob/96126a8/examples/README.md#sources-and-licenses).
 
 ## Run
+
+Run the offline tests first, then start the live CPU evaluation with a new output directory:
 
 ```bash
 export PYTHONPATH="$PWD/envs/dexretargetbench${PYTHONPATH:+:$PYTHONPATH}"

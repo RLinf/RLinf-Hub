@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import pytest
-
 from dexretargetbench_hub.controller import FINGER, probe_targets
 
 

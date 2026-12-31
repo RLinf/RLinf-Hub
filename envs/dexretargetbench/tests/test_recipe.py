@@ -1,0 +1,94 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from copy import deepcopy
+
+import pytest
+from dexretargetbench_hub.recipe import compare
+
+
+@pytest.fixture
+def trace() -> dict:
+    return {
+        "seed": 0,
+        "finger_column": 0,
+        "joint_layout": [("left_index_PIP", "position")],
+        "frames": [
+            {
+                "seed": 0,
+                "tick": tick,
+                "done": False,
+                "robot_q": [finger],
+                "robot_dq": [0.0],
+                "object_q": [1.0, 0.0],
+                "object_dq": [0.0],
+                "bodies": {"cube": [0.0, 0.0, 1.0]},
+            }
+            for tick, finger in enumerate((0.0, 0.5))
+        ]
+        + [{"seed": 0, "tick": 2, "done": True, "reason": "target_end"}],
+    }
+
+
+def test_compare_valid_trace(trace: dict) -> None:
+    score = {"metrics": {"success": 0}}
+    result = compare(trace, deepcopy(trace), score, deepcopy(score))
+    assert result["terminal_reason"] == "target_end"
+    assert result["state_max_abs"] == 0
+    assert result["finger_response_rad"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("seed", 1),
+        ("finger_column", 1),
+        ("joint_layout", [("other_joint", "position")]),
+    ],
+)
+def test_compare_rejects_mismatched_metadata(trace: dict, field: str, value) -> None:
+    score = {"metrics": {"success": 0}}
+    worker = {**trace, field: value}
+    with pytest.raises(ValueError, match=field):
+        compare(trace, worker, score, score)
+
+
+def test_compare_requires_terminal_frame(trace: dict) -> None:
+    trace["frames"].pop()
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="terminal"):
+        compare(trace, deepcopy(trace), score, score)
+
+
+def test_compare_rejects_matching_infinities(trace: dict) -> None:
+    trace["frames"][0]["object_q"][0] = float("inf")
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="finite"):
+        compare(trace, deepcopy(trace), score, score)
+
+
+def test_compare_rejects_extra_worker_body(trace: dict) -> None:
+    worker = deepcopy(trace)
+    worker["frames"][0]["bodies"]["extra"] = [0.0]
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="body"):
+        compare(trace, worker, score, score)
+
+
+def test_compare_rejects_broadcastable_shapes(trace: dict) -> None:
+    worker = deepcopy(trace)
+    worker["frames"][0]["object_dq"] = [0.0, 0.0]
+    score = {"metrics": {"success": 0}}
+    with pytest.raises(ValueError, match="shape"):
+        compare(trace, worker, score, score)

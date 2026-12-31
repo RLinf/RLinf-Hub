@@ -16,6 +16,7 @@ import json
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import h2r_io
@@ -27,6 +28,8 @@ from rlinf.scheduler import Cluster, NodePlacementStrategy, Worker
 
 from .controller import run_probe
 
+CUBOID_TASK_ID = "2167df9ed04eba35382594537e42c6611a98fcc7ff404c9451284cfb43b00b33"
+
 
 class CuboidWorker(Worker):
     def evaluate(self, socket_path: str, task_id: str) -> dict:
@@ -37,7 +40,9 @@ def _bench(*args: str) -> None:
     subprocess.run(["h2r-bench", *args], check=True, timeout=120)
 
 
-def evaluate(task: Path, spec: Path, output: Path, controller) -> tuple[dict, dict]:
+def evaluate(
+    task: Path, spec: Path, output: Path, controller: Callable[[str], dict]
+) -> tuple[dict, dict]:
     rollout = output / "rollout"
     with tempfile.TemporaryDirectory(prefix="h2r-") as directory:
         socket_path = Path(directory) / "eval.sock"
@@ -87,15 +92,33 @@ def evaluate(task: Path, spec: Path, output: Path, controller) -> tuple[dict, di
 def compare(
     native: dict, worker: dict, native_report: dict, worker_report: dict
 ) -> dict:
+    for key in ("seed", "finger_column", "joint_layout"):
+        if native[key] != worker[key]:
+            raise ValueError(f"Different evaluation {key}")
+    if native["seed"] != 0:
+        raise ValueError("Expected evaluation seed 0")
+    for trace in (native, worker):
+        frames = trace["frames"]
+        if (
+            len(frames) < 3
+            or frames[-1]["done"] is not True
+            or not frames[-1].get("reason")
+            or any(frame["done"] is not False for frame in frames[:-1])
+        ):
+            raise ValueError("Expected one terminal frame at the end of each trace")
     state_max_abs = 0.0
-    finger_positions = []
+    native_finger = []
+    worker_finger = []
     for left, right in zip(native["frames"], worker["frames"], strict=True):
         for key in ("seed", "done", "tick", "reason"):
             if left.get(key) != right.get(key):
                 raise ValueError(f"Different evaluation {key}: {left} vs {right}")
+        if left["seed"] != native["seed"]:
+            raise ValueError("Frame seed does not match the episode")
         if left["done"]:
             continue
-        finger_positions.append(left["robot_q"][native["finger_column"]])
+        if left["bodies"].keys() != right["bodies"].keys():
+            raise ValueError("Different tracked body sets")
         for a, b in [
             (left["robot_q"], right["robot_q"]),
             (left["robot_dq"], right["robot_dq"]),
@@ -106,12 +129,22 @@ def compare(
                 for name, values in left["bodies"].items()
             ),
         ]:
+            a, b = np.asarray(a), np.asarray(b)
+            if a.shape != b.shape:
+                raise ValueError("Different state array shapes")
+            if not np.isfinite(a).all() or not np.isfinite(b).all():
+                raise ValueError("Expected finite state arrays")
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0, equal_nan=False)
             state_max_abs = max(
                 state_max_abs, float(np.max(np.abs(np.subtract(a, b)), initial=0))
             )
-    response = max(abs(q - finger_positions[0]) for q in finger_positions)
-    if not np.isfinite(response) or response < 0.01:
+        native_finger.append(left["robot_q"][native["finger_column"]])
+        worker_finger.append(right["robot_q"][worker["finger_column"]])
+    response = min(
+        max(abs(q - values[0]) for q in values)
+        for values in (native_finger, worker_finger)
+    )
+    if response < 0.01:
         raise ValueError("The live cuboid simulation did not move the commanded finger")
     metrics = native_report["metrics"]
     if not metrics or metrics != worker_report["metrics"]:
@@ -133,6 +166,8 @@ def compare(
 def main(cfg: DictConfig) -> None:
     task = Path(cfg.task).resolve()
     task_id = h2r_io.load_task(task).task_id
+    if task_id != CUBOID_TASK_ID:
+        raise ValueError("Expected the pinned LeanRetarget cuboid task ID")
     output = Path(cfg.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     spec = output / "spec"
