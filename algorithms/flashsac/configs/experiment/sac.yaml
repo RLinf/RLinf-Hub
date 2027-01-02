@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - pickcube
+  - _self_
+
+benchmark:
+  method: sac
+  env_steps: [204800, 409600, 614400, 819200, 1024000]
+runner:
+  max_steps: 16000
+  save_interval: 3200
+  max_ckpt_to_keep: 5

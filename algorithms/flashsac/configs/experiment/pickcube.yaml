@@ -1,0 +1,64 @@
+# @package _global_
+# Shared PickCube settings for the three single-device comparisons.
+runner:
+  logger:
+    experiment_name: .
+    log_path: results/${benchmark.method}
+  max_epochs: ${runner.max_steps}
+  val_check_interval: ${runner.save_interval}
+  max_ckpt_to_keep: 30
+
+benchmark:
+  # Absolute environment steps, including warmup. The runner counts collections.
+  env_steps:
+    - 204800
+    - 409600
+    - 614400
+    - 819200
+    - 1024000
+    - 1228800
+    - 1433600
+    - 1638400
+    - 1843200
+    - 2048000
+    - 2252800
+    - 2457600
+    - 2662400
+    - 2867200
+    - 3072000
+    - 3276800
+    - 3481600
+    - 3686400
+    - 3891200
+    - 4096000
+    - 4300800
+    - 4505600
+    - 4710400
+    - 4915200
+    - 5120000
+    - 10240000
+    - 20480000
+    - 30720000
+    - 40960000
+    - 51200000
+
+actor:
+  seed: &train_seed 0
+  model:
+    action_dim: 4
+    policy_setup: panda-ee-dpos
+rollout:
+  seed: *train_seed
+env:
+  train:
+    seed: *train_seed
+    ignore_terminations: true
+    init_params:
+      control_mode: pd_ee_delta_pos
+  eval:
+    seed: 2027
+    total_num_envs: 16
+    video_cfg:
+      save_video: false
+    init_params:
+      control_mode: pd_ee_delta_pos
