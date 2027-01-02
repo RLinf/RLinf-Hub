@@ -1,0 +1,10 @@
+source: ???
+output: outputs/mimicnow
+cache: outputs/code_cache
+seed: 0
+iterations: 5027
+max_wall_seconds: 3600
+evaluate: true
+gpu_rank: 0
+resume: null
+save_at: 300

@@ -85,6 +85,7 @@ Each entry is self-contained inside `<category>/<project_name>/`:
 | [CISPO](algorithms/cispo/) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | Clipped importance weights for token-level policy gradients in math reasoning |
 | [InSync Planner](algorithms/insync/) | [InSync](https://arxiv.org/abs/2612.04415) ([GitHub](https://github.com/InSync-robotics/InSync)) | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | Single-turn GRPO for a Qwen3.5-4B EB-ALFRED planner, rewarded by InSync's environment pool via `RLINF_EXT_MODULE` |
 | [FastTD3](algorithms/fasttd3/) | [FastTD3](https://arxiv.org/abs/2505.22642) | [@limezc](https://github.com/limezc) | `ce1128578` | Train on MuJoCo Warp Hopper and Humanoid with one synchronous CPU worker |
+| [MimicNow](algorithms/mimicnow/) | [MimicNow](https://github.com/wangyenjen/MimicNow) | [@Andzy324](https://github.com/Andzy324) | `6cd9c1fae` | Train and evaluate a Unitree G1 motion tracking policy on one GPU |
 
 ### Models ([`models/`](models/))
 
