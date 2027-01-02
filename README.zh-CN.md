@@ -85,6 +85,7 @@ RLinf-Hub/
 | [CISPO](algorithms/cispo/README.zh-CN.md) | [MiniMax-M1](https://arxiv.org/abs/2506.13585) | [@BroSharon](https://github.com/BroSharon) | `ee2cab65` | 裁剪重要性权重，计算数学推理的 token 级策略梯度 |
 | [InSync 规划器](algorithms/insync/README.zh-CN.md) | [InSync](https://arxiv.org/abs/2612.04415)（[GitHub](https://github.com/InSync-robotics/InSync)） | [@ZJLi2013](https://github.com/ZJLi2013) | `2596b45` | 单轮 GRPO 训练 Qwen3.5-4B EB-ALFRED 规划器，用 `RLINF_EXT_MODULE` 接入 InSync 环境池打分 |
 | [FastTD3](algorithms/fasttd3/README.zh-CN.md) | [FastTD3](https://arxiv.org/abs/2505.22642) | [@limezc](https://github.com/limezc) | `ce1128578` | 单个 CPU worker 同步训练 MuJoCo Warp Hopper 和 Humanoid |
+| [FlashSAC](algorithms/flashsac/README.zh-CN.md) | [FlashSAC](https://arxiv.org/abs/2604.04539)（[GitHub](https://github.com/Holiday-Robot/FlashSAC)） | [@LeongSaifei](https://github.com/LeongSaifei) | `58eb11e7` | 在 ManiSkill `PickCube-v1` 上基于状态观测单卡同步训练 FlashSAC，采用离散回报分布双 critic 与权重归一化 |
 
 ### 模型（[`models/`](models/)）
 

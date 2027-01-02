@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - pickcube
+  - _self_
+
+benchmark:
+  method: ppo4
+runner:
+  max_steps: 1000
+  save_interval: 4

@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - pickcube
+  - _self_
+
+benchmark:
+  method: flashsac
+runner:
+  max_steps: 6250
+  save_interval: 25
+algorithm:
+  collect_diagnostics: true
+  schedule:
+    decay_steps: 99804

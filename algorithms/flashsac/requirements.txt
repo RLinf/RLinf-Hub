@@ -1,0 +1,2 @@
+# Tested with RLinf commit 58eb11e70a1132489ece9d76d98bc9723249bb75 (embodied --env maniskill_libero).
+# No additional runtime dependencies beyond the RLinf maniskill_libero environment.
